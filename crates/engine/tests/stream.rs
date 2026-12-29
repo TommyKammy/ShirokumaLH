@@ -842,3 +842,309 @@ async fn stream_gc_keeps_contiguous_history_and_reclaims_old_snapshots() {
     assert!(after.metadata().snapshot_by_id(first).is_none());
     assert!(after.metadata().snapshot_by_id(current).is_some());
 }
+
+#[tokio::test]
+async fn atomic_pair_rejects_stale_second_write() {
+    let Some(f) = Fixture::new(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let other = f.new_table("DST", &[("ID", "BIGINT")]).await;
+    let observer = Engine::connect(&config().unwrap()).await.unwrap();
+    let tables = [&f.source, &other];
+    let mut writes = vec![];
+    for t in tables {
+        let scope = StatementScope {
+            bindings: vec![Binding::table("DB.S.T", &f.ns, t)],
+            ..Default::default()
+        };
+        let Prepared::Write(w) = f
+            .engine
+            .prepare_scoped("INSERT INTO DB.S.T VALUES (1)", &scope, Some(evidence()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        writes.push(w);
+        assert_eq!(
+            observer
+                .current_version(&f.ns, t)
+                .await
+                .unwrap()
+                .snapshot_id,
+            None
+        );
+    }
+    for invalid in [
+        &writes[..1],
+        &[writes[0].clone(), writes[0].clone()][..],
+        &vec![writes[0].clone(); 17][..],
+    ] {
+        assert_eq!(
+            f.engine.commit_atomic(invalid).await.unwrap_err().code,
+            ErrorCode::FeatureNotSupported
+        );
+    }
+    f.engine.commit_atomic(&writes).await.unwrap();
+    for (t, w) in tables.into_iter().zip(&writes) {
+        assert_eq!(
+            observer
+                .current_version(&f.ns, t)
+                .await
+                .unwrap()
+                .snapshot_id,
+            w.snapshot_id
+        );
+    }
+    let mut stale = vec![];
+    for t in tables {
+        let scope = StatementScope {
+            bindings: vec![Binding::table("DB.S.T", &f.ns, t)],
+            ..Default::default()
+        };
+        let Prepared::Write(w) = f
+            .engine
+            .prepare_scoped(
+                "UPDATE DB.S.T SET ID=2 WHERE ID=1",
+                &scope,
+                Some(evidence()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        stale.push(w);
+    }
+    f.engine.commit_prepared(&stale[1], None).await.unwrap();
+    let err = f.engine.commit_atomic(&stale).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitConflict, "{err:?}");
+    assert_eq!(
+        observer
+            .current_version(&f.ns, &f.source)
+            .await
+            .unwrap()
+            .snapshot_id,
+        writes[0].snapshot_id
+    );
+    assert_eq!(
+        observer
+            .current_version(&f.ns, &other)
+            .await
+            .unwrap()
+            .snapshot_id,
+        stale[1].snapshot_id
+    );
+}
+
+#[tokio::test]
+async fn sql_pair_replays_after_catalog_loss() {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("LH_ATOMIC_CHILD") {
+        let dir = std::path::PathBuf::from(path);
+        let scope: StatementScope =
+            serde_json::from_slice(&std::fs::read(dir.join("scope")).unwrap()).unwrap();
+        let op = OperationId(std::env::var("LH_ATOMIC_OP").unwrap().parse().unwrap());
+        let child = Engine::connect(&config().unwrap()).await.unwrap();
+        child.resume_atomic_sql(&scope, op, &dir).await.unwrap();
+        panic!("expected process death before catalog reply");
+    }
+    let Some(f) = Fixture::new(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    let other = f
+        .new_table("DST", &[("ID", "BIGINT"), ("V", "BIGINT")])
+        .await;
+    let scope = StatementScope {
+        bindings: vec![f.raw_binding("SRC"), Binding::table("DST", &f.ns, &other)],
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let insert = [
+        "BEGIN",
+        "INSERT INTO src (id,v) VALUES (1,10)",
+        "INSERT INTO dst (id,v) VALUES (1,20)",
+        "COMMIT",
+    ]
+    .map(String::from);
+    let op = evidence().operation;
+    let arm = std::env::var_os("LH_ATOMIC_ARM").map(std::path::PathBuf::from);
+    if let Some(path) = &arm {
+        std::fs::write(path, "before").unwrap();
+        let err = f
+            .engine
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OperationOutcomeUnknown, "{err:?}");
+        assert!(path.with_extension("lost").exists());
+        assert_eq!(f.snapshot().await, None);
+        assert_eq!(
+            f.engine
+                .current_version(&f.ns, &other)
+                .await
+                .unwrap()
+                .snapshot_id,
+            None
+        );
+        std::fs::remove_file(path.with_extension("lost")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let release = path.with_extension("release");
+            if release.exists() {
+                std::fs::remove_file(&release).unwrap();
+            }
+            std::fs::write(path, "after").unwrap();
+            std::fs::write(
+                dir.path().join("scope"),
+                serde_json::to_vec(&scope).unwrap(),
+            )
+            .unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sql_pair_replays_after_catalog_loss",
+                    "--nocapture",
+                ])
+                .env("LH_ATOMIC_CHILD", dir.path())
+                .env("LH_ATOMIC_OP", op.0.to_string())
+                .spawn()
+                .unwrap();
+            let lost = path.with_extension("lost");
+            for _ in 0..400 {
+                if lost.exists() || child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let held = lost.exists();
+            let killed = child.kill();
+            let status = child.wait().unwrap();
+            std::fs::write(path.with_extension("release"), "").unwrap();
+            assert!(held, "catalog did not accept child request");
+            killed.unwrap();
+            assert_eq!(status.signal(), Some(9));
+        }
+    }
+    let fresh = Engine::connect(&config().unwrap()).await.unwrap();
+    let ids = if arm.is_some() {
+        let wrong = StatementScope::default();
+        assert_eq!(
+            fresh
+                .resume_atomic_sql(&wrong, op, dir.path())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::CommitConflict
+        );
+        fresh
+            .resume_atomic_sql(&scope, op, dir.path())
+            .await
+            .unwrap()
+    } else {
+        fresh
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        fresh
+            .resume_atomic_sql(&scope, evidence().operation, dir.path())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::OperationOutcomeUnknown
+    );
+    #[cfg(unix)]
+    if let Some(path) = &arm {
+        assert!(path.with_extension("lost").exists())
+    }
+    let mut update = [
+        "BEGIN",
+        "UPDATE src SET v=v+1 WHERE id=1",
+        "DELETE FROM dst WHERE id=1",
+        "ROLLBACK",
+    ]
+    .map(String::from);
+    assert!(
+        fresh
+            .execute_atomic_sql(&update, &scope, evidence().operation, dir.path())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(f.snapshot().await, Some(ids[1]));
+    update[3] = "COMMIT".into();
+    assert_eq!(
+        fresh
+            .execute_atomic_sql(&update, &scope, op, dir.path())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CommitConflict
+    );
+    let next = evidence().operation;
+    fresh
+        .execute_atomic_sql(&update, &scope, next, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap(),
+        ids
+    );
+    f.engine
+        .execute_atomic_sql(&update, &scope, next, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&f.run_raw("SELECT V FROM DB.S.SRC").await),
+        vec![vec!["11".to_string()]]
+    );
+    assert!(
+        rows(
+            &fresh
+                .execute("SELECT * FROM DST", &[scope.bindings[1].clone()], None)
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn interactive_atomic_overlay_and_rollback() {
+    use shirokuma_engine::engine::{AtomicReply, AtomicSession};
+    let Some(f) = Fixture::new(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    let other = f.new_table("B", &[("ID", "BIGINT"), ("V", "BIGINT")]).await;
+    let scope = StatementScope {
+        bindings: vec![f.raw_binding("A"), Binding::table("B", &f.ns, &other)],
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for end in ["ROLLBACK", "COMMIT"] {
+        let mut tx = AtomicSession::new(&f.engine, &scope, dir.path(), evidence().operation);
+        for sql in [
+            "BEGIN;",
+            "INSERT INTO a (id,v) VALUES (1,10)",
+            "INSERT INTO b (id,v) VALUES (1,20)",
+        ] {
+            tx.execute(sql).await.unwrap();
+        }
+        for (sql, n) in [("SELECT v FROM a", "10"), ("SELECT SUM(v) FROM b", "20")] {
+            let AtomicReply::Rows(r) = tx.execute(sql).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(rows(&r), vec![vec![n.to_string()]]);
+        }
+        assert_eq!(f.snapshot().await, None);
+        tx.execute(end).await.unwrap();
+        assert!(tx.execute("ROLLBACK").await.is_err());
+        assert_eq!(f.snapshot().await.is_some(), end == "COMMIT");
+    }
+}

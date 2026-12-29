@@ -193,7 +193,7 @@ export async function runStatement(
     auditStatement(event, sql, options.operationId);
     const execute = (text: string, operationId?: string) => executeStatement(d, key, text, { ...options, session, operationId }, event);
     const res = stripProfile(await (d.transaction
-      ? d.transaction(d.core,key,sql,session,options.operationId,execute)
+      ? d.transaction(d.core,key,sql,session,options.operationId,execute,options.allowed,auditActor(event))
       : execute(sql,options.operationId)), event);
     if (d.results && res.ok && !expiredDeadline(options.deadlineMs)) {
       // A failed session bookmark must not turn a committed DML into a retry.

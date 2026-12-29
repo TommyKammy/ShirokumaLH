@@ -302,3 +302,30 @@ def test_path_prefix_applies_to_login_sql_and_pages(server):
 def test_invalid_path_prefix(prefix):
     with pytest.raises(lh.InterfaceError):
         lh.connect("https://example.invalid", token="test", path_prefix=prefix)
+
+
+def test_retry_commit_keeps_operation_after_lost_reply(server, monkeypatch):
+    with connect(server) as conn:
+        attempts = []
+        run = conn._run_sql
+
+        def simulate(sql, **kwargs):
+            if sql == "COMMIT":
+                attempts.append(kwargs["operation_id"])
+                if len(attempts) == 1:
+                    raise lh.OperationalError("lost reply")
+            return run("SELECT simple", **kwargs)
+
+        monkeypatch.setattr(conn, "_run_sql", simulate)
+        conn.begin()
+        original = conn.transaction_id
+        with pytest.raises(lh.OperationalError, match="lost reply"):
+            conn.commit()
+        assert original and conn.in_transaction and conn.transaction_id == original
+        conn.commit()
+        assert attempts == [original, original]
+        assert not conn.in_transaction and conn.transaction_id is None
+        conn.begin()
+        assert conn.transaction_id != original
+        conn.rollback()
+        assert not conn.in_transaction and conn.transaction_id is None

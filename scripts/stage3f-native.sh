@@ -6,11 +6,13 @@ work=$(mktemp -d)
 pids=()
 project=""
 proxy=""
+worker=""
 bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM
+  if [[ -n "$worker" ]]; then kill "$worker" 2>/dev/null || true; fi
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   if [[ -n "${proxy:-}" ]]; then kill "$proxy" || true; fi
@@ -67,6 +69,10 @@ with socket.socket() as a, socket.socket() as b:
     print(a.getsockname()[1], b.getsockname()[1])
 PY
 )
+if [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]]; then
+  export SHIROKUMA_ATOMIC_DIR="$work/atomic-journal"
+  mkdir "$SHIROKUMA_ATOMIC_DIR"
+fi
 run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
@@ -76,12 +82,59 @@ run_engine() {
   fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
+if [[ "${1:-}" == --atomic-tests ]]; then
+  [[ -n "$project" ]] || exit 2
+  export RUST_TEST_THREADS=1
+  export LH_ATOMIC_ARM="$work/atomic"
+  python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ATOMIC_ARM" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$LH_ATOMIC_ARM.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$LH_ATOMIC_ARM.port")"
+  set -- --stream-tests
+fi
 if [[ "${1:-}" == --stream-tests ]]; then
   [[ -n "$project" ]] || { echo "--stream-tests requires --isolated" >&2; exit 2; }
   source deploy/native/env.sh
   export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   cargo test --offline --locked -p shirokuma-engine --test stream
   exit 0
+fi
+if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_TRACE_FILES="$work/files"
+  set -- --lost-commit "$@"
+fi
+unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL
+if [[ "${1:-}" == --client-crash ]]; then
+  export LH_CLIENT_KILL=1
+  set -- --merge-crash after
+fi
+if [[ "${1:-}" == --atomic-edge ]]; then
+  export LH_CLIENT_KILL=1 LH_EDGE_PAIR=1
+  set -- --merge-crash after
+fi
+if [[ "${1:-}" == --eight-dbt ]]; then
+  export LH_COMBINED="$work/dbt"
+  set -- --eight-live "${2:-}"
+fi
+if [[ "${1:-}" == --eight-live ]]; then
+  export LH_LIVE="$work/live"
+  set -- --eight "${2:-}"
+fi
+if [[ "${1:-}" == --eight ]]; then
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_EIGHT="$2"
+  set -- --merge-crash after
+fi
+if [[ "${1:-}" == --merge-crash ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_MERGE_HOLD=1
+  case "$2" in
+    before) export LH_BEFORE=1 ;;
+    after) unset LH_BEFORE ;;
+    *) exit 2 ;;
+  esac
+  set -- --lost-commit "$@"
 fi
 if [[ "${1:-}" == --before-commit ]]; then
   [[ "${2:-}" == --restart ]] || { echo "--before-commit requires --restart" >&2; exit 2; }
@@ -93,6 +146,7 @@ if [[ "${1:-}" == --lost-commit ]]; then
   [[ -n "$project" ]] || exit 2
   shift
   export LH_ARM="$work/arm"
+  if [[ -n "${LH_EDGE_PAIR:-}" ]]; then export LH_ATOMIC_ARM="$LH_ARM"; fi
   python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
   proxy=$!
   for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
@@ -109,9 +163,72 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
+  LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2" "$1"
+  exit 0
+fi
+if [[ "${1:-}" == --four ]]; then
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_four.py "$edge" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --compat78 ]]; then
-  [[ -n "$project" && ! -e "$2" ]] || exit 2
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
+  exit 0
+fi
+if [[ "${1:-}" == --merge-crash ]]; then
+  export PYTHONPATH=clients/python:scripts:clients/bi/tests
+  if [[ -n "${LH_LIVE:-}" ]]; then
+    python3 -B scripts/stage3f_four.py "$edge" "$LH_EIGHT" live &
+    worker=$!
+    for _ in {1..600}; do
+      [[ -f "$work/arm.lost" && -f "$LH_LIVE" ]] && break
+      kill -0 "$worker" || break
+      sleep 0.5
+    done
+    [[ -f "$work/arm.lost" && -f "$LH_LIVE" ]] || exit 1
+    kill -KILL "${pids[1]}" "${pids[0]}"
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    pids=()
+    touch "$work/arm.release"
+    start engine "$engine" run_engine
+    start edge "$edge" run_edge
+    touch "$LH_LIVE.ready"
+    wait "$worker"
+    worker=""
+    exit 0
+  fi
+  if [[ -n "${LH_EIGHT:-}" ]]; then
+    python3 -B scripts/stage3f_four.py "$edge" "$work/results" eight
+    export LH_RESULTS="$work/results"
+  fi
+  LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
+  export LH_MERGE_SESSION
+  probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
+  python3 -B "$probe_script" "$edge" start "$work/op" &
+  worker=$!
+  for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
+  [[ -f "$work/arm.lost" ]] || exit 1
+  kill -KILL "${pids[0]}"
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=("${pids[1]}")
+  if [[ -n "${LH_CLIENT_KILL:-}" ]]; then
+    kill -KILL "$worker"
+    rc=0; wait "$worker" 2>/dev/null || rc=$?; [[ "$rc" -eq 137 ]]
+    touch "$work/arm.release"
+  else
+    touch "$work/arm.release"
+    wait "$worker"
+  fi
+  worker=""
+  kill -KILL "${pids[0]}"
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=()
+  start engine "$engine" run_engine
+  start edge "$edge" run_edge
+  python3 -B "$probe_script" "$edge" retry "$work/op"
   exit 0
 fi
 if [[ "${1:-}" == --restart ]]; then

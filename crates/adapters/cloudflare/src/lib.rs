@@ -240,7 +240,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
                 )
             }),
         Request::SessionBatch { statements } => shirokuma_sql::session_batch::plan(&statements).map(|plan| json!({
-            "table":plan.table,"keys":plan.keys.iter().map(i64::to_string).collect::<Vec<_>>(),"sql":plan.sql,"read":plan.read
+            "table":plan.table,"keys":plan.keys.iter().map(i64::to_string).collect::<Vec<_>>(),"sql":plan.sql,"read":plan.read,"insertCheck":plan.insert_check
         })),
         Request::ClassifyOperation { sql } => {
             Ok(json!({"operation_id_required":account::operation_id_required(&sql)}))
@@ -363,7 +363,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             } else if a.is_merge() && tokens.first().is_some_and(|t| t.is_word("DELETE")) {
                 Some("delete")
             } else { None };
-            Ok(json!({"joined": joined,"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"copy_export":a.is_copy_export(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create(), "maintenance": a.is_maintenance()}))
+            Ok(json!({"write_table":shirokuma_sql::session_batch::direct_name(&tokens),"joined": joined,"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"copy_export":a.is_copy_export(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create(), "maintenance": a.is_maintenance()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
                 .map(|_| json!({"route":"warehouse", "ctas":true}))

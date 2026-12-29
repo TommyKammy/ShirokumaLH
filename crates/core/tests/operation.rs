@@ -1062,3 +1062,33 @@ fn same_key_replay_requires_a_measured_product_and_version() {
         );
     }
 }
+
+#[test]
+fn staged_control_matches_full_ledger_and_preserves_duplicate_window() {
+    let mut staged = Ledger::default();
+    let mut full = Ledger::default();
+    for i in [1, 2, 3, 2, 4, 1] {
+        let now = at_ms(T0_MS);
+        let id = v7(T0_MS, i);
+        let mut scratch = staged.control_stage(id);
+        let mut copy = full.clone();
+        let begin = |l: &mut Ledger| l.begin(req(id, OperationKind::Control, None), now).unwrap();
+        match (begin(&mut scratch), begin(&mut copy)) {
+            (Begun::New { epoch }, Begun::New { epoch: other }) => {
+                assert_eq!(epoch, other);
+                for l in [&mut scratch, &mut copy] {
+                    l.finish_without_changes(id, epoch, Some("ok".into()), now)
+                        .unwrap();
+                }
+                staged.publish_control(scratch).unwrap();
+                staged.purge(now);
+                copy.purge(now);
+                full = copy;
+            }
+            (Begun::Existing(a), Begun::Existing(b)) => assert_eq!(a, b),
+            _ => panic!("different admission"),
+        }
+        assert_eq!(staged, full);
+    }
+    assert_eq!(staged.purge(at_ms(T0_MS + 40 * DAY_MS)), 4);
+}

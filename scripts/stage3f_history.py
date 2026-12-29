@@ -7,9 +7,11 @@ import signal
 from pathlib import Path
 
 
-def latest(cur):
+def latest(cur, table="MART_SALES"):
+    if table not in ("MART_SALES", "monthly"):
+        raise ValueError(table)
     rows = cur.execute(
-        "SELECT committed_at, query_id FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('MART_SALES')) "
+        f"SELECT committed_at, query_id FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('{table}')) "
         "ORDER BY committed_at DESC LIMIT 2"
     ).fetchall()
     if not rows or not rows[0][1] or (len(rows) > 1 and rows[0][0] == rows[1][0]):
@@ -33,7 +35,7 @@ def changed(before, after):
     )
 
 
-def extract(cur, previous, seq, *, stream=False, journal=None):
+def extract(cur, previous, seq, *, stream=False, journal=None, interrupt=None):
     current = latest(cur)
     saved = json.loads(journal.read_text()) if journal and journal.exists() else None
     bounds = {"previous": previous, "current": current, "seq": seq}
@@ -54,6 +56,8 @@ def extract(cur, previous, seq, *, stream=False, journal=None):
         op = saved["operation"] if saved else operation()
         if journal and not saved:
             save(journal, dict(bounds, operation=op))
+            if interrupt == "prepared":
+                os.kill(os.getpid(), signal.SIGKILL)
         if not saved and seq == 3 and "LH_ARM" in os.environ:
             arm = Path(os.environ["LH_ARM"])
             arm.touch()
@@ -69,6 +73,8 @@ def extract(cur, previous, seq, *, stream=False, journal=None):
             if journal:
                 os.kill(os.getpid(), signal.SIGKILL)
         cur.execute(sql, operation_id=op)
+        if interrupt == "consumed":
+            os.kill(os.getpid(), signal.SIGKILL)
         if cur.execute("SELECT COUNT(*) FROM sales_delta").fetchone() != (0,):
             raise RuntimeError("stream not drained")
         groups = cur.execute(
@@ -101,4 +107,5 @@ if __name__ == "__main__":
             int(sys.argv[3]),
             stream=True,
             journal=Path(sys.argv[1]),
+            interrupt=sys.argv[4] if len(sys.argv) == 5 else None,
         )

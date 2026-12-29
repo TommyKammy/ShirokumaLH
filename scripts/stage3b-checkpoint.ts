@@ -74,7 +74,13 @@ function transaction(db: DatabaseSync) {
   };
 }
 
-async function generate(entries: number): Promise<{ db: DatabaseSync; generationMs: number }> {
+async function grants(service: AccountService) {
+  const result = await service.execute("admin", "SHOW GRANTS TO ROLE bulk_role");
+  if (result.kind !== "rows") throw new Error("Expected grant rows");
+  return result.rows.rows;
+}
+
+async function generate(entries: number) {
   const db = new DatabaseSync(":memory:");
   createOldSchema(db);
   const log = new PlainLog(db);
@@ -97,7 +103,7 @@ async function generate(entries: number): Promise<{ db: DatabaseSync; generation
   }
   if (log.head() !== entries) throw new Error(`expected ${entries} entries, got ${log.head()}`);
   const generationMs = performance.now() - t0;
-  return { db, generationMs };
+  return { db, generationMs, expectedGrants: await grants(service) };
 }
 
 function copyCanonical(source: DatabaseSync, target: DatabaseSync): void {
@@ -114,7 +120,7 @@ function copyCanonical(source: DatabaseSync, target: DatabaseSync): void {
   }
 }
 
-function replayWorker(mode: string, dbPath: string, expected: number, coreWasmPath: string): Record<string, unknown> {
+async function replayWorker(mode: string, dbPath: string, expected: number, coreWasmPath: string) {
   const db = new DatabaseSync(dbPath);
   const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(coreWasmPath)));
   const log = mode === "full"
@@ -132,9 +138,13 @@ function replayWorker(mode: string, dbPath: string, expected: number, coreWasmPa
   (globalThis as { gc?: () => void }).gc?.();
   const afterGc = process.memoryUsage();
   if (version !== expected) throw new Error(`replayed version ${version} != ${expected}`);
+  // Replay restores the original admin session and role. Opening it again
+  // would fail with "duplicate session key" and hide session loss.
+  const restoredGrants = await grants(service);
   db.close();
   return {
     mode,
+    restoredGrants,
     version,
     replay_ms: Number((t1 - t0).toFixed(3)),
     cpu_user_ms: Number((cpu1.user / 1000).toFixed(3)),
@@ -150,7 +160,7 @@ function replayWorker(mode: string, dbPath: string, expected: number, coreWasmPa
 async function measure(entries: number, coreWasmPath: string): Promise<Record<string, unknown>> {
   const work = mkdtempSync(join(tmpdir(), "shirokuma-checkpoint-"));
   try {
-    const { db: memoryDb, generationMs } = await generate(entries);
+    const { db: memoryDb, generationMs, expectedGrants } = await generate(entries);
     const plainPath = join(work, "plain.sqlite");
     const checkpointPath = join(work, "checkpoint.sqlite");
     const plain = new DatabaseSync(plainPath);
@@ -189,6 +199,11 @@ async function measure(entries: number, coreWasmPath: string): Promise<Record<st
     };
     const full = run("full");
     const checkpoint = run("checkpoint");
+    for (const replay of [full, checkpoint]) {
+      if (JSON.stringify(replay.restoredGrants) !== JSON.stringify(expectedGrants)) {
+        throw new Error("Restored grants differ from the original account");
+      }
+    }
     return {
       entries,
       generation_ms: Number(generationMs.toFixed(1)),
@@ -212,7 +227,7 @@ async function measure(entries: number, coreWasmPath: string): Promise<Record<st
 const args = process.argv.slice(2);
 if (args[0] === "worker") {
   const [, mode, dbPath, expected, coreWasmPath] = args;
-  const result = replayWorker(mode!, dbPath!, Number(expected), coreWasmPath!);
+  const result = await replayWorker(mode!, dbPath!, Number(expected), coreWasmPath!);
   console.log(JSON.stringify(result));
 } else if (args[0] === "measure") {
   const entries = Number(args[1]);

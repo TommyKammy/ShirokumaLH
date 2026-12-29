@@ -64,6 +64,17 @@ impl<'de> Deserialize<'de> for U128 {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AtomicChange {
+    namespace: String,
+    schema: i32,
+    table: U128,
+    uuid: String,
+    snapshot: String,
+    parent: Option<String>,
+    at: i64,
+}
+
 /// 状態を変える記録。正本はこの形のまま永続化し、写しに渡す。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -488,6 +499,12 @@ pub enum Entry {
         now: i64,
         #[serde(default)]
         schema_id: Option<i32>,
+    },
+    /// Publish all local transaction pins and statement history in one log entry.
+    AtomicPublished {
+        operation: U128,
+        // IDs are decimal strings so they survive a JavaScript round trip.
+        changes: Vec<AtomicChange>,
     },
     /// 旧い公開経路（操作IDなしの CREATE TABLE）で作った空表の物理UUIDを記録する。
     RegisterTableData {
@@ -1621,6 +1638,73 @@ impl Account {
                 changed: self.usage.add_storage(*bytes),
                 reply: json!({ "kind": "done" }),
             }),
+            Entry::AtomicPublished { operation, changes } => {
+                let mut catalog = self.catalog()?.clone();
+                let mut changed = false;
+                let mut records = BTreeMap::new();
+                let mut tables = std::collections::BTreeSet::new();
+                for AtomicChange {
+                    namespace,
+                    schema,
+                    table: id,
+                    uuid,
+                    snapshot,
+                    parent,
+                    at,
+                } in changes
+                {
+                    if !tables.insert(*id) {
+                        return Err(internal("Duplicate atomic table"));
+                    }
+                    let parse = |s: &str| {
+                        s.parse::<i64>()
+                            .map_err(|_| internal("Invalid atomic snapshot"))
+                    };
+                    let query = U128(
+                        shirokuma_core::operation::derived_operation_id(
+                            Timestamp(at.saturating_mul(1000)),
+                            operation.0,
+                            &id.0.to_be_bytes(),
+                        )
+                        .0,
+                    );
+                    let record = StatementSnapshot {
+                        operation: *operation,
+                        namespace: namespace.clone(),
+                        table: shirokuma_sql::control::physical_table(ObjectId(id.0)),
+                        table_uuid: uuid.clone(),
+                        snapshot_id: parse(snapshot)?,
+                        parent_snapshot_id: parent.as_deref().map(parse).transpose()?,
+                        schema_id: *schema,
+                        timestamp_ms: *at,
+                    };
+                    if let Some(existing) = self.statement_snapshots.get(&query) {
+                        if existing != &record {
+                            return Err(internal("Conflicting atomic snapshot"));
+                        }
+                        continue;
+                    }
+                    if records.insert(query, record).is_some() {
+                        return Err(internal("Duplicate atomic snapshot"));
+                    }
+                    changed |= catalog.observe_table_commit(
+                        Some(ObjectId(id.0)),
+                        uuid,
+                        Some(parse(snapshot)?),
+                        parent.as_deref().map(parse).transpose()?,
+                        Some(*at),
+                    )?;
+                }
+                changed |= !records.is_empty();
+                self.statement_snapshots.extend(records);
+                if changed {
+                    self.catalog = Some(catalog);
+                }
+                Ok(Applied {
+                    changed,
+                    reply: json!({"kind":"done"}),
+                })
+            }
             Entry::RegisterTableData { table, table_uuid } => {
                 let catalog = self
                     .catalog

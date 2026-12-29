@@ -194,6 +194,25 @@ impl RawRest {
         }
     }
 
+    pub(crate) async fn commit_tables(&self, changes: Vec<Value>) -> Result<CommitResponse> {
+        let prefix = self
+            .config
+            .prefix
+            .as_deref()
+            .map(|p| format!("/{}", encode_segment(p)))
+            .unwrap_or_default();
+        let response = self
+            .http
+            .post(format!("{}/v1{prefix}/transactions/commit", self.base))
+            .json(&json!({"table-changes":changes}))
+            .send()
+            .await?;
+        Ok(CommitResponse {
+            status: response.status().as_u16(),
+            body: response.json().await.unwrap_or(Value::Null),
+        })
+    }
+
     /// テーブルのコミット（`POST .../tables/{table}`）。`idempotency_key` を付けると冪等キーとして送る。
     /// 成否の判断は呼び出し側が行う（状態コードと本文をそのまま返す）。
     pub async fn commit(

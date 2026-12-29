@@ -77,6 +77,32 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
+// Trusted local Edge only. As with /v1/statements, the Edge binds and
+// authorizes the statement. The client cannot select the journal directory.
+#[derive(serde::Deserialize)]
+struct AtomicInput {
+    operation: String,
+    lines: Vec<String>,
+    scope: StatementScope,
+}
+
+async fn atomic_sql(
+    State(engine): State<Arc<Engine>>,
+    Json(input): Json<AtomicInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let dir = std::env::var_os("SHIROKUMA_ATOMIC_DIR")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ApiError(EngineError::unsupported("Local atomic journal is disabled")))?;
+    let op = parse_operation(&input.operation)?;
+    let snapshots = engine
+        .execute_atomic_sql(&input.lines, &input.scope, op, std::path::Path::new(&dir))
+        .await?;
+    let changes = Engine::atomic_publication(op, std::path::Path::new(&dir), &snapshots)?;
+    Ok(Json(
+        json!({"operation":input.operation,"tables":snapshots.len(),"changes":changes}),
+    ))
+}
+
 fn parse_operation(s: &str) -> ApiResult<OperationId> {
     uuid::Uuid::parse_str(s)
         .map(|u| OperationId(u.as_u128()))
@@ -804,6 +830,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/stats", get(runtime_stats))
         .route("/v1/stats/reset", post(reset_runtime_peaks))
         .route("/v1/audit", post(audit::append))
+        .route("/v1/operations/atomic", post(atomic_sql))
         .route("/v1/operations/insert", post(insert::run))
         .route("/v1/operations/reconcile", post(reconcile_data))
         .route("/v1/tables", post(create_table))

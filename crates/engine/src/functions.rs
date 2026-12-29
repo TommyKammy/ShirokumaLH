@@ -266,9 +266,295 @@ struct FunctionRewriter {
     upload_hex_in_values: bool,
 }
 
+fn same_column(a: &Ident, b: &Ident) -> bool {
+    a == b
+        || (a.quote_style.is_none()
+            && b.quote_style.is_none()
+            && a.value.eq_ignore_ascii_case(&b.value))
+}
+
+/// Resolve ANY against the same bound, policy-filtered session as the final query.
+pub(crate) async fn dynamic_pivot(ctx: &SessionContext, q: &mut ast::Query) -> Result<()> {
+    let ast::SetExpr::Select(sel) = q.body.as_mut() else {
+        return Ok(());
+    };
+    if let Some(ast::Top {
+        percent: false,
+        with_ties: false,
+        quantity: Some(ast::TopQuantity::Constant(n)),
+    }) = &sel.top
+        && q.limit_clause.is_none()
+        && q.fetch.is_none()
+    {
+        q.limit_clause = Some(ast::LimitClause::LimitOffset {
+            limit: Some(Expr::Value(Value::Number(n.to_string(), false).into())),
+            offset: None,
+            limit_by: vec![],
+        });
+        sel.top = None;
+    }
+    let [from] = sel.from.as_mut_slice() else {
+        return Ok(());
+    };
+    let ast::TableFactor::Pivot {
+        table,
+        value_column,
+        value_source,
+        ..
+    } = &mut from.relation
+    else {
+        return Ok(());
+    };
+    let ast::PivotValueSource::Any(order) = value_source else {
+        return Ok(());
+    };
+    let bad = || {
+        unsupported(
+            "ANY requires a projected text or integer column, ordered by that column, with 1 to 128 values",
+        )
+    };
+    let [Expr::Identifier(key)] = value_column.as_slice() else {
+        return Err(bad());
+    };
+    let ast::TableFactor::Derived { subquery, .. } = table.as_ref() else {
+        return Err(bad());
+    };
+    let ast::SetExpr::Select(inner) = subquery.body.as_ref() else {
+        return Err(bad());
+    };
+    let id = inner
+        .projection
+        .iter()
+        .find_map(|item| match item {
+            ast::SelectItem::UnnamedExpr(Expr::Identifier(id)) if same_column(id, key) => Some(id),
+            _ => None,
+        })
+        .ok_or_else(bad)?;
+    let options = match order.as_slice() {
+        [] => String::new(),
+        [o] if matches!(&o.expr,Expr::Identifier(sort) if same_column(sort,key))
+            && o.with_fill.is_none() =>
+        {
+            o.options.to_string()
+        }
+        _ => return Err(bad()),
+    };
+    let with = q.with.as_ref().map(ToString::to_string).unwrap_or_default();
+    let sql = format!("{with} SELECT DISTINCT {id} FROM {table} ORDER BY {id} {options} LIMIT 129");
+    let mut values = Vec::new();
+    for batch in ctx.sql(&sql).await?.collect().await? {
+        let col = batch.column(0);
+        for i in 0..batch.num_rows() {
+            if values.len() >= 128 {
+                return Err(bad());
+            }
+            let v = ScalarValue::try_from_array(col, i)?;
+            let lit = if v.is_null() {
+                Value::Null
+            } else {
+                match v {
+                    ScalarValue::Utf8(Some(s))
+                    | ScalarValue::Utf8View(Some(s))
+                    | ScalarValue::LargeUtf8(Some(s))
+                        if s.len() <= 256 =>
+                    {
+                        Value::SingleQuotedString(s)
+                    }
+                    ScalarValue::Int64(Some(n)) => Value::Number(n.to_string(), false),
+                    ScalarValue::Int32(Some(n)) => Value::Number(n.to_string(), false),
+                    _ => return Err(bad()),
+                }
+            };
+            values.push(ast::ExprWithAlias {
+                expr: Expr::Value(lit.into()),
+                alias: None,
+            });
+        }
+    }
+    if values.is_empty() {
+        return Err(bad());
+    }
+    *value_source = ast::PivotValueSource::List(values);
+    lower_pivot(&mut from.relation)
+}
+
+// Restrict pivots to explicit projections so no grouping column is lost.
+fn lower_pivot(node: &mut ast::TableFactor) -> Result<()> {
+    if let ast::TableFactor::Unpivot {
+        table,
+        value: Expr::Identifier(value),
+        name,
+        columns,
+        null_inclusion,
+        alias,
+    } = node
+    {
+        let bad = || unsupported("UNPIVOT requires explicit projected column names");
+        let ast::TableFactor::Derived { subquery, .. } = table.as_ref() else {
+            return Err(bad());
+        };
+        let ast::SetExpr::Select(inner) = subquery.body.as_ref() else {
+            return Err(bad());
+        };
+        if columns.is_empty() || columns.len() > 128 {
+            return Err(bad());
+        }
+        let mut remaining = inner
+            .projection
+            .iter()
+            .map(|item| match item {
+                ast::SelectItem::UnnamedExpr(Expr::Identifier(id))
+                | ast::SelectItem::ExprWithAlias { alias: id, .. } => Ok(id.clone()),
+                _ => Err(bad()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut labels = vec![];
+        let mut fields = vec![];
+        for c in columns {
+            let Expr::Identifier(id) = &c.expr else {
+                return Err(bad());
+            };
+            let idx = remaining
+                .iter()
+                .position(|a| same_column(a, id))
+                .ok_or_else(bad)?;
+            fields.push(remaining.remove(idx).to_string());
+            let label = c.alias.as_ref().unwrap_or(id);
+            labels.push(
+                Value::SingleQuotedString(if label.quote_style.is_none() {
+                    label.value.to_ascii_uppercase()
+                } else {
+                    label.value.clone()
+                })
+                .to_string(),
+            );
+        }
+        let mut projection = remaining
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        projection.push(format!("UNNEST([{}]) AS {name}", labels.join(",")));
+        projection.push(format!("UNNEST([{}]) AS {value}", fields.join(",")));
+        let filter = if matches!(null_inclusion, Some(ast::NullInclusion::IncludeNulls)) {
+            String::new()
+        } else {
+            format!(" WHERE {value} IS NOT NULL")
+        };
+        let suffix = alias
+            .as_ref()
+            .map(|a| format!(" AS {a}"))
+            .unwrap_or_default();
+        let sql = format!(
+            "(SELECT * FROM (SELECT {} FROM {table}) LHUP{filter}){suffix}",
+            projection.join(",")
+        );
+        let mut parser = Parser::new(&SnowflakeDialect {})
+            .try_with_sql(&sql)
+            .map_err(|_| bad())?;
+        *node = parser.parse_table_factor().map_err(|_| bad())?;
+        if parser.peek_token().token != Token::EOF {
+            return Err(bad());
+        }
+        return Ok(());
+    }
+    let ast::TableFactor::Pivot {
+        table,
+        aggregate_functions,
+        value_column,
+        value_source: ast::PivotValueSource::List(values),
+        default_on_null,
+        alias,
+    } = node
+    else {
+        return Ok(());
+    };
+    let bad = || unsupported("Expected static aggregate pivot over projected columns");
+    let ast::TableFactor::Derived { subquery, .. } = table.as_ref() else {
+        return Err(bad());
+    };
+    let ast::SetExpr::Select(sel) = subquery.body.as_ref() else {
+        return Err(bad());
+    };
+    let ([agg], [Expr::Identifier(key)]) =
+        (aggregate_functions.as_slice(), value_column.as_slice())
+    else {
+        return Err(bad());
+    };
+    let Expr::Function(f) = &agg.expr else {
+        return Err(bad());
+    };
+    let aggregate = single_name(&f.name).ok_or_else(bad)?;
+    if agg.alias.is_some() || !matches!(aggregate.as_str(), "SUM" | "MAX" | "MIN" | "AVG" | "COUNT")
+    {
+        return Err(bad());
+    }
+    let args = positional_exprs(f).ok_or_else(bad)?;
+    let [Expr::Identifier(metric)] = args.as_slice() else {
+        return Err(bad());
+    };
+    let mut groups = vec![];
+    let mut found = (None, None);
+    for item in &sel.projection {
+        let ast::SelectItem::UnnamedExpr(Expr::Identifier(id)) = item else {
+            return Err(bad());
+        };
+        if same_column(id, key) {
+            found.0 = Some(id);
+        } else if same_column(id, metric) {
+            found.1 = Some(id);
+        } else {
+            groups.push(id.to_string());
+        }
+    }
+    let (Some(key), Some(metric)) = found else {
+        return Err(bad());
+    };
+    let by = if groups.is_empty() {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", groups.join(","))
+    };
+    for v in values {
+        let Expr::Value(lit) = &v.expr else {
+            return Err(bad());
+        };
+        let col = v
+            .alias
+            .clone()
+            .unwrap_or_else(|| ast::Ident::with_quote('"', lit.to_string()));
+        let expr =
+            format!("{aggregate}(CASE WHEN {key} IS NOT DISTINCT FROM {lit} THEN {metric} END)");
+        let expr = match default_on_null.as_ref() {
+            None => expr,
+            Some(v @ Expr::Value(_)) => format!("COALESCE({expr},{v})"),
+            _ => return Err(bad()),
+        };
+        groups.push(format!("{expr} AS {col}"));
+    }
+    let suffix = alias
+        .as_ref()
+        .map(|a| format!(" AS {a}"))
+        .unwrap_or_default();
+    let sql = format!("(SELECT {} FROM {table}{by}){suffix}", groups.join(","));
+    let mut parser = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(&sql)
+        .map_err(|_| bad())?;
+    *node = parser.parse_table_factor().map_err(|_| bad())?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 impl VisitorMut for FunctionRewriter {
     type Break = EngineError;
 
+    fn post_visit_table_factor(&mut self, t: &mut ast::TableFactor) -> ControlFlow<EngineError> {
+        match lower_pivot(t) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
+        }
+    }
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EngineError> {
         if let Err(err) = rewrite_expr_inner(expr, self.upload_hex_in_values) {
             return ControlFlow::Break(err);
@@ -299,20 +585,75 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
     let Some(name) = single_name(&f.name) else {
         return Ok(());
     };
+    let over = match (name.as_str(), &f.over) {
+        (
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC",
+            Some(ast::WindowType::WindowSpec(spec)),
+        ) if spec.window_name.is_none()
+            && spec.order_by.is_empty()
+            && spec.window_frame.is_none() =>
+        {
+            format!(" OVER ({spec})")
+        }
+        ("RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC", Some(_)) => {
+            return Err(unsupported("Only full partition windows are supported"));
+        }
+        _ => String::new(),
+    };
     match name.as_str() {
-        "MODE" | "PERCENTILE_DISC" if f.over.is_some() => {
-            return Err(unsupported(format!("Windowed {name} is not supported")));
+        "MIN_BY" | "MAX_BY" => {
+            // positional_exprs rejects filters, windows and DISTINCT.
+
+            let args = positional_exprs(f).ok_or_else(|| unsupported("Expected two arguments"))?;
+            let [x, y] = args.as_slice() else {
+                return Err(unsupported("Expected two arguments"));
+            };
+            let dir = if name == "MIN_BY" { "ASC" } else { "DESC" };
+            *expr = parse_expr_sql(&format!(
+                "CASE WHEN COUNT({y})=0 THEN NULL ELSE FIRST_VALUE({x} ORDER BY {y} {dir} NULLS LAST) END"
+            ))?;
+        }
+        "CONDITIONAL_TRUE_EVENT" => {
+            let Some(ast::WindowType::WindowSpec(spec)) = f.over.take() else {
+                return Err(unsupported("Expected ordered window"));
+            };
+            if spec.window_frame.is_some() || spec.window_name.is_some() || spec.order_by.is_empty()
+            {
+                return Err(unsupported("Expected ordered window"));
+            }
+            let args = positional_exprs(f).ok_or_else(|| syntax("Invalid conditional event"))?;
+            let [x] = args.as_slice() else {
+                return Err(syntax("Expected one argument"));
+            };
+            *expr = parse_expr_sql(&format!(
+                "SUM(CASE WHEN ({x}) THEN 1 ELSE 0 END) OVER ({spec} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+            ))?;
+        }
+        "RATIO_TO_REPORT" => {
+            if over.is_empty() {
+                return Err(syntax("Expected OVER"));
+            }
+            f.over = None;
+            let args = positional_exprs(f).ok_or_else(|| syntax("Invalid ratio"))?;
+            let [x] = args.as_slice() else {
+                return Err(syntax("Expected one argument"));
+            };
+            *expr = parse_expr_sql(&format!(
+                "(CAST(({x}) AS DOUBLE) / NULLIF(SUM({x}){over},0))"
+            ))?;
         }
         "MODE" => {
+            f.over = None;
             let a = positional_exprs(f).ok_or_else(|| syntax("Invalid MODE"))?;
             let [x] = a.as_slice() else {
                 return Err(syntax("MODE expects one argument"));
             };
-            *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}))"))?;
+            *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
         "UNIFORM" => set_name(f, "__lh_uniform")?,
         "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
         "PERCENTILE_DISC" => {
+            f.over = None;
             let order = std::mem::take(&mut f.within_group);
             let [order] = order.as_slice() else {
                 return Err(syntax("Expected one ordering"));
@@ -335,7 +676,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 "ASC"
             };
             *expr = parse_expr_sql(&format!(
-                "array_element(array_agg({x} ORDER BY ({x}) {direction} NULLS LAST), greatest(1, CAST(ceil(count({x}) * {p}) AS BIGINT)))"
+                "array_element(array_sort(array_agg({x}){over}, '{direction}', 'NULLS LAST'), greatest(1, CAST(ceil(count({x}){over} * {p}) AS BIGINT)))"
             ))?;
         }
         "ANY_VALUE" => set_name(f, "first_value")?,
@@ -359,8 +700,14 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
-                ("REGEXP_SUBSTR", [x, y]) => {
-                    format!("array_element(regexp_match(({x}), '(' || ({y}) || ')'), 1)")
+                ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1,'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p]) => format!("__lh_substr_re({x},{y},{p},1,'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p, n]) => format!("__lh_substr_re({x},{y},{p},{n},'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p, n, flags]) => {
+                    format!("__lh_substr_re({x},{y},{p},{n},{flags},0)")
+                }
+                ("REGEXP_SUBSTR", [x, y, p, n, flags, g]) => {
+                    format!("__lh_substr_re({x},{y},{p},{n},{flags},{g})")
                 }
                 _ => return Err(unsupported(format!("Unsupported {name} arguments"))),
             };
@@ -1982,10 +2329,106 @@ impl ScalarUDFImpl for DateDiffFn {
     }
 }
 
+fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
+    let scalar = args.iter().all(|v| matches!(v, ColumnarValue::Scalar(_)));
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let mut values = Vec::new();
+    let mut last: Option<regex::Regex> = None;
+    for i in 0..arrays[0].len() {
+        let [
+            ScalarValue::Utf8(Some(text)),
+            ScalarValue::Utf8(Some(pattern)),
+            ScalarValue::Int64(Some(pos)),
+            ScalarValue::Int64(Some(n)),
+            ScalarValue::Utf8(Some(flags)),
+            ScalarValue::Int64(Some(group)),
+        ] = [
+            ScalarValue::try_from_array(&arrays[0], i)?,
+            ScalarValue::try_from_array(&arrays[1], i)?,
+            ScalarValue::try_from_array(&arrays[2], i)?,
+            ScalarValue::try_from_array(&arrays[3], i)?,
+            ScalarValue::try_from_array(&arrays[4], i)?,
+            ScalarValue::try_from_array(&arrays[5], i)?,
+        ]
+        else {
+            values.push(ScalarValue::Utf8(None));
+            continue;
+        };
+        if pos < 1 || n < 1 {
+            return Err(DataFusionError::Execution(
+                "Expected positive position and occurrence".into(),
+            ));
+        }
+        if !(0..=1024).contains(&group) || !flags.chars().all(|c| "icmse".contains(c)) {
+            return Err(DataFusionError::Execution(
+                "Invalid REGEXP_SUBSTR options".into(),
+            ));
+        }
+        let mut opts = String::new();
+        if flags
+            .rfind(['c', 'i'])
+            .is_some_and(|i| flags[i..].starts_with('i'))
+        {
+            opts.push('i');
+        }
+        for c in ['m', 's'] {
+            if flags.contains(c) {
+                opts.push(c);
+            }
+        }
+        let pattern = if opts.is_empty() {
+            pattern
+        } else {
+            format!("(?{opts}){pattern}")
+        };
+        let group = if group == 0 && flags.contains('e') {
+            1
+        } else {
+            group as usize
+        };
+        if last.as_ref().is_none_or(|r| r.as_str() != pattern) {
+            last = Some(
+                regex::Regex::new(&pattern)
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+            );
+        }
+        let start = if pos == 1 {
+            Some(0)
+        } else {
+            text.char_indices()
+                .nth((pos - 1) as usize)
+                .map(|(offset, _)| offset)
+        };
+        let found = start
+            .and_then(|start| {
+                last.as_ref()?
+                    .captures_iter(&text[start..])
+                    .nth((n - 1) as usize)
+            })
+            .and_then(|m| m.get(group).map(|v| v.as_str().to_owned()));
+        values.push(ScalarValue::Utf8(found));
+    }
+    finish_values(values, scalar, &DataType::Utf8)
+}
+
 /// Register Snowflake-compatible functions. DECODE uses a private function and
 /// does not shadow DataFusion's internal binary hex decode.
 pub(crate) fn register(ctx: &SessionContext) {
     compatibility::register(ctx);
+    ctx.register_udf(datafusion::logical_expr::create_udf(
+        "__lh_substr_re",
+        vec![
+            DataType::Utf8,
+            DataType::Utf8,
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Utf8,
+            DataType::Int64,
+        ],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(substr_re),
+    ));
     for (name, signature) in [
         ("__lh_mode", Signature::any(1, Volatility::Immutable)),
         (
@@ -2037,15 +2480,70 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, StringArray};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
-    #[test]
-    fn never_collapse_window_aggregates() {
-        for call in ["MODE(x)", "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x)"] {
-            rewrite_expr(&mut parse_expr_sql(call).unwrap()).unwrap();
-            for window in ["()", "(PARTITION BY k)"] {
-                let mut expr = parse_expr_sql(&format!("{call} OVER {window}")).unwrap();
-                assert!(rewrite_expr(&mut expr).is_err());
-            }
+    #[tokio::test]
+    async fn fourth_gap_boundaries() {
+        assert!(
+            run("SELECT MIN_BY(a,b) OVER () FROM (VALUES (1,2)) t(a,b)")
+                .await
+                .is_err()
+        );
+        assert!(
+            run("SELECT MAX_BY(DISTINCT a,b) FROM (VALUES (1,2)) t(a,b)")
+                .await
+                .is_err()
+        );
+        let included=run("SELECT col,val FROM (SELECT 1 AS a,CAST(NULL AS INT) AS b) UNPIVOT INCLUDE NULLS (val FOR col IN (a,b)) ORDER BY col").await.unwrap();
+        assert_eq!(included[1], vec![Some("B".into()), None]);
+
+        let rows=run("SELECT k,col,val FROM (SELECT 1 AS k, 10 AS a, CAST(NULL AS INT) AS b) UNPIVOT(val FOR col IN (a,b))").await.unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![Some("1".into()), Some("A".into()), Some("10".into())]]
+        );
+        let rows =
+            run("SELECT MIN_BY(g,n),MAX_BY(g,n) FROM (VALUES ('z',NULL),('b',2),('a',1)) t(g,n)")
+                .await
+                .unwrap();
+        assert_eq!(rows[0], vec![Some("a".into()), Some("b".into())]);
+        let rows = run("SELECT MIN_BY(g,n) FROM (VALUES ('z',CAST(NULL AS INT))) t(g,n)")
+            .await
+            .unwrap();
+        assert_eq!(rows[0], vec![None]);
+    }
+    #[tokio::test]
+    async fn third_gap_boundaries() {
+        let rows=run("SELECT * FROM (SELECT k,g,v FROM (VALUES (1,'a',7),(2,'b',8)) t(k,g,v)) PIVOT(SUM(V) FOR G IN ('a' AS aa,'b' AS bb)) ORDER BY k").await.unwrap();
+        assert_eq!(rows[0], vec![Some("1".into()), Some("7".into()), None]);
+        assert_eq!(rows[1], vec![Some("2".into()), None, Some("8".into())]);
+        let rows = run("SELECT RATIO_TO_REPORT(v) OVER () FROM (VALUES (3),(-3)) t(v)")
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![vec![None], vec![None]]);
+        let rows = run(
+            "SELECT REGEXP_SUBSTR('A1a2','a([0-9])',1,2,'ie'),REGEXP_SUBSTR('a','(a)',1,1,'e',2)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0], vec![Some("2".into()), None]);
+    }
+    #[tokio::test]
+    async fn regexp_empty_and_unicode() {
+        let rows=run("SELECT REGEXP_SUBSTR('', 'a*'),REGEXP_SUBSTR('あ1い2','[0-9]',3),REGEXP_SUBSTR('a','a',1,2)").await.unwrap();
+        assert_eq!(rows[0], [Some(String::new()), Some("2".into()), None]);
+    }
+    #[tokio::test]
+    async fn window_aggregates_keep_rows() {
+        let rows=run("SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k").await.unwrap();
+        assert_eq!(rows.len(), 5);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0].as_deref(), Some("1"));
+            assert_eq!(row[1].as_deref(), Some(if i < 3 { "1" } else { "9" }));
         }
+        assert!(
+            run("SELECT MODE(x) OVER (ORDER BY x) FROM (VALUES (1)) t(x)")
+                .await
+                .is_err()
+        );
     }
 
     fn session_with_table() -> SessionContext {

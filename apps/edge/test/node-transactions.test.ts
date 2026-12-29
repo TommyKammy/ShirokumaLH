@@ -23,7 +23,7 @@ it.each(["POLICY_VIOLATION", "INVALID_VALUE_FOR_TYPE", "OPERATION_OUTCOME_UNKNOW
       await send("a", "BEGIN");
       await send("a", update);
       await expect(send("a", "COMMIT")).rejects.toMatchObject({ code });
-      dispatch = transactions(db);
+      dispatch = transactions(db, () => Date.now() + 3600000);
       await send("b", "BEGIN");
       if (code === "OPERATION_OUTCOME_UNKNOWN") {
         await expect(send("a", "ROLLBACK")).rejects.toThrow("Resolve pending");
@@ -54,11 +54,136 @@ it("replays a completed COMMIT through the original MERGE ledger after restart",
     await send("BEGIN");
     await send("DELETE FROM T WHERE id=1");
     await send("COMMIT", "original");
-    await send("COMMIT", "original");
+    await send("COMMIT", "ORIGINAL");
     expect(calls.slice(-2)).toEqual([["MERGE", "original"], ["MERGE", "original"]]);
     await send("BEGIN");
     await expect(send("COMMIT", "original")).rejects.toThrow("Cannot reuse");
     await send("ROLLBACK");
+  } finally {
+    db.close();
+  }
+});
+
+
+it("expires abandoned reservations without silently resuming autocommit", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    let now = 0;
+    const dispatch = transactions(db, () => now);
+    const core = { call: () => ({ table: "T", keys: ["1"], sql: "MERGE" }) } as unknown as CoreWasm;
+    const send = (key: string, sql: string) =>
+      dispatch(core, key, sql, {} as SessionInfo, undefined, async () => new Response());
+    await send("a", "BEGIN");
+    await send("a", "DELETE FROM t WHERE id=1");
+    now += 1800000;
+    await send("b", "BEGIN");
+    await send("b", "DELETE FROM t WHERE id=1");
+    await expect(send("a", "COMMIT")).rejects.toThrow("Transaction aborted");
+    await send("a", "ROLLBACK");
+    await send("b", "ROLLBACK");
+  } finally {
+    db.close();
+  }
+});
+
+it("excludes direct DML and deferred reservations in both directions", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const core = {call: ({op}: {op:string}) => op === "classify"
+      ? {simple_update:true, write_table:["D","S","T"]}
+      : {table:"T", keys:["1"],sql:"MERGE"}} as unknown as CoreWasm;
+    const context = {database:"D",schema:"S"} as SessionInfo;
+    const dispatch = transactions(db);
+    const send = (key:string, sql:string, run = async () => new Response()) =>
+      dispatch(core,key,sql,context,"01947ca3-7ac6-7000-8000-000000000001",run);
+    const direct = "UPDATE D.S.T SET v=1";
+    await send("a","BEGIN");
+    await send("a","DELETE FROM t WHERE id=1");
+    await expect(send("b",direct)).rejects.toMatchObject({code:"COMMIT_CONFLICT"});
+    await send("a","ROLLBACK");
+    let finish!: (r: Response) => void;
+    const pending = send("b",direct,() => new Promise<Response>(res => { finish=res; }));
+    await send("a","BEGIN");
+    await expect(send("a","DELETE FROM t WHERE id=1")).rejects.toMatchObject({code:"COMMIT_CONFLICT"});
+    finish(new Response());
+    await pending;
+    await send("a","ROLLBACK");
+    await send("a","BEGIN");
+    await send("a","DELETE FROM t WHERE id=1");
+  } finally { db.close(); }
+});
+
+it("drains all overlapping point writes before admitting a mixed MERGE", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const dispatch = transactions(db);
+    const session = {database:"D",schema:"S"} as SessionInfo;
+    const core = {call:({statements}:{statements:string[]})=>({
+      table:"T",keys:[statements[0]!.slice(-1)],sql:"MERGE"
+    })} as unknown as CoreWasm;
+    const active:string[]=[];
+    const release=new Map<string,()=>void>();
+    const send=(id:string,text:string)=>dispatch(core,id,text,session,id,async sql=>{
+      if(sql!=="ROLLBACK"){
+        active.push(sql);
+        await new Promise<void>(resolve=>release.set(id,resolve));
+      }
+      return new Response();
+    });
+    const inputs=["UPDATE T SET v=v+1 WHERE id=1","UPDATE T SET v=v+2 WHERE id=2","UPDATE T SET v=v+3 WHERE id=3","DELETE FROM T WHERE id=4","UPDATE T SET v=v+3 WHERE id=5"];
+    for(const [i,sql] of inputs.entries()){
+      await send(String(i),"BEGIN");
+      await send(String(i),sql);
+    }
+    const jobs=inputs.map((_,i)=>send(String(i),"COMMIT"));
+    const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
+    await tick();
+    expect(active).toEqual(inputs.slice(0,2));
+    release.get("1")!();
+    await tick();
+    expect(active).toHaveLength(2);
+    release.get("0")!();
+    await tick();
+    expect(active).toEqual(inputs.slice(0,3));
+    release.get("2")!();
+    await tick();
+    expect(active[3]).toBe("MERGE");
+    release.get("3")!();
+    await tick();
+    expect(active[4]).toBe(inputs[4]);
+    release.get("4")!();
+    await Promise.all(jobs);
+  } finally { db.close(); }
+});
+
+it("resumes confirmed publication without submitting the atomic write again", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    let attempts = 0;
+    const account = {
+      publishAtomic(id: string) {
+        expect(id).toBe("op1");
+        if (++attempts === 1) throw new Error("publication interrupted");
+      },
+    } as unknown as import("../src/account/service").AccountService;
+    const restart = () => transactions(db, Date.now, { account, url: "unused" });
+    let dispatch = restart();
+    const core = {
+      call: ({ statements }: { statements: string[] }) => ({ table: statements[0] }),
+    } as unknown as CoreWasm;
+    const session = { database: "D", schema: "S" } as SessionInfo;
+    const payload = {
+      context: JSON.stringify([null, null, "D", "S", null]),
+      statements: ["T", "U"], locks: [], pending: "op1", confirmed: [{}, {}],
+    };
+    db.prepare("INSERT INTO point_batches VALUES (?,?)").run("a", JSON.stringify(payload));
+    const retry = (id?: string) =>
+      dispatch(core, "a", "COMMIT", session, id, async () => new Response());
+    await expect(retry()).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN" });
+    dispatch = restart();
+    expect((await retry()).ok).toBe(true);
+    expect((await retry("op1")).ok).toBe(true);
+    expect(attempts).toBe(2);
   } finally {
     db.close();
   }

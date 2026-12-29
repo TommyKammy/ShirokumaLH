@@ -141,6 +141,7 @@ export type InsertEngineRequest =
   | ({ stage: "send" } & DataIntent);
 
 export type SequenceRanges = Record<string, [string, string, number]>;
+export type AtomicChange = {namespace:string;schema:number;table:string; uuid:string; snapshot:string; parent:string|null; at:number};
 export type Entry =
   | { type: "reserve_sequences"; ids: Record<string, number> }
   | {type:"prepare_clone"; session:string; operation:string; sql:string; seed:string; now:number}
@@ -261,6 +262,7 @@ export type Entry =
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
+  | { type: "atomic_published"; operation:string; changes: AtomicChange[] }
   | { type: "register_table_data"; table: string; table_uuid: string }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
@@ -828,9 +830,9 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           : R extends { op: "stage_query_plan" } ? StageQueryPlan
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
-          : R extends { op: "session_batch" } ? { table: string; keys: string[]; sql: string; read: boolean }
+          : R extends { op: "session_batch" } ? { table: string; keys: string[]; sql: string; read: boolean; insertCheck?: string | null }
           : R extends { op: "classify" }
-            ? { route: Route; joined?: "update" | "delete" | null; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan; ml?: "train" | "infer" }
+            ? { route: Route; write_table?: string[] | null; joined?: "update" | "delete" | null; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan; ml?: "train" | "infer" }
             : R extends { op: "ai_context" } ? AiContext
             : R extends { op: "ml_plan" } ? MlPlan
             : R extends { op: "query_targets" } ? QueryTargets

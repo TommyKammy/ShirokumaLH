@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 fn invalid() -> Error {
     Error::new(
         ErrorCode::FeatureNotSupported,
-        "Expected disjoint integer ID updates/deletes on one table or SELECT id, column FROM table WHERE id = integer.",
+        "Expected one table, integer ID points, IN or bounded BETWEEN, at most 64 writes and 256 keys.",
     )
 }
 fn ident(t: &Token) -> Result<String> {
@@ -22,122 +22,483 @@ fn number(t: &Token) -> Result<i64> {
     let Kind::Number(n) = &t.kind else {
         return Err(invalid());
     };
-    n.parse().map_err(|_| invalid())
+    n.parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or_else(invalid)
 }
 pub struct Plan {
     pub table: String,
     pub keys: Vec<i64>,
     pub sql: String,
     pub read: bool,
+    pub insert_check: Option<String>,
 }
 
+#[derive(Default)]
+struct Row {
+    fields: BTreeMap<String, String>,
+    inserted: bool,
+    deleted: bool,
+}
+
+fn literal(ts: &[Token]) -> Result<String> {
+    let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    match ts {
+        [
+            Token {
+                kind: Kind::Str(v), ..
+            },
+        ] => Ok(quote(v)),
+        [
+            d,
+            Token {
+                kind: Kind::Str(v), ..
+            },
+        ] if d.is_word("DATE") => Ok(format!("DATE {}", quote(v))),
+        [n] if n.is_word("NULL") => Ok("NULL".into()),
+        [n] => numeric(n),
+        [sign, n] if sign.is_symbol("+") => numeric(n),
+        [sign, n] if sign.is_symbol("-") => {
+            if matches!(&n.kind, Kind::Number(s) if s.trim_start_matches('0') == "9223372036854775808")
+            {
+                return Ok("CAST('-9223372036854775808' AS BIGINT)".into());
+            }
+            Ok(format!("(-{})", numeric(n)?))
+        }
+        _ => Err(invalid()),
+    }
+}
+fn numeric(t: &Token) -> Result<String> {
+    let Kind::Number(s) = &t.kind else {
+        return Err(invalid());
+    };
+    if let Some((a, b)) = s.split_once('.') {
+        let digits = a.trim_start_matches('0').len() + b.len();
+        if digits > 38 || b.is_empty() || !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        return Ok(format!("CAST('{s}' AS DECIMAL({digits},{}))", b.len()));
+    }
+    if let Ok(value) = number(t) {
+        return Ok(value.to_string());
+    }
+    let magnitude = s.trim_start_matches('0');
+    if !(1..=38).contains(&magnitude.len()) || !magnitude.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "CAST('{magnitude}' AS DECIMAL({},0))",
+        magnitude.len()
+    ))
+}
+
+fn insert(tokens: &[Token]) -> Result<(String, i64, Row)> {
+    let [_, into, t, open, tail @ .., close] = tokens else {
+        return Err(invalid());
+    };
+    let i = tail
+        .iter()
+        .position(|x| x.is_symbol(")"))
+        .ok_or_else(invalid)?;
+    let [_, v, l, values @ ..] = &tail[i..] else {
+        return Err(invalid());
+    };
+    if !into.is_word("INTO")
+        || !open.is_symbol("(")
+        || !close.is_symbol(")")
+        || !v.is_word("VALUES")
+        || !l.is_symbol("(")
+    {
+        return Err(invalid());
+    }
+    let mut fields = BTreeMap::new();
+    let mut key = None;
+    let mut values = values.split(|t| t.is_symbol(","));
+    for col in tail[..i].split(|t| t.is_symbol(",")) {
+        let [c] = col else { return Err(invalid()) };
+        let val = values.next().ok_or_else(invalid)?;
+        if c.is_word("ID") {
+            let [id] = val else { return Err(invalid()) };
+            if key.replace(number(id)?).is_some() {
+                return Err(invalid());
+            }
+        } else if fields.insert(ident(c)?, literal(val)?).is_some() {
+            return Err(invalid());
+        }
+    }
+    if values.next().is_some() || fields.is_empty() {
+        return Err(invalid());
+    }
+    Ok((
+        ident(t)?,
+        key.ok_or_else(invalid)?,
+        Row {
+            fields,
+            inserted: true,
+            deleted: false,
+        },
+    ))
+}
+
+fn predicate(tokens: &[Token]) -> Result<Vec<i64>> {
+    match tokens {
+        [id, eq, n] if id.is_word("ID") && eq.is_symbol("=") => Ok(vec![number(n)?]),
+        [id, b, l, and, h] if id.is_word("ID") && b.is_word("BETWEEN") && and.is_word("AND") => {
+            let (lo, hi) = (number(l)?, number(h)?);
+            if hi < lo || hi.abs_diff(lo) >= 256 {
+                return Err(invalid());
+            }
+            Ok((lo..=hi).collect())
+        }
+        [id, op, l, items @ .., r]
+            if id.is_word("ID") && op.is_word("IN") && l.is_symbol("(") && r.is_symbol(")") =>
+        {
+            let mut keys = items
+                .split(|t| t.is_symbol(","))
+                .map(|item| match item {
+                    [n] => number(n),
+                    _ => Err(invalid()),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.len() > 256 {
+                return Err(invalid());
+            }
+            Ok(keys)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn preview(tokens: &[Token], rows: &BTreeMap<i64, Row>, table: &str) -> Result<(String, String)> {
+    let from = tokens
+        .iter()
+        .position(|t| t.is_word("FROM"))
+        .ok_or_else(invalid)?;
+    let [t, mut_tail @ ..] = &tokens[from + 1..] else {
+        return Err(invalid());
+    };
+    let target = ident(t)?;
+    if !table.is_empty() && table != target {
+        // Other tables are read through the normal bound session, without
+        // projecting any uncommitted values from the write target.
+        return preview(tokens, &BTreeMap::new(), "");
+    }
+    let mut cols = std::collections::BTreeSet::from(["ID".to_string()]);
+    let mut select = Vec::new();
+    for part in tokens[1..from].split(|t| t.is_symbol(",")) {
+        match part {
+            [c] => {
+                let col = ident(c)?;
+                cols.insert(col.clone());
+                select.push(col);
+            }
+            [agg, l, c, r] if l.is_symbol("(") && r.is_symbol(")") => {
+                let op = ident(agg)?;
+                if !matches!(op.as_str(), "SUM" | "COUNT" | "MIN" | "MAX" | "AVG") {
+                    return Err(invalid());
+                }
+                let col = if op == "COUNT" && c.is_symbol("*") {
+                    "*".into()
+                } else {
+                    let col = ident(c)?;
+                    cols.insert(col.clone());
+                    col
+                };
+                select.push(format!("{op}({col})"));
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let (tail, group) = match mut_tail {
+        [tail @ .., g, by, c] if g.is_word("GROUP") && by.is_word("BY") => {
+            let col = ident(c)?;
+            cols.insert(col.clone());
+            (tail, format!(" GROUP BY {col}"))
+        }
+        _ => (mut_tail, String::new()),
+    };
+    let condition = match tail {
+        [] => String::new(),
+        [w, c, is, n] if w.is_word("WHERE") && is.is_word("IS") && n.is_word("NULL") => {
+            let col = ident(c)?;
+            cols.insert(col.clone());
+            format!(" WHERE {col} IS NULL")
+        }
+        [w, c, is, no, n]
+            if w.is_word("WHERE") && is.is_word("IS") && no.is_word("NOT") && n.is_word("NULL") =>
+        {
+            let col = ident(c)?;
+            cols.insert(col.clone());
+            format!(" WHERE {col} IS NOT NULL")
+        }
+        [w, rest @ ..] if w.is_word("WHERE") => {
+            if let Ok(keys) = predicate(rest) {
+                format!(
+                    " WHERE ID IN ({})",
+                    keys.iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            } else {
+                let [c, op, rhs @ ..] = rest else {
+                    return Err(invalid());
+                };
+                let col = ident(c)?;
+                let Kind::Symbol(sym @ ("=" | ">" | "<" | ">=" | "<=" | "<>" | "!=")) = op.kind
+                else {
+                    return Err(invalid());
+                };
+                cols.insert(col.clone());
+                format!(" WHERE {col} {sym} {}", literal(rhs)?)
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    let mut projections = vec![];
+    for c in &cols {
+        let mut cases = String::new();
+        for (key, row) in rows {
+            if !row.deleted
+                && !row.inserted
+                && let Some(v) = row.fields.get(c)
+            {
+                cases += &format!(" WHEN LHT.ID={key} THEN {v}");
+            }
+        }
+        projections.push(if cases.is_empty() {
+            format!("LHT.{c} AS {c}")
+        } else {
+            format!("CASE{cases} ELSE LHT.{c} END AS {c}")
+        });
+    }
+    let mut inserts = String::new();
+    let mut filter = String::new();
+    for (key, row) in rows {
+        if row.deleted {
+            if !row.inserted {
+                filter += &format!(" AND LHT.ID <> {key}")
+            }
+        } else if row.inserted {
+            let mut values = Vec::new();
+            for c in &cols {
+                values.push(if c == "ID" {
+                    key.to_string()
+                } else {
+                    row.fields.get(c).ok_or_else(invalid)?.clone()
+                });
+            }
+            inserts += &format!(" UNION ALL SELECT {}", values.join(","));
+        }
+    }
+    let sql = format!(
+        "SELECT {} FROM (SELECT {} FROM {target} LHT WHERE TRUE{filter}{inserts}) LHVIEW{condition}{group}",
+        select.join(","),
+        projections.join(",")
+    );
+    if sql.len() > 65536 {
+        return Err(invalid());
+    }
+    Ok((target, sql))
+}
 pub fn plan(statements: &[String]) -> Result<Plan> {
     if statements.is_empty() || statements.len() > 65 {
         return Err(invalid());
     }
     let mut table = String::new();
-    let mut writes = BTreeMap::new();
-    let mut clauses = Vec::new();
-    for (index, sql) in statements.iter().enumerate() {
+    let mut rows = BTreeMap::<i64, Row>::new();
+    for (i, sql) in statements.iter().enumerate() {
         let mut tokens = tokenize(sql)?;
         if tokens.last().is_some_and(|t| t.is_symbol(";")) {
             tokens.pop();
         }
-        let [head @ .., w, k, eq, n] = tokens.as_slice() else {
-            return Err(invalid());
-        };
-        if !w.is_word("WHERE") || !k.is_word("ID") || !eq.is_symbol("=") {
+        let first = tokens.first().ok_or_else(invalid)?;
+        if first.is_word("SELECT") && i + 1 == statements.len() {
+            let (table, sql) = preview(&tokens, &rows, &table)?;
+            return Ok(Plan {
+                table,
+                sql,
+                keys: vec![],
+                read: true,
+                insert_check: None,
+            });
+        }
+        if i >= 64 {
             return Err(invalid());
         }
-        let key = number(n)?;
-        let (target, change) = match head {
-            [d, f, t] if d.is_word("DELETE") && f.is_word("FROM") => (ident(t)?, None),
-            [u, t, s, c, e, rest @ ..]
-                if u.is_word("UPDATE")
-                    && s.is_word("SET")
-                    && e.is_symbol("=")
-                    && !c.is_word("ID") =>
-            {
-                let col = ident(c)?;
-                let value = match rest {
-                    [v] => number(v)?.to_string(),
-                    [a, op, b] if ident(a)? == col && (op.is_symbol("+") || op.is_symbol("-")) => {
-                        format!(
-                            "LHT.{col} {} {}",
-                            if op.is_symbol("+") { "+" } else { "-" },
-                            number(b)?
-                        )
-                    }
-                    _ => return Err(invalid()),
-                };
-                (ident(t)?, Some((col, value)))
-            }
-            [s, id, comma, c, f, t]
-                if index + 1 == statements.len()
-                    && s.is_word("SELECT")
-                    && id.is_word("ID")
-                    && comma.is_symbol(",")
-                    && f.is_word("FROM") =>
-            {
-                let target = ident(t)?;
-                if !table.is_empty() && target != table {
+        if first.is_word("INSERT") {
+            let start = tokens
+                .iter()
+                .position(|t| t.is_word("VALUES"))
+                .ok_or_else(invalid)?
+                + 1;
+            let mut rest = &tokens[start..];
+            loop {
+                let end = rest
+                    .iter()
+                    .position(|t| t.is_symbol(")"))
+                    .ok_or_else(invalid)?;
+                let mut one = tokens[..start].to_vec();
+                one.extend_from_slice(&rest[..=end]);
+                let (name, key, row) = insert(&one)?;
+                if (!table.is_empty() && table != name)
+                    || rows.len() >= 256
+                    || rows.insert(key, row).is_some()
+                {
                     return Err(invalid());
                 }
-                let col = ident(c)?;
-                let (value, filter) = match writes.get(&key) {
-                    Some(None) => (format!("LHT.{col}"), " AND FALSE"),
-                    Some(Some((column, value))) if column == &col => (
-                        format!("CASE WHEN LHT.ID = {key} THEN {value} ELSE LHT.{col} END"),
-                        "",
-                    ),
-                    _ => (format!("LHT.{col}"), ""),
-                };
-                return Ok(Plan {
-                    table: target.clone(),
-                    keys: vec![],
-                    read: true,
-                    sql: format!(
-                        "SELECT LHT.ID,{value} AS {col} FROM {target} LHT WHERE LHT.ID = {key}{filter}"
-                    ),
-                });
+                table = name;
+                rest = &rest[end + 1..];
+                if rest.is_empty() {
+                    break;
+                }
+                if !rest[0].is_symbol(",") {
+                    return Err(invalid());
+                }
+                rest = &rest[1..];
             }
-            _ => return Err(invalid()),
-        };
-        if (!table.is_empty() && table != target) || writes.len() >= 64 || writes.contains_key(&key)
-        {
+            continue;
+        }
+        let idx = tokens
+            .iter()
+            .position(|t| t.is_word("WHERE"))
+            .ok_or_else(invalid)?;
+        let head = &tokens[..idx];
+        let name = ident(
+            head.get(if first.is_word("DELETE") { 2 } else { 1 })
+                .ok_or_else(invalid)?,
+        )?;
+        if !table.is_empty() && table != name {
             return Err(invalid());
         }
-        table = target;
-        let action = match &change {
-            Some((c, v)) => format!("UPDATE SET {c} = {v}"),
-            None => "DELETE".into(),
-        };
-        clauses.push(format!("WHEN MATCHED AND LHS.K = {key} THEN {action}"));
-        writes.insert(key, change);
+        table = name;
+        for k in predicate(&tokens[idx + 1..])? {
+            let row = rows.entry(k).or_default();
+            match head {
+                [d, f, _] if d.is_word("DELETE") && f.is_word("FROM") => row.deleted = true,
+                [u, _, s, assignments @ ..] if u.is_word("UPDATE") && s.is_word("SET") => {
+                    let mut assigned = std::collections::BTreeSet::new();
+                    for item in assignments.split(|t| t.is_symbol(",")) {
+                        let [c, e, rest @ ..] = item else {
+                            return Err(invalid());
+                        };
+                        if !e.is_symbol("=") || c.is_word("ID") || !assigned.insert(ident(c)?) {
+                            return Err(invalid());
+                        }
+                        let col = ident(c)?;
+                        let prior = row
+                            .fields
+                            .get(&col)
+                            .cloned()
+                            .unwrap_or_else(|| format!("LHT.{col}"));
+                        if row.inserted && !row.fields.contains_key(&col) {
+                            return Err(invalid());
+                        }
+                        let value = match rest {
+                            [a, op, b]
+                                if ident(a)? == col && (op.is_symbol("+") || op.is_symbol("-")) =>
+                            {
+                                format!(
+                                    "({prior} {} {})",
+                                    if op.is_symbol("+") { "+" } else { "-" },
+                                    numeric(b)?
+                                )
+                            }
+                            _ => literal(rest)?,
+                        };
+                        if !row.deleted {
+                            row.fields.insert(col, value);
+                        }
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        if rows.len() > 256 {
+            return Err(invalid());
+        }
     }
-    let keys: Vec<_> = writes.into_keys().collect();
+    let keys = rows.keys().copied().collect::<Vec<_>>();
     let ids = keys
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let source = keys
-        .iter()
-        .map(|id| format!("SELECT {id} AS K"))
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
+    // A single Values node avoids planning a union of up to 256 projections.
+    let source = if keys.len() == 1 {
+        format!("SELECT {ids} AS K")
+    } else {
+        let values = keys
+            .iter()
+            .map(|id| format!("({id})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("SELECT K FROM (VALUES {values}) LHV(K)")
+    };
+    let mut clauses = Vec::new();
+    let mut matched = BTreeMap::<String, Vec<String>>::new();
+    let mut inserts = Vec::new();
+    for (key, row) in rows {
+        if row.inserted {
+            if row.deleted {
+                continue;
+            }
+            inserts.push(key.to_string());
+            let c = row.fields.keys().cloned().collect::<Vec<_>>().join(",");
+            let v = row.fields.values().cloned().collect::<Vec<_>>().join(",");
+            clauses.push(format!(
+                "WHEN NOT MATCHED AND LHS.K={key} THEN INSERT (ID,{c}) VALUES ({key},{v})"
+            ));
+            continue;
+        }
+        let action = if row.deleted {
+            "DELETE".into()
+        } else {
+            let set = row
+                .fields
+                .iter()
+                .map(|(c, v)| format!("{c}={v}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("UPDATE SET {set}")
+        };
+        matched.entry(action).or_default().push(key.to_string());
+    }
+    for (action, points) in matched {
+        let guard = if points.len() == keys.len() {
+            String::new()
+        } else {
+            format!(" AND LHS.K IN ({})", points.join(","))
+        };
+        clauses.push(format!("WHEN MATCHED{guard} THEN {action}"));
+    }
+    if clauses.is_empty() {
+        clauses.push("WHEN MATCHED AND FALSE THEN DELETE".into());
+    }
     let sql = format!(
         "MERGE INTO {table} LHT USING ({source}) LHS ON LHT.ID=LHS.K AND LHT.ID IN ({ids}) {}",
         clauses.join(" ")
     );
+    if sql.len() > 65536 {
+        return Err(invalid());
+    }
+    let insert_check = (!inserts.is_empty()).then(|| {
+        format!(
+            "SELECT ID FROM {table} WHERE ID IN ({}) LIMIT 1",
+            inserts.join(",")
+        )
+    });
     Ok(Plan {
         table,
         keys,
         sql,
         read: false,
+        insert_check,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,7 +512,9 @@ mod tests {
         assert_eq!(batch.keys, [1, 50001]);
         assert!(crate::parse(&batch.sql).is_ok());
         for invalid in [
-            "DELETE FROM sales WHERE id=1",
+            "DELETE FROM sales WHERE id BETWEEN 1 AND 257",
+            "DELETE FROM sales WHERE id BETWEEN -1 AND 2",
+            "DELETE FROM sales WHERE id BETWEEN 0 AND 9223372036854775807",
             "DELETE FROM sales",
             "DELETE FROM other WHERE id=3",
             "UPDATE sales SET id=2 WHERE id=4",
@@ -162,6 +525,154 @@ mod tests {
             ops.pop();
         }
         ops.push("SELECT id, amount FROM sales WHERE id=50001".into());
-        assert!(plan(&ops).unwrap().sql.ends_with("AND FALSE"));
+        assert!(plan(&ops).unwrap().sql.contains("AND LHT.ID <> 50001"));
+    }
+}
+
+#[test]
+fn range_and_insert() {
+    let mut ops = vec![
+        "INSERT INTO t (id,v) VALUES (3,8)".to_owned(),
+        "UPDATE t SET v=v+1 WHERE id BETWEEN 1 AND 3".into(),
+        "UPDATE t SET v=v-2 WHERE id=3".into(),
+    ];
+    let p = plan(&ops).unwrap();
+    assert_eq!(p.keys, [1, 2, 3]);
+    assert!(p.sql.contains("((8 + 1) - 2)"));
+    crate::parse(&p.sql).unwrap();
+    ops.push("SELECT SUM(v) FROM t WHERE id BETWEEN 1 AND 3".into());
+    crate::parse(&plan(&ops).unwrap().sql).unwrap();
+}
+
+/// Conservative name for direct-write exclusion. Unknown syntax uses a global fence.
+pub fn direct_name(tokens: &[Token]) -> Option<Vec<String>> {
+    let (first, mut rest) = tokens.split_first()?;
+    if first.is_word("DELETE") {
+        if !rest.first()?.is_word("FROM") {
+            return None;
+        }
+        rest = &rest[1..];
+    } else if first.is_word("INSERT")
+        || first.is_word("MERGE")
+        || first.is_word("TRUNCATE")
+        || first.is_word("COPY")
+    {
+        while rest.first().is_some_and(|t| {
+            ["INTO", "OVERWRITE", "TABLE"]
+                .iter()
+                .any(|kw| t.is_word(kw))
+        }) {
+            rest = &rest[1..];
+        }
+    } else if !first.is_word("UPDATE") {
+        return None;
+    }
+    let mut parts = vec![];
+    loop {
+        parts.push(match &rest.first()?.kind {
+            Kind::Word(w) => w.to_ascii_uppercase(),
+            Kind::Quoted(q) => q.clone(),
+            _ => return None,
+        });
+        if !rest.get(1).is_some_and(|t| t.is_symbol(".")) {
+            break;
+        }
+        rest = &rest[2..];
+    }
+    (parts.len() <= 3).then_some(parts)
+}
+
+#[test]
+fn typed_values_and_sets() {
+    let mut s = vec![
+        "INSERT INTO t (name,id,net,d) VALUES ('O''Brien',1,2.30,DATE '2024-02-29')".to_owned(),
+        "UPDATE t SET net=net+0.01 WHERE id IN (2,1,2)".into(),
+    ];
+    let p = plan(&s).unwrap();
+    assert_eq!(p.keys, [1, 2]);
+    crate::parse(&p.sql).unwrap();
+    assert!(p.sql.contains("'O''Brien'"));
+    s.push("SELECT name, SUM(net), COUNT(*) FROM t WHERE net>1.00 GROUP BY name".into());
+    crate::parse(&plan(&s).unwrap().sql).unwrap();
+    for bad in [
+        "INSERT INTO t (id,a,a) VALUES(1,2,3)",
+        "INSERT INTO t (id,a) VALUES(1,2,3)",
+        "UPDATE t SET x=3 WHERE id IN ()",
+        "UPDATE t SET x=1e3 WHERE id=1",
+        "SELECT COUNT(*) FROM t WHERE id=1 OR id=2",
+    ] {
+        assert!(plan(&[bad.into()]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn multiple_values_and_nulls() {
+    let mut sql = vec![
+        "INSERT INTO t (id,a,b) VALUES (1,NULL,2),(2,'x',3)".into(),
+        "UPDATE t SET a=NULL,b=b+2 WHERE ID IN (1,2)".into(),
+    ];
+    assert_eq!(plan(&sql).unwrap().keys, vec![1, 2]);
+    sql.push("SELECT COUNT(*) FROM t WHERE a IS NULL".into());
+    assert!(plan(&sql).unwrap().read);
+    for bad in [
+        "INSERT INTO t(id,a) VALUES(1,NULL),(1,3)",
+        "UPDATE t SET a=1,a=NULL WHERE id=1",
+        "INSERT INTO t(id,a) VALUES(1,NULL),",
+    ] {
+        assert!(plan(&[bad.into()]).is_err());
+    }
+}
+
+#[test]
+fn coalesce_identical_mutations() {
+    let plan = plan(&[
+        "UPDATE t SET a=a+1 WHERE id BETWEEN 1 AND 64".into(),
+        "DELETE FROM t WHERE id=2".into(),
+    ])
+    .unwrap();
+    assert_eq!(plan.sql.matches("WHEN MATCHED").count(), 2);
+    assert!(plan.sql.contains("LHS.K IN (2) THEN DELETE"));
+    assert_eq!(plan.keys.len(), 64);
+}
+
+#[test]
+fn expanded_bounds() {
+    for n in [65, 256, 257] {
+        let p = plan(&[format!("UPDATE t SET v=v+1 WHERE id BETWEEN 1 AND {n}")]);
+        assert_eq!(p.is_ok(), n <= 256);
+    }
+}
+
+#[test]
+fn separate_read_target() {
+    let p = plan(&[
+        "UPDATE a SET v=42 WHERE id=1".into(),
+        "SELECT id,v FROM b".into(),
+    ])
+    .unwrap();
+    assert!(p.read && p.table == "B" && !p.sql.contains("42"));
+}
+
+#[test]
+fn signed_and_fixed_point_boundaries() {
+    for (literal, expected) in [
+        (
+            "-9223372036854775808",
+            "CAST('-9223372036854775808' AS BIGINT)",
+        ),
+        ("+9223372036854775807", "9223372036854775807"),
+        ("99999999999999999999999999999999999999", "DECIMAL(38,0)"),
+        ("0.12345678901234567890123456789012345678", "DECIMAL(38,38)"),
+    ] {
+        let batch = plan(&[format!("UPDATE t SET v={literal} WHERE id=1")]).unwrap();
+        assert!(batch.sql.contains(expected), "{}", batch.sql);
+        crate::parse(&batch.sql).unwrap();
+    }
+    for sql in [
+        "UPDATE t SET v=100000000000000000000000000000000000000 WHERE id=1",
+        "UPDATE t SET v=1 WHERE id=9223372036854775808",
+        "UPDATE t SET v=1.12345678901234567890123456789012345678 WHERE id=1",
+    ] {
+        assert!(plan(&[sql.into()]).is_err());
     }
 }

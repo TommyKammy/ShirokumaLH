@@ -152,7 +152,120 @@ def probe(port, phase, path):
                     assert reader.execute(
                         "SELECT * FROM points ORDER BY id"
                     ).fetchall() == [(1, 15), (3, 30)]
+                    cur.execute("BEGIN")
+                    cur.execute("UPDATE points SET amount=amount+1 WHERE id=1")
+                    for direct in (
+                        "/*update*/ UPDATE TEST_DB.S.points SET amount=0",
+                        "DELETE FROM points WHERE id=3",
+                        "INSERT INTO points VALUES (4,11)",
+                        "MERGE INTO points t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE",
+                    ):
+                        try:
+                            reader.execute(direct)
+                        except lh.Error as err:
+                            assert err.code == "COMMIT_CONFLICT", err
+                        else:
+                            raise AssertionError(direct)
+                    reader.execute("UPDATE sales SET id=4 WHERE id=4")
+                    cur.execute("ROLLBACK")
+                    reader.execute("UPDATE points SET amount=15 WHERE id=1")
+                    print("OK direct DML exclusion", flush=True)
                     print("OK native point transaction", flush=True)
+                    for action in ("ROLLBACK", "COMMIT"):
+                        cur.execute("BEGIN")
+                        cur.execute("INSERT INTO points (id,amount) VALUES (2,20)")
+                        cur.execute(
+                            "UPDATE points SET amount=amount+3 WHERE id BETWEEN 1 AND 3"
+                        )
+                        cur.execute("UPDATE points SET amount=amount-1 WHERE id=2")
+                        cur.execute("UPDATE points SET amount=amount+1 WHERE id=1")
+                        assert cur.execute(
+                            "SELECT SUM(amount) FROM points WHERE id BETWEEN 1 AND 3"
+                        ).fetchone() == (74,)
+                        assert sorted(
+                            cur.execute(
+                                "SELECT id,amount FROM points WHERE id BETWEEN 1 AND 3"
+                            ).fetchall()
+                        ) == [(1, 19), (2, 22), (3, 33)]
+                        assert reader.execute(
+                            "SELECT COUNT(*) FROM points"
+                        ).fetchone() == (2,)
+                        cur.execute(action)
+                    assert reader.execute(
+                        "SELECT * FROM points ORDER BY id"
+                    ).fetchall() == [(1, 19), (2, 22), (3, 33)]
+                    cur.execute("BEGIN")
+                    cur.execute("DELETE FROM points WHERE id BETWEEN 1 AND 2")
+                    assert cur.execute(
+                        "SELECT COUNT(*) FROM points WHERE id BETWEEN 1 AND 3"
+                    ).fetchone() == (1,)
+                    cur.execute("ROLLBACK")
+                    cur.execute("BEGIN")
+                    try:
+                        cur.execute("INSERT INTO points (id,amount) VALUES (2,999)")
+                    except lh.Error as e:
+                        assert e.code == "COMMIT_CONFLICT", e
+                    else:
+                        raise AssertionError("duplicate insert")
+                    cur.execute("ROLLBACK")
+                    print("OK session mixed writes, ranges and reads", flush=True)
+                    cur.execute(
+                        "CREATE TABLE typed (id BIGINT, label VARCHAR, sold DATE, net NUMBER(12,2))"
+                    )
+                    cur.execute(
+                        "INSERT INTO typed VALUES (1,'old',DATE '2024-01-01',10.20),(3,'other',DATE '2024-02-01',3.00)"
+                    )
+                    cur.execute("BEGIN")
+                    cur.execute(
+                        "INSERT INTO typed (label,id,sold,net) VALUES ('雪''山',2,DATE '2024-02-29',12.30)"
+                    )
+                    cur.execute("UPDATE typed SET label='雪''山' WHERE id=1")
+                    cur.execute("UPDATE typed SET sold=DATE '2024-02-29' WHERE id=1")
+                    cur.execute("UPDATE typed SET net=net+0.15 WHERE id IN (2,1,1)")
+                    from datetime import date
+                    from decimal import Decimal
+
+                    wanted = [
+                        (1, "雪'山", date(2024, 2, 29), Decimal("10.35")),
+                        (2, "雪'山", date(2024, 2, 29), Decimal("12.45")),
+                    ]
+                    sql = "SELECT id,label,sold,net FROM typed WHERE id IN (1,2)"
+                    assert sorted(cur.execute(sql).fetchall()) == wanted
+                    assert cur.execute(
+                        "SELECT label,COUNT(*),SUM(net) FROM typed WHERE sold=DATE '2024-02-29' GROUP BY label"
+                    ).fetchall() == [("雪'山", 2, Decimal("22.80"))]
+                    assert cur.execute(
+                        "SELECT MIN(net),MAX(net) FROM typed WHERE net>10.00"
+                    ).fetchall() == [(Decimal("10.35"), Decimal("12.45"))]
+                    cur.execute("COMMIT")
+                    assert sorted(reader.execute(sql).fetchall()) == wanted
+                    cur.execute("BEGIN")
+                    cur.execute("INSERT INTO typed (id,label,sold,net) VALUES (4,NULL,NULL,5.50),(5,'test',DATE '2024-02-28',NULL)")
+                    cur.execute("UPDATE typed SET label=NULL,net=net+1 WHERE id IN (3,4)")
+                    check = "SELECT id,label,net FROM typed WHERE label IS NULL"
+                    expected = [(3,None,Decimal("4.00")),(4,None,Decimal("6.50"))]
+                    assert sorted(cur.execute(check).fetchall()) == expected
+                    assert cur.execute("SELECT COUNT(*) FROM typed WHERE net IS NOT NULL").fetchone() == (4,)
+                    cur.execute("COMMIT")
+                    assert sorted(reader.execute(check).fetchall()) == expected
+                    assert reader.execute("SELECT net FROM typed WHERE id=5").fetchone() == (None,)
+                    print("OK multi-row, multi-column and nulls",flush=True)
+                    from shirokumalh.recovery import TableGroup
+                    for name in ("multi_a","multi_b"):
+                        cur.execute(f"CREATE TABLE {name} (id BIGINT,v BIGINT)")
+                        cur.execute(f"INSERT INTO {name} VALUES "+",".join(f"({i},0)" for i in range(256)))
+                    for finish in ("rollback","commit"):
+                        group=TableGroup({"a":cur,"b":reader}).begin()
+                        cur.execute("UPDATE multi_a SET v=v+1 WHERE id BETWEEN 0 AND 255")
+                        reader.execute("UPDATE multi_b SET v=v+2 WHERE id BETWEEN 0 AND 255")
+                        assert cur.execute("SELECT SUM(v) FROM multi_b").fetchone()==(0,)
+                        assert cur.execute("SELECT SUM(v) FROM multi_a").fetchone()==(256,)
+                        getattr(group,finish)()
+                        expected=0 if finish=="rollback" else 256
+                        assert reader.execute("SELECT SUM(v) FROM multi_a").fetchone()==(expected,)
+                        assert cur.execute("SELECT SUM(v) FROM multi_b").fetchone()==(expected*2,)
+                    print("OK independent two-table group, 256 keys",flush=True)
+                    print("OK typed writes, IN and GROUP BY", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
 

@@ -1,6 +1,7 @@
 """Run the original 78 expressions through the local native SQL API."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -51,13 +52,258 @@ def second_gap(cur, dest):
     )
 
     for row in results:
-        if not row["match"] and not (
-            row["expression"] == "TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')"
-            and str(row.get("actual")) == "2024-01-01 00:00:00+00:00"
-            or row["expression"] == "REGEXP_SUBSTR('a12b34','[0-9]+',1,2)"
-            and row.get("error") == "FEATURE_NOT_SUPPORTED"
-        ):
+        if not row["match"]:
             raise AssertionError(row)
+
+
+def third_gap(cur, dest):
+    """Multi-row analytical contracts, with explicit NULL and tie handling."""
+    prefix = "WITH s AS (SELECT * FROM (VALUES (1,'A',10),(2,'A',20),(3,'B',5),(4,'B',NULL)) t(id,g,v)) "
+    cases = {
+        "control": ("SELECT COUNT(*),SUM(v) FROM s", [(4, 35)]),
+        "qualify": (
+            "SELECT id FROM s QUALIFY ROW_NUMBER() OVER(PARTITION BY g ORDER BY id)=1 ORDER BY id",
+            [(1,), (3,)],
+        ),
+        "lag": (
+            "SELECT LAG(v,1,0) OVER(ORDER BY id) FROM s ORDER BY id",
+            [(0,), (10,), (20,), (5,)],
+        ),
+        "frame": (
+            "SELECT SUM(v) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s ORDER BY id",
+            [(10,), (30,), (25,), (5,)],
+        ),
+        "group_all": (
+            "SELECT g,SUM(v) FROM s GROUP BY ALL ORDER BY g",
+            [("A", 30), ("B", 5)],
+        ),
+        "sets": (
+            "SELECT g,SUM(v) FROM s GROUP BY GROUPING SETS ((g),()) ORDER BY g NULLS LAST",
+            [("A", 30), ("B", 5), (None, 35)],
+        ),
+        "count_if": ("SELECT COUNT_IF(v>6) FROM s", [(2,)]),
+        "ratio": (
+            "SELECT RATIO_TO_REPORT(v) OVER(PARTITION BY g) FROM s WHERE g='B' ORDER BY id",
+            [(1,), (None,)],
+        ),
+        "listagg": (
+            "SELECT LISTAGG(g,',') WITHIN GROUP (ORDER BY id) FROM s",
+            [("A,A,B,B",)],
+        ),
+        "median": ("SELECT MEDIAN(v) FROM s", [(10,)]),
+        "percentile": (
+            "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM s",
+            [(10,)],
+        ),
+        "ignore": (
+            "SELECT LAST_VALUE(v) IGNORE NULLS OVER(ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY id",
+            [(10,), (20,), (5,), (5,)],
+        ),
+        "pivot": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT (SUM(v) FOR g IN ('A','B'))",
+            [(30, 5)],
+        ),
+        "anti": (
+            "SELECT id FROM s a WHERE NOT EXISTS (SELECT 1 FROM s b WHERE b.g=a.g AND b.id>a.id) ORDER BY id",
+            [(2,), (4,)],
+        ),
+        "regex_group": (
+            "SELECT REGEXP_SUBSTR('ab42','([a-z]+)([0-9]+)',1,1,'e',2)",
+            [("42",)],
+        ),
+        "div0null": ("SELECT DIV0NULL(10,NULL)", [(0,)]),
+    }
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {
+            "sql": prefix + sql,
+            "expected": expected,
+            "match": False,
+        }
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as error:
+            row.update(error=error.code, detail=str(error)[:180])
+    dest.with_suffix(".gap3.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    if failures:
+        raise AssertionError(failures)
+    print(
+        f"Third gap: {len(results) - len(failures)}/{len(results)} matched, gaps: {failures}"
+    )
+
+
+def fourth_gap(cur, dest):
+    base = "WITH s AS (SELECT * FROM (VALUES (1,'B',3),(1,'A',7),(2,'A',5),(2,'A',9)) t(k,g,v)) "
+    cases = {
+        "any": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(SUM(v) FOR g IN (ANY))",
+            [(21, 3)],
+        ),
+        "desc": (
+            "SELECT * FROM (SELECT k,g,v FROM s) PIVOT(MAX(v) FOR g IN (ANY ORDER BY G DESC)) ORDER BY k",
+            [(1, 3, 7), (2, None, 9)],
+        ),
+        "min": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(MIN(v) FOR g IN ('A','B'))",
+            [(5, 3)],
+        ),
+        "count": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(COUNT(v) FOR g IN ('B','C'))",
+            [(1, 0)],
+        ),
+        "avg": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(AVG(v) FOR g IN ('A','B'))",
+            [(7, 3)],
+        ),
+        "default": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(SUM(v) FOR g IN ('C') DEFAULT ON NULL (0))",
+            [(0,)],
+        ),
+        "by_name": (
+            "SELECT 1 AS a,2 AS b UNION ALL BY NAME SELECT 3 AS b,4 AS a ORDER BY a",
+            [(1, 2), (4, 3)],
+        ),
+        "exclude": (
+            "SELECT * EXCLUDE g FROM s ORDER BY k,v",
+            [(1, 3), (1, 7), (2, 5), (2, 9)],
+        ),
+        "top": ("SELECT TOP 2 v FROM s ORDER BY v DESC", [(9,), (7,)]),
+        "rollup": (
+            "SELECT k,SUM(v) FROM s GROUP BY ROLLUP(k) ORDER BY k NULLS LAST",
+            [(1, 10), (2, 14), (None, 24)],
+        ),
+        "nested": (
+            "SELECT k,SUM(SUM(v)) OVER() FROM s GROUP BY k ORDER BY k",
+            [(1, 24), (2, 24)],
+        ),
+        "conditional": (
+            "SELECT CONDITIONAL_TRUE_EVENT(v>5) OVER(ORDER BY v) FROM s ORDER BY v",
+            [(0,), (0,), (1,), (2,)],
+        ),
+        "min_by": ("SELECT MIN_BY(g,v),MAX_BY(g,v) FROM s", [("B", "A")]),
+        "any_value": ("SELECT ANY_VALUE(g) FROM s WHERE k=2", [("A",)]),
+        "percent_rank": (
+            "SELECT PERCENT_RANK() OVER(ORDER BY v) FROM s WHERE k=1 ORDER BY v",
+            [(0,), (1,)],
+        ),
+        "unpivot": (
+            "SELECT val FROM (SELECT 1 AS a,2 AS b) UNPIVOT(val FOR col IN (a,b)) ORDER BY val",
+            [(1,), (2,)],
+        ),
+    }
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(".gap4.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    print("Fourth gap", failures)
+    if failures:
+        raise AssertionError(failures)
+
+
+def fifth_gap(cur, dest):
+    base = "WITH s AS (SELECT * FROM (VALUES (1,3),(2,5),(3,7),(4,NULL)) t(x,y)) "
+    cases = {
+        "slope": ("SELECT REGR_SLOPE(y,x) FROM s", [(2,)]),
+        "intercept": ("SELECT REGR_INTERCEPT(y,x) FROM s", [(1,)]),
+        "regr_count": ("SELECT REGR_COUNT(y,x) FROM s", [(3,)]),
+        "corr": ("SELECT ROUND(CORR(y,x),6) FROM s", [(1,)]),
+        "variance": ("SELECT VARIANCE(y) FROM s", [(4,)]),
+        "stddev": ("SELECT STDDEV(y) FROM s", [(2,)]),
+        "median_null": ("SELECT MEDIAN(y),COUNT(y) FROM s", [(5, 3)]),
+        "ntile": (
+            "SELECT NTILE(2) OVER(ORDER BY x) FROM s ORDER BY x",
+            [(1,), (1,), (2,), (2,)],
+        ),
+        "lead_ignore": (
+            "SELECT LEAD(y) IGNORE NULLS OVER(ORDER BY x DESC) FROM s ORDER BY x",
+            [(None,), (3,), (5,), (7,)],
+        ),
+        # No matching rows => NULL per https://docs.snowflake.com/en/sql-reference/functions/count_if
+        "running_count": (
+            "SELECT COUNT_IF(y>3) OVER(ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY x",
+            [(None,), (1,), (2,), (2,)],
+        ),
+        "json_null": ("SELECT IS_NULL_VALUE(PARSE_JSON('null'))", [(True,)]),
+        "json_size": ("SELECT ARRAY_SIZE(PARSE_JSON('[1,null,3]'))", [(3,)]),
+        "json_bad": ("SELECT TRY_PARSE_JSON('{') IS NULL", [(True,)]),
+        "nested": ("""SELECT PARSE_JSON('{"a":[1,5]}'):a[1]::INT""", [(5,)]),
+        "split_neg": ("SELECT SPLIT_PART('a/b/c','/',-1)", [("c",)]),
+        "iso": (
+            "SELECT WEEKISO(DATE '2021-01-01'),YEAROFWEEKISO(DATE '2021-01-01')",
+            [(53, 2020)],
+        ),
+    }
+    compare_gap(cur, dest, base, cases, 5)
+
+
+def sixth_gap(cur, dest):
+    base = (
+        "WITH s AS (SELECT * FROM (VALUES (1,3),(2,5),(3,7),(4,NULL),(NULL,8)) t(x,y)) "
+    )
+    cases = {
+        "avgx": ("SELECT REGR_AVGX(y,x) FROM s", [(2,)]),
+        "avgy": ("SELECT REGR_AVGY(y,x) FROM s", [(5,)]),
+        "sxx": ("SELECT REGR_SXX(y,x) FROM s", [(2,)]),
+        "syy": ("SELECT REGR_SYY(y,x) FROM s", [(8,)]),
+        "sxy": ("SELECT REGR_SXY(y,x) FROM s", [(4,)]),
+        "r2": ("SELECT ROUND(REGR_R2(y,x),6) FROM s", [(1,)]),
+        "empty_pairs": (
+            "SELECT REGR_COUNT(y,x) FROM s WHERE x IS NULL OR y IS NULL",
+            [(0,)],
+        ),
+        "constant_x": ("SELECT REGR_SLOPE(y,1) FROM s", [(None,)]),
+        "singleton": ("SELECT STDDEV_SAMP(x) FROM s WHERE x=2", [(None,)]),
+        "cov_pop": ("SELECT ROUND(COVAR_POP(y,x)*3,6) FROM s", [(4,)]),
+        "cov_samp": ("SELECT COVAR_SAMP(y,x) FROM s", [(2,)]),
+        "negative": ("SELECT REGR_SLOPE(-y,x) FROM s", [(-2,)]),
+        "null_eq": ("SELECT EQUAL_NULL(NULL,0),EQUAL_NULL(NULL,NULL)", [(False, True)]),
+        "bad_cast": ("SELECT TRY_TO_DECIMAL('1000',3,0)", [(None,)]),
+        "iso_boundary": (
+            "SELECT WEEKISO(DATE '2019-12-30'),YEAROFWEEKISO(DATE '2019-12-30')",
+            [(1, 2020)],
+        ),
+        "leap": (
+            "SELECT CAST(ADD_MONTHS(DATE '2020-02-29',12) AS VARCHAR)",
+            [("2021-02-28",)],
+        ),
+    }
+    compare_gap(cur, dest, base, cases, 6)
+
+
+def compare_gap(cur, dest, base, cases, number):
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(f".gap{number}.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    print(f"Gap {number}", failures)
+    if failures:
+        raise AssertionError(failures)
 
 
 def verify(results):
@@ -192,6 +438,48 @@ def measure(port, dest):
         dest.write_text(json.dumps(results, default=str, indent=2))
         verify(results)
         second_gap(cur, dest)
+        third_gap(cur, dest)
+        fourth_gap(cur, dest)
+        fifth_gap(cur, dest)
+        sixth_gap(cur, dest)
+        if os.getenv("SHIROKUMA_SESSION_TX") == "1":
+            cur.execute(
+                "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"
+            )
+            cur.execute("INSERT INTO limits_tx VALUES (1,0,0,0)")
+            cur.execute("BEGIN")
+            cur.execute(
+                "UPDATE limits_tx SET v=-9223372036854775808,n="
+                + "9" * 38
+                + ",f=0."
+                + "1" * 38
+                + " WHERE id=1"
+            )
+            cur.execute("COMMIT")
+            values = cur.execute("SELECT v,n,f FROM limits_tx").fetchone()
+            assert tuple(map(str, values)) == (
+                "-9223372036854775808",
+                "9" * 38,
+                "0." + "1" * 38,
+            ), values
+            print("OK signed minimum and 38-digit transaction round trip")
+        assert (
+            cur.execute(
+                "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"
+            ).fetchall()
+            == [(1, 1)] * 3 + [(1, 9)] * 2
+        )
+        assert cur.execute(
+            "SELECT REGEXP_SUBSTR('雪1雪2','[0-9]',3), REGEXP_SUBSTR('a1','[0-9]',1,2)"
+        ).fetchone() == ("2", None)
+        assert (
+            str(
+                cur.execute(
+                    "SELECT TO_TIMESTAMP_TZ('2024-02-29T23:00:00-03:30')"
+                ).fetchone()[0]
+            )
+            == "2024-02-29 23:00:00-03:30"
+        )
         assert cur.execute(
             "SELECT MODE(x), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1),(2),(3),(3),(NULL)) t(x)"
         ).fetchall() == [(3, 2)]

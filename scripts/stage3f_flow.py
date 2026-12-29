@@ -11,11 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def run_flow(port, token, cur, db, wh, local_api, directory):
-    from stage3f_history import extract, latest
-    from stage3f_mart import check_chart, read_token, saved_chart
-    from stage3f_million import CATEGORIES, load_sales
-
+def dbt_runner(port, token, directory):
     root = Path(__file__).resolve().parents[1]
     project = root / "clients/dbt"
     dest = Path(directory).resolve()
@@ -30,11 +26,11 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     )
     timings = {}
 
-    def invoke(name, command, low, high):
+    def invoke(name, command, low, high, *, op=None, interrupt=None, stage="monthly"):
         started = time.perf_counter()
         folder = dest / name
         args = [
-            os.environ["LH_DBT_PYTHON"],
+            os.environ.get("LH_DBT_PYTHON", sys.executable),
             str(project / "run.py"),
             command,
             "--profiles-dir",
@@ -46,7 +42,32 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             "--vars",
             json.dumps({"initial": low == 0, "low": low, "high": high}),
         ]
-        subprocess.run(args, cwd=project / "mart", env=env, check=True)
+        child = env.copy()
+        child.pop("LH_DBT_PAUSE", None)
+        child.pop("LH_DBT_OPERATION", None)
+        if op:
+            child["LH_DBT_OPERATION"] = op
+        if interrupt:
+            marker = folder / f"{stage}.accepted"
+            child["LH_DBT_STAGE"] = stage
+            child["LH_DBT_PAUSE"] = str(marker)
+            with subprocess.Popen(args, cwd=project / "mart", env=child) as proc:
+                try:
+                    while not marker.exists():
+                        if (
+                            proc.poll() is not None
+                            or time.perf_counter() - started > 150
+                        ):
+                            raise RuntimeError(f"{stage} acknowledgement not reached")
+                        time.sleep(0.05)
+                    interrupt()
+                finally:
+                    proc.kill()
+                    status = proc.wait(timeout=15)
+                assert status == -signal.SIGKILL
+            timings[name] = round(time.perf_counter() - started, 3)
+            return
+        subprocess.run(args, cwd=project / "mart", env=child, check=True)
         result = json.loads((folder / "run_results.json").read_text())
         timings[name] = round(time.perf_counter() - started, 3)
         expected = {
@@ -71,6 +92,15 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
                 raise RuntimeError("incomplete lineage")
         return result
 
+    return invoke, timings, dest, env, root
+
+
+def run_flow(port, token, cur, db, wh, local_api, directory):
+    from stage3f_history import extract, latest
+    from stage3f_mart import check_chart, read_token, saved_chart
+    from stage3f_million import CATEGORIES, load_sales
+
+    invoke, timings, dest, env, root = dbt_runner(port, token, directory)
     invoke("seed", "seed", 0, 1)
     assert cur.execute(
         "SELECT category FROM category_map ORDER BY code"

@@ -2787,6 +2787,23 @@ export class AccountService {
   }
 
   /** 実行中の主体が変わっていないことと、トークンの範囲を現在も満たすことを確かめる。 */
+  /** Local Edge only: use the canonical session, not the query replica. */
+  publishAtomic(operation:string,changes: import("../core/types").AtomicChange[]) {
+    this.apply({type:"atomic_published",operation,changes});
+  }
+
+  bindAtomic(session: string, sql: string, allowed?: Capability[], actor?: StatementActor) {
+    this.assertOperationActor(session, allowed, actor, sql);
+    const core = this.checkedState();
+    core.call({op:"usable_warehouse", session});
+    const {bound} = core.call({op:"bind", session, sql, operation:random128(),
+      ...(allowed === undefined ? {} : {allowed})});
+    if (bound.kind !== "request" || bound.request.bindings.length !== 1 ||
+        bound.request.views?.length || bound.request.streams?.length || bound.request.stages?.length)
+      throw edgeError("FEATURE_NOT_SUPPORTED","Expected one ordinary table per atomic target.");
+    return bound.request;
+  }
+
   private assertOperationActor(session: string, allowed: Capability[] | undefined, actor: StatementActor | undefined, sql?: string): void {
     if (actor) checkActor(this.sessionInfo(session), actor);
     if (sql !== undefined) this.checkScope(session, sql, allowed);

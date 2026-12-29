@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,6 +18,17 @@ class Proxy(BaseHTTPRequestHandler):
             arm.rename(arm.with_suffix(".lost"))
         except FileNotFoundError:
             return False
+        if os.getenv("LH_MERGE_HOLD") or (
+            os.getenv("LH_ATOMIC_ARM")
+            and arm.with_suffix(".lost").read_text() == "after"
+            and os.name == "posix"
+        ):
+            for _ in range(600):
+                if arm.with_suffix(".release").exists():
+                    if os.getenv("LH_ATOMIC_ARM"):
+                        arm.with_suffix(".release").unlink(missing_ok=True)
+                    break
+                time.sleep(0.1)
         self.close_connection = True
         return True
 
@@ -33,6 +45,13 @@ class Proxy(BaseHTTPRequestHandler):
                 and "/tables/" in self.path
                 and b"add-snapshot" in data
             )
+            atomic = (
+                self.path.endswith("/transactions/commit")
+                and os.getenv("LH_ATOMIC_ARM")
+                and arm.exists()
+            )
+            if atomic and arm.read_text() == "before" and self.consume_fault():
+                return
             if snapshot and os.getenv("LH_BEFORE") and self.consume_fault():
                 return
             conn.request(
@@ -47,6 +66,27 @@ class Proxy(BaseHTTPRequestHandler):
             )
             response = conn.getresponse()
             body = response.read()
+            if atomic and response.status in (200, 204) and self.consume_fault():
+                return
+            if snapshot and response.status == 200 and os.getenv("LH_TRACE_FILES"):
+                for update in json.loads(data)["updates"]:
+                    if update["action"] == "add-snapshot":
+                        summary = update["snapshot"]["summary"]
+                        if not int(summary.get("deleted-data-files", 0)):
+                            continue
+                        with Path(os.environ["LH_TRACE_FILES"]).open("a") as trace:
+                            print(
+                                json.dumps(
+                                    [
+                                        int(summary.get(k, 0))
+                                        for k in (
+                                            "deleted-data-files",
+                                            "added-data-files",
+                                        )
+                                    ]
+                                ),
+                                file=trace,
+                            )
             # Lakekeeper supplies its own URI. Keep the client on the test proxy.
             if "/v1/config" in self.path and response.status == 200:
                 config = json.loads(body)
@@ -56,6 +96,7 @@ class Proxy(BaseHTTPRequestHandler):
             if (
                 snapshot
                 and response.status == 200
+                and not os.getenv("LH_ATOMIC_ARM")
                 and not os.getenv("LH_BEFORE")
                 and self.consume_fault()
             ):

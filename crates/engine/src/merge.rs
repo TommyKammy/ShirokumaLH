@@ -402,7 +402,26 @@ pub(super) fn prepare<'a>(
         )?);
         let projection = physical_projection(target)?;
         let mut changed = inserted.clone();
-        // Preserve file order and wait for both writes even if one fails.
+        // Bound concurrent rewrites by the largest input. On unknown size or
+        // large row counts, avoid overlapping full decoded files.
+        let width = affected
+            .iter()
+            .filter_map(|&i| tasks.get(i as usize))
+            .map(|t| match (t.file_size_in_bytes(), t.record_count()) {
+                (1..=4_194_304, Some(1..=60_000)) => 4,
+                (1..=8_388_608, Some(1..=120_000)) => 2,
+                _ => 1,
+            })
+            .min()
+            .unwrap_or(1);
+        // Preserve file order and wait for every started write even on failure.
+        // join_all alone polls CPU-heavy Parquet encoders on one thread.
+        // Keep the existing decoded-file budget and skip task overhead for one file.
+        let parallel = width > 1
+            && affected.len() > 1
+            && tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            });
         let mut work = affected.into_iter().map(|file| {
             let (tasks, raw, physical, arms, projection, evidence) =
                 (&tasks, &raw, &physical, &arms, &projection, &evidence);
@@ -438,12 +457,27 @@ pub(super) fn prepare<'a>(
                 if !deleted.is_empty() {
                     batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
                 }
-                let added = dml::write_data_files(table, batches, evidence).await?;
+                let added = if parallel {
+                    // Dropping the statement also aborts pending writes.
+                    let mut tasks = tokio::task::JoinSet::new();
+                    let table = table.clone();
+                    let evidence = *evidence;
+                    tasks.spawn(
+                        async move { dml::write_data_files(&table, batches, &evidence).await },
+                    );
+                    tasks
+                        .join_next()
+                        .await
+                        .expect("one file writer")
+                        .map_err(|_| EngineError::internal("MERGE file writer stopped"))??
+                } else {
+                    dml::write_data_files(table, batches, evidence).await?
+                };
                 Ok::<_, EngineError>((task.data_file_path().to_string(), added, changed))
             }
         });
         while work.len() > 0 {
-            for result in futures::future::join_all(work.by_ref().take(2)).await {
+            for result in futures::future::join_all(work.by_ref().take(width)).await {
                 let (path, added, updated) = result?;
                 change.added_data.extend(added);
                 change.removed.insert(path);
