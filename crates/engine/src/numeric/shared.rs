@@ -177,13 +177,30 @@ fn finish(scale: i8, average: bool) -> ScalarUDF {
     )
 }
 
-// The scale is fixed for each group. Narrow only after checking the unscaled
-// signed value. The remaining keys stay exact, including 38-digit negatives.
+// Split each signed unscaled value into a full-width page base and an offset.
 #[derive(Debug, Default)]
 struct Keys {
-    compact: roaring::RoaringBitmap,
+    pages: Vec<(i128, roaring::RoaringBitmap)>,
     wide: datafusion::common::HashSet<i128>,
     scale: i8,
+}
+
+// Cap the number of bitmap containers for sparse inputs. Page ownership
+// is local: a merge re-routes every key using the receiving page directory.
+const PAGE_BITS: u32 = 22;
+const PAGE_MASK: i128 = (1 << PAGE_BITS) - 1;
+
+impl Keys {
+    fn page(&mut self, base: i128) -> Option<&mut roaring::RoaringBitmap> {
+        if let Some(i) = self.pages.iter().position(|(key, _)| *key == base) {
+            return Some(&mut self.pages[i].1);
+        }
+        if self.pages.len() == 4 {
+            return None;
+        }
+        self.pages.push((base, roaring::RoaringBitmap::new()));
+        Some(&mut self.pages.last_mut()?.1)
+    }
 }
 
 impl Accumulator for Keys {
@@ -193,8 +210,8 @@ impl Accumulator for Keys {
             .downcast_ref::<Decimal128Array>()
             .ok_or_else(|| DataFusionError::Internal("Expected decimal keys".into()))?;
         for x in xs.iter().flatten() {
-            if let Ok(n) = i32::try_from(x) {
-                self.compact.insert(n as u32);
+            if let Some(page) = self.page(x & !PAGE_MASK) {
+                page.insert((x & PAGE_MASK) as u32);
             } else {
                 self.wide.insert(x);
             }
@@ -203,8 +220,11 @@ impl Accumulator for Keys {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut bytes = Vec::with_capacity(self.compact.serialized_size());
-        self.compact.serialize_into(&mut bytes)?;
+        let mut bytes = Vec::new();
+        for (base, page) in &self.pages {
+            bytes.extend_from_slice(&base.to_le_bytes());
+            page.serialize_into(&mut bytes)?;
+        }
         let values = Decimal128Array::from_iter_values(self.wide.iter().copied())
             .with_precision_and_scale(38, self.scale)?;
         Ok(vec![
@@ -225,7 +245,20 @@ impl Accumulator for Keys {
             .downcast_ref::<ListArray>()
             .ok_or_else(|| DataFusionError::Internal("Expected wide keys".into()))?;
         for bytes in sets.iter().flatten() {
-            self.compact |= roaring::RoaringBitmap::deserialize_from(bytes)?;
+            use std::io::Read;
+            let mut input = bytes;
+            while !input.is_empty() {
+                let mut prefix = [0; 16];
+                input.read_exact(&mut prefix)?;
+                let base = i128::from_le_bytes(prefix);
+                let values = roaring::RoaringBitmap::deserialize_from(&mut input)?;
+                if let Some(page) = self.page(base) {
+                    *page |= values;
+                } else {
+                    self.wide
+                        .extend(values.iter().map(|v| base | i128::from(v)));
+                }
+            }
         }
         for list in lists.iter().flatten() {
             self.update_batch(&[list])?;
@@ -234,19 +267,20 @@ impl Accumulator for Keys {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        // At most 2^32 distinct signed 32-bit values. Even the sum of all
-        // positives or all negatives fits in i64.
-        let small = self
-            .compact
-            .iter()
-            .map(|x| i64::from(x as i32))
-            .sum::<i64>();
         let mut total = DecimalTotal {
-            total: i256::from_i128(small.into()),
-            count: self.compact.len(),
+            total: i256::from_i128(0),
+            count: 0,
             scale: self.scale,
             average: false,
         };
+        for (base, page) in &self.pages {
+            // At most 2^22 offsets below 2^22. Multiply the signed base
+            // in 256 bits before cancellation across positive/negative pages.
+            let offsets = page.iter().map(i128::from).sum::<i128>();
+            let sum = i256::from_i128(*base) * i256::from_i128(page.len().into())
+                + i256::from_i128(offsets);
+            total.add(sum, page.len())?;
+        }
         for &x in &self.wide {
             total.add(i256::from_i128(x), 1)?;
         }
@@ -254,14 +288,21 @@ impl Accumulator for Keys {
     }
 
     fn size(&self) -> usize {
-        let stats = self.compact.statistics();
         std::mem::size_of::<Self>()
             + self.wide.capacity() * 17
-            + stats.n_containers as usize * 32
+            + self.pages.capacity() * std::mem::size_of::<(i128, roaring::RoaringBitmap)>()
+            + self
+                .pages
+                .iter()
+                .map(|(_, p)| {
+                    let stats = p.statistics();
+                    stats.n_containers as usize * 32
             // roaring 0.11.5 reports bitset capacity in bits. Each dense
             // container covers 2^16 bits, regardless of the number of keys.
             + stats.n_bitset_containers as usize * (65536 / 8)
             + (stats.n_bytes_array_containers + stats.n_bytes_run_containers) as usize
+                })
+                .sum::<usize>()
     }
 }
 
@@ -282,4 +323,53 @@ fn aggregate(input: DataType, scale: i8) -> Arc<AggregateUDF> {
             DataType::new_list(DataType::Decimal128(38, scale), true),
         ]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_routes_partial_pages_by_value_not_slot() {
+        let large = 10i128.pow(37);
+        let values = [
+            large,
+            -large,
+            1,
+            1 << 25,
+            1 << 28,
+            1 << 32,
+            -1,
+            0,
+            -large + 1,
+        ];
+        let mut merged = Keys::default();
+        for reverse in [false, true] {
+            let mut part = values;
+            if reverse {
+                part.reverse();
+            }
+            let mut local = Keys::default();
+            local
+                .update_batch(&[Arc::new(Decimal128Array::from(part.to_vec()))])
+                .unwrap();
+            let arrays = local
+                .state()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_array().unwrap())
+                .collect::<Vec<_>>();
+            merged.merge_batch(&arrays).unwrap();
+        }
+        assert_eq!(
+            merged.evaluate().unwrap(),
+            pair(&DecimalTotal {
+                total: i256::from_i128(values.iter().sum()),
+                count: 9,
+                scale: 0,
+                average: false
+            })
+            .unwrap()
+        );
+    }
 }
