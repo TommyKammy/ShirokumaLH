@@ -479,7 +479,15 @@ impl ScalarUDFImpl for Conversion {
             "to_timestamp" if types.first().is_some_and(DataType::is_numeric) => {
                 DataType::Timestamp(TimeUnit::Nanosecond, None)
             }
-            "to_timestamp_tz" | "__lh_tz_result" => {
+            "__lh_tz_store"
+                if matches!(
+                    types.first(),
+                    Some(DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                ) =>
+            {
+                offset_type()
+            }
+            "__lh_tz_store" | "to_timestamp_tz" | "__lh_tz_result" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
             "to_timestamp_ltz" => {
@@ -640,6 +648,7 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
         "to_timestamp_ntz",
         "to_timestamp_tz",
         "__lh_tz_result",
+        "__lh_tz_store",
         "to_timestamp_ltz",
     ] {
         ctx.register_udf(ScalarUDF::new_from_impl(Conversion {

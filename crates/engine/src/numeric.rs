@@ -304,8 +304,38 @@ impl ScalarUDFImpl for Fixed {
 }
 
 /// 式の中の整数の演算を書き換える: 除算は `NUMBER(38,6)`、`+`・`-`・`*` はあふれを検査する。
+fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if crate::formats::stored_tz(&expr.get_type(schema)?) {
+        Ok(Transformed::yes(
+            datafusion::functions::core::expr_fn::get_field(expr, "__lh_utc_us"),
+        ))
+    } else {
+        Ok(Transformed::no(expr))
+    }
+}
 fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
+        if let Expr::BinaryExpr(b) = &e
+            && matches!(
+                b.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::Lt
+                    | Operator::LtEq
+            )
+        {
+            let l = instant(*b.left.clone(), schema)?;
+            let r = instant(*b.right.clone(), schema)?;
+            if l.transformed || r.transformed {
+                return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(l.data),
+                    b.op,
+                    Box::new(r.data),
+                ))));
+            }
+        }
         if let Expr::ScalarFunction(f) = &e
             && f.func.name() == "round"
             && (1..=2).contains(&f.args.len())
@@ -405,6 +435,19 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
     expr.transform_up(|e| {
         if let Expr::AggregateFunction(AggregateFunction { func, params }) = &e {
             let name = func.name().to_ascii_lowercase();
+            if params.distinct
+                && params.args.len() == 1
+                && crate::formats::stored_tz(&params.args[0].get_type(schema)?)
+            {
+                let mut a = params.clone();
+                a.args = vec![instant(a.args[0].clone(), schema)?.data];
+                return Ok(Transformed::yes(Expr::AggregateFunction(
+                    AggregateFunction {
+                        func: func.clone(),
+                        params: a,
+                    },
+                )));
+            }
             if (name == "sum" || name == "avg") && params.args.len() == 1 {
                 let arg_type = params.args[0].get_type(schema)?;
                 if is_integer(&arg_type) {
@@ -493,6 +536,11 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             let mut group = Vec::with_capacity(agg.group_expr.len());
             for e in &agg.group_expr {
                 group.push(match e {
+                    Expr::Column(col) if crate::formats::stored_tz(&e.get_type(&input_schema)?) => {
+                        instant(e.clone(), &input_schema)?
+                            .data
+                            .alias_qualified(col.relation.clone(), col.name.clone())
+                    }
                     Expr::GroupingSet(_) => e.clone(),
                     Expr::Alias(a) => {
                         let t = rewrite_division(*a.expr.clone(), &input_schema)?;

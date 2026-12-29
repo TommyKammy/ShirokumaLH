@@ -39,7 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use crate::error::{EngineError, ErrorCode, Result};
 
 mod compatibility;
-pub(crate) use compatibility::quotient;
+
 mod discrete;
 
 fn engine_error(err: EngineError) -> DataFusionError {
@@ -566,6 +566,39 @@ impl VisitorMut for FunctionRewriter {
 
 // Limit the Arrow transport representation to the final projection.
 // Keep equality, grouping and write expressions on the native instant type.
+pub(crate) fn offset_insert(q: &mut ast::Query, indices: &[usize]) -> Result<()> {
+    fn preserve(expr: &mut Expr) -> Result<()> {
+        if let Expr::Function(f) = expr
+            && single_name(&f.name).as_deref() == Some("TO_TIMESTAMP_TZ")
+        {
+            set_name(f, "__lh_tz_store")?;
+        }
+        Ok(())
+    }
+    for &i in indices {
+        match q.body.as_mut() {
+            ast::SetExpr::Values(v) => {
+                for row in &mut v.rows {
+                    if let Some(expr) = row.get_mut(i) {
+                        preserve(expr)?;
+                    }
+                }
+            }
+            ast::SetExpr::Select(s) if s.distinct.is_none() => {
+                if let Some(
+                    ast::SelectItem::UnnamedExpr(expr)
+                    | ast::SelectItem::ExprWithAlias { expr, .. },
+                ) = s.projection.get_mut(i)
+                {
+                    preserve(expr)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
     let ast::SetExpr::Select(select) = q.body.as_mut() else {
         return Ok(());

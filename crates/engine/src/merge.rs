@@ -158,6 +158,7 @@ fn arm(
 impl Arm {
     fn evaluate(
         &self,
+        ctx: &SessionContext,
         rows: &RecordBatch,
         base: &SchemaRef,
         limits: &[(usize, u32)],
@@ -167,7 +168,9 @@ impl Arm {
         for (expr, &pos) in self.expressions.iter().zip(&self.columns) {
             let value = expr.evaluate(rows)?.into_array(rows.num_rows())?;
             let field = base.field(pos);
-            let mut col = if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
+            let mut col = if crate::formats::stored_tz(field.data_type()) {
+                crate::formats::store_tz(ctx, &value, field.data_type())?
+            } else if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
                 crate::vector_storage::coerce_vector_array(&value, field)?
             } else {
                 cast_with_options(
@@ -340,7 +343,7 @@ pub(super) fn prepare<'a>(
                 }
                 let rows = filter_record_batch(&batch, &mask)?;
                 let n = rows.num_rows();
-                let values = arm.evaluate(&rows, &base, &limits, &target.variants)?;
+                let values = arm.evaluate(&ctx, &rows, &base, &limits, &target.variants)?;
                 if matches!(arm.action, Action::Insert) {
                     let cols = base
                         .fields()

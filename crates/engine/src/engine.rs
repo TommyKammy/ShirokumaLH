@@ -4691,8 +4691,14 @@ fn prepare_insert<'a>(
             .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
         let metadata = target.pinned.table().metadata();
         let identity = crate::row_identity::field_id(metadata)?;
-        let df = ctx.sql(&source.to_string()).await?;
         let pinned_schema = target.pinned.iceberg_schema();
+        let mut source = source.clone();
+        let indices=pinned_schema.as_struct().fields().iter().enumerate().filter_map(|(i,f)|{
+            if !matches!(f.field_type.as_ref(),iceberg::spec::Type::Struct(s) if s.fields().first().is_some_and(|c|c.name=="__lh_utc_us")) {return None}
+            if insert.columns.is_empty(){Some(i)}else{insert.columns.iter().position(|c|matches!(c.0.as_slice(),[ObjectNamePart::Identifier(n)] if n.value==f.name))}
+        }).collect::<Vec<_>>();
+        crate::functions::offset_insert(&mut source, &indices)?;
+        let df = ctx.sql(&source.to_string()).await?;
         // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
         let expected = if insert.columns.is_empty() {
             pinned_schema.as_struct().fields().len()

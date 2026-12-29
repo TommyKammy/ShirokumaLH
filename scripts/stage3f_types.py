@@ -119,6 +119,11 @@ def run(port, work):
         assert cur.execute(saved).fetchone()[0].isoformat()=="2024-01-01T07:30:00+01:00"
         cur.execute("UPDATE saved_times SET event_at='2024-01-01T12:00:00+05:30' WHERE id=1")
         offsets(cur.execute(saved).fetchall())
+        cur.execute("INSERT OVERWRITE INTO saved_times SELECT id,TO_TIMESTAMP_TZ(raw_ts) FROM raw_times")
+        offsets(cur.execute(saved).fetchall())
+        assert cur.execute("SELECT COUNT(DISTINCT event_at) FROM saved_times").fetchone()[0]==1
+        assert cur.execute("SELECT COUNT(*) FROM saved_times WHERE event_at IS NOT NULL GROUP BY event_at").fetchall()==[(2,)]
+        assert cur.execute("SELECT COUNT(*) FROM saved_times WHERE event_at=TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z')").fetchone()[0]==2
         os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
         project = work / "types"
         (project / "macros").mkdir(parents=True)
