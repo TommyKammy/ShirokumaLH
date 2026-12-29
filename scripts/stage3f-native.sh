@@ -73,6 +73,9 @@ if [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]]; then
   export SHIROKUMA_ATOMIC_DIR="$work/atomic-journal"
   mkdir "$SHIROKUMA_ATOMIC_DIR"
 fi
+if [[ "${1:-}" == --3g-writers && -n "$project" ]]; then
+  export LH_TX_TIMING=1
+fi
 run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
@@ -189,7 +192,7 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
 fi
 if [[ "${1:-}" == --3g-writers ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
-  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3g_writers.py "$edge" "${pids[0]}" "$2"
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3g_writers.py "$edge" "${pids[0]}" "$2" "$work"
   exit 0
 fi
 if [[ "${1:-}" == --four ]]; then

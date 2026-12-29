@@ -15,7 +15,7 @@ from stage3f_million import load_sales
 from stage3f_restart import admin_token
 
 
-def main(port, pid, output):
+def main(port, pid, output, logs):
     n = 10_000_000
     results = []
     process = psutil.Process(pid)
@@ -65,11 +65,19 @@ def main(port, pid, output):
             assert len(actual) == len(expected) and dict(actual) == expected, actual
             totals = reader.execute("SELECT COUNT(*), SUM(net_sales) FROM mart_sales").fetchone()
             assert totals == (n, Decimal(cents)/100+sum(changes.values())), totals
-            results.append(dict(spread=spread, wall=max(end)-min(start), overlap=min(end)-max(start),
-                                seconds=[b-a for a,b in times], peak_mib=peak/2**20))
+            samples = [tuple(map(float,line.split()[1:])) for line in (logs/"edge.log").read_text().splitlines()
+                       if line.startswith("LH_TX_QUEUE ")]
+            assert len(samples) == (turn+1)*8, samples
+            waits, spans = zip(*[(q,(a,b)) for q,a,b in samples[-8:]])
+            concurrent = max(sum(a <= t < b for a,b in spans[-8:]) for t,_ in spans[-8:])
+            # Independent per-round distributions, not joined by writer.
+            # A serialized dispatch phase is a measured outcome, not a failure.
+            results.append(dict(queue_ms=sorted(waits[-8:]), dispatch_ms=sorted(spans),
+                                max_dispatching=concurrent, spread=spread, wall=max(end)-min(start), overlap=min(end)-max(start),
+                                seconds=sorted(b-a for a,b in times), peak_mib=peak/2**20))
             print("verified", results[-1], flush=True)
     Path(output).write_text(json.dumps(dict(load=load, rounds=results), indent=2))
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3])
+    main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))

@@ -239,8 +239,12 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           const cohort = { point, previous, done: Promise.all([previous, next]).then(() => {}) };
           commits.set(table,cohort);
           try {
+            const queued = performance.now();
             await gate;
+            const admitted = performance.now();
             result = await run(statement, state.pending);
+            if (process.env.LH_TX_TIMING === "1")
+              console.error("LH_TX_QUEUE", admitted-queued, admitted, performance.now());
             // executeStatement converts known MERGE failures to CoreFailure.
             // An unexpected transport response does not prove non-publication.
             if (!result.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Retry COMMIT with the original operation.");
