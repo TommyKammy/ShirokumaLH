@@ -274,7 +274,15 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         if (sql.length > 2048) throw edgeError("INVALID_PARAMETER_VALUE","Transaction statement too long.");
         const first = core.call({op:"session_batch", statements:[sql]});
         const prior = groups(core,state.statements);
-        const staged = first.deferred ? await captureSource(core,prior,first.table,sql,readInput) ?? [sql] : [sql];
+        // Bind the original DML even when capture produces no target writes.
+        if (first.deferred && atomic) atomic.account.checkTransactionInput(key,sql,allowed,actor);
+        const staged = first.deferred && atomic ? await captureSource(core,prior,first.table,sql,readInput) ?? [sql] : [sql];
+        if (!staged.length) {
+          // An empty captured relation stays empty even if its source changes.
+          const result = await run("ROLLBACK");
+          save({...state, aborted:!result.ok});
+          return result;
+        }
         const statements = [...state.statements,...staged];
         const local = first.joinTable ? statements : [...(prior.get(first.table) ?? []),...staged];
         const plan = core.call({op:"session_batch", statements:local});
@@ -333,6 +341,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         return result;
       } catch (e) {
         save({...state,aborted:true});
+        if (e instanceof Response) return e;
         throw e;
       }
     } finally {

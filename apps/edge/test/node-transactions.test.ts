@@ -208,3 +208,43 @@ it.each([[true,false],[false,true],[true,true]])("fences table and point writers
     await send("b","condition");
   } finally { db.close(); }
 });
+
+it("binds original input DML before even an empty capture and preserves read errors", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sql = "INSERT INTO T SELECT ID FROM S";
+    const core = { call: ({statements}: {statements:string[]}) =>
+      statements[0] === sql ? {table:"T", deferred:true} : {table:"S", read:true, sql:"SELECT ID FROM S"}
+    } as unknown as CoreWasm;
+    const session = {database:"D", schema:"S"} as SessionInfo;
+    let denied = true;
+    const account = { checkTransactionInput(_key:string, text:string) {
+      expect(text).toBe(sql);
+      if (denied) throw new Error("Write denied");
+    }} as unknown as import("../src/account/service").AccountService;
+    const dispatch = transactions(db, Date.now, {account, url:""});
+    const missing = new Response("missing source", {status:404});
+    const send = (text:string) => dispatch(core,"a",text,session,undefined,async query =>
+      query.startsWith("SELECT") ? missing : new Response());
+    await send("BEGIN");
+    await expect(send(sql)).rejects.toThrow("Write denied");
+    await send("ROLLBACK");
+    denied = false;
+    await send("BEGIN");
+    expect(await send(sql)).toBe(missing);
+    await expect(send("COMMIT")).rejects.toThrow("Transaction aborted");
+  } finally { db.close(); }
+});
+
+it("allows a write-only destination to retain deferred execution", async () => {
+  const {captureSource} = await import("../src/node/transaction-source");
+  const {tableFromArrays, tableToIPC} = await import("apache-arrow");
+  const bytes = tableToIPC(tableFromArrays({ID: new Int32Array([1])}));
+  const core = {call: () => ({read:true, table:"S", sql:"SELECT ID FROM S"})} as unknown as CoreWasm;
+  const plan = await captureSource(core, new Map(), "T", "INSERT INTO T SELECT ID FROM S",
+    async sql => sql.includes("FROM T") ? Response.json({error:{code:"INSUFFICIENT_PRIVILEGES"}},{status:403}) : new Response(new Uint8Array(bytes)));
+  expect(plan).toBeUndefined();
+  const denied = new Response("Policy rejected",{status:403});
+  await expect(captureSource(core, new Map(), "T", "INSERT INTO T SELECT ID FROM S",
+    async sql => sql.includes("FROM T") ? denied : new Response(new Uint8Array(bytes)))).rejects.toBe(denied);
+});
