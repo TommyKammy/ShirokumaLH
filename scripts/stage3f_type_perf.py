@@ -46,6 +46,12 @@ def main(port, pid, output):
             "USE SCHEMA PERF_DB.S",
         ):
             cur.execute(statement)
+        if os.getenv("LH_RANDOM_DISTINCT") == "1":
+            from stage3f_random import measure
+            measure(cur,port,output,result,rss,process)
+            stop.set()
+            thread.join()
+            return
         if os.getenv("LH_EXTREME") == "1":
             from stage3f_extreme import measure
 
