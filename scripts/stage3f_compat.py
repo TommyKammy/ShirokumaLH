@@ -473,6 +473,19 @@ def tenth_gap(cur, dest):
     compare_gap(cur, dest, "", cases, 10)
 
 
+def eleventh_gap(cur, dest):
+    # Nullable business flags: round before testing zero and use three-valued logic.
+    cases = {}
+    for op, fn in [("BOOLAND", lambda x, y: x and y), ("BOOLOR", lambda x, y: x or y),
+                   ("BOOLXOR", lambda x, y: x != y)]:
+        for i, (a, b) in enumerate([(0, 0), (0, -1), (2, 3), (1, "NULL")]):
+            expected = (True if op == "BOOLOR" else None) if b == "NULL" else fn(bool(a), bool(b))
+            cases[f"{op}_{i}"] = (f"SELECT {op}({a},{b})", [(expected,)])
+    for i, a in enumerate([0, -1, "0.001", "NULL"]):
+        cases[f"BOOLNOT_{i}"] = (f"SELECT BOOLNOT({a})", [(None if a == "NULL" else a in (0, "0.001"),)])
+    compare_gap(cur, dest, "", cases, 11)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -633,6 +646,7 @@ def measure(port, dest):
         eighth_gap(cur, dest)
         ninth_gap(cur, dest)
         tenth_gap(cur, dest)
+        eleventh_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

@@ -676,9 +676,8 @@ impl<'a> ExprTypes<'a> {
                     "TO_JSON" => Some("VARCHAR".to_string()),
                     "BIT_LENGTH" | "UNICODE" | "BITAND" | "BITOR" | "BITXOR" | "BITNOT"
                     | "BITAND_AGG" | "BITOR_AGG" | "BITXOR_AGG" => Some("BIGINT".to_string()),
-                    "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOLXOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => {
-                        Some("BOOLEAN".to_string())
-                    }
+                    "BOOLAND" | "BOOLOR" | "BOOLXOR" | "BOOLNOT" | "BOOLAND_AGG" | "BOOLOR_AGG"
+                    | "BOOLXOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => Some("BOOLEAN".to_string()),
                     "ARRAY_COMPACT" | "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => {
                         Some("ARRAY".to_string())
                     }

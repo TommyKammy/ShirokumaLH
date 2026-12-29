@@ -15,6 +15,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         (n, [_]) if crate::functions::is_calendar_extractor(n) => {
             set_name(f, &format!("__lh_{}", n.to_ascii_lowercase()))?
         }
+        ("BOOLAND" | "BOOLOR" | "BOOLXOR", [_, _]) | ("BOOLNOT", [_]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
         ("BOOLAND_AGG" | "BOOLOR_AGG", [_]) => {
             if let Some(window) = &window
                 && !matches!(window, ast::WindowType::WindowSpec(spec)
@@ -259,6 +262,7 @@ enum Operation {
     Calendar(CalendarField),
     WeekTrunc,
     AggregateBool,
+    Logical,
     Unicode,
     BitLength,
     BitInteger,
@@ -416,6 +420,13 @@ impl ScalarUDFImpl for Compatible {
                 .all(|ty| is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null) =>
             {
                 Ok(DataType::Int64)
+            }
+            (Operation::Logical, args)
+                if args.iter().all(|ty| {
+                    matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty)
+                }) =>
+            {
+                Ok(DataType::Boolean)
             }
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
@@ -831,6 +842,22 @@ impl ScalarUDFImpl for Compatible {
                     }))
                 }
                 Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
+                Operation::Logical => {
+                    let a = rounded_flag(input)?;
+                    let b = if arrays.len() == 2 {
+                        rounded_flag(ScalarValue::try_from_array(&arrays[1], i)?)?
+                    } else {
+                        None
+                    };
+                    ScalarValue::Boolean(match self.name {
+                        "__lh_boolnot" => a.map(|x| !x),
+                        "__lh_booland" if a == Some(false) || b == Some(false) => Some(false),
+                        "__lh_boolor" if a == Some(true) || b == Some(true) => Some(true),
+                        "__lh_booland" => a.zip(b).map(|(x, y)| x && y),
+                        "__lh_boolor" => a.zip(b).map(|(x, y)| x || y),
+                        _ => a.zip(b).map(|(x, y)| x != y),
+                    })
+                }
                 Operation::AggregateBool => ScalarValue::Boolean(match input {
                     ScalarValue::Boolean(v) => v,
                     ref n if n.is_null() => None,
@@ -1358,6 +1385,21 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+fn rounded_flag(v: ScalarValue) -> DFResult<Option<bool>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match v {
+        ScalarValue::Boolean(Some(x)) => x,
+        ScalarValue::Decimal128(Some(x), _, s @ 1..=38) => {
+            x.unsigned_abs() >= 10u128.pow(s as u32) / 2
+        }
+        ScalarValue::Float32(Some(x)) => x.round() != 0.0,
+        ScalarValue::Float64(Some(x)) => x.round() != 0.0,
+        n => n != ScalarValue::new_zero(&n.data_type())?,
+    }))
+}
+
 fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
     if v.is_null() {
         return Ok(None);
@@ -1538,6 +1580,10 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
         ("__lh_bitxor", Operation::BitXor, 2),
         ("__lh_bitnot", Operation::BitNot, 1),
         ("__lh_bit_integer", Operation::BitInteger, 1),
+        ("__lh_booland", Operation::Logical, 2),
+        ("__lh_boolor", Operation::Logical, 2),
+        ("__lh_boolxor", Operation::Logical, 2),
+        ("__lh_boolnot", Operation::Logical, 1),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (
