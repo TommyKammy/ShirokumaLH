@@ -406,6 +406,40 @@ def eighth_gap(cur, dest):
     compare_gap(cur, dest, base, cases, 8)
 
 
+def ninth_gap(cur, dest):
+    from decimal import Decimal
+
+    base = "WITH s AS (SELECT k,CAST(v AS NUMBER(38,2)) AS n FROM (VALUES (1,3),(1,3),(1,5),(2,NULL)) t(k,v)) "
+    cases = {
+        "triple": (
+            "SELECT COUNT(DISTINCT n),SUM(DISTINCT n),AVG(DISTINCT n) FROM s",
+            [(2, 8, 4)],
+        ),
+        "pairs": ("SELECT AVG(DISTINCT n),COUNT(DISTINCT n) FROM s", [(4, 2)]),
+        "groups": (
+            "SELECT k,SUM(DISTINCT n),COUNT(DISTINCT n) FROM s GROUP BY k ORDER BY k",
+            [(1, 8, 2), (2, None, 0)],
+        ),
+        "empty": (
+            "SELECT COUNT(DISTINCT n),AVG(DISTINCT n) FROM s WHERE k=9",
+            [(0, None)],
+        ),
+        "and": ("SELECT BITAND(13,7)", [(5,)]),
+        "or": ("SELECT BITOR(12,5)", [(13,)]),
+        "xor": ("SELECT BITXOR(12,5)", [(9,)]),
+        "not": ("SELECT BITNOT(0)", [(-1,)]),
+        "negative": ("SELECT BITAND(-1,7)", [(7,)]),
+        "null": ("SELECT BITXOR(NULL,1)", [(None,)]),
+        "nested": ("SELECT BITOR(BITAND(5,3),8)", [(9,)]),
+        "string": ("SELECT BITAND('12.3',7)", [(4,)]),
+        "decimal": ("SELECT BITOR(CAST('2.8' AS NUMBER(5,1)),4)", [(7,)]),
+        "mask": ("SELECT COUNT(*) FROM s WHERE BITAND(n,2)=2", [(2,)]),
+        "flags": ("SELECT BITOR_AGG(BITXOR(n,1)) FROM s", [(6,)]),
+        "sum": ("SELECT SUM(DISTINCT BITAND(n,3)) FROM s", [(Decimal(4),)]),
+    }
+    compare_gap(cur, dest, base, cases, 9)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -564,6 +598,7 @@ def measure(port, dest):
         sixth_gap(cur, dest)
         seventh_gap(cur, dest)
         eighth_gap(cur, dest)
+        ninth_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

@@ -84,6 +84,10 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("ZEROIFNULL", R),
     // 数値
     ("ABS", R),
+    ("BITAND", R),
+    ("BITOR", R),
+    ("BITXOR", R),
+    ("BITNOT", R),
     ("ACOS", R),
     ("ASIN", R),
     ("ATAN", R),

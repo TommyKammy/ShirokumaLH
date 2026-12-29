@@ -73,7 +73,8 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("TRANSLATE", [_, _, _])
         | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
-        | ("SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
+        | ("BITAND" | "BITOR" | "BITXOR", [_, _])
+        | ("BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
         | ("TIMESTAMP_FROM_PARTS", [_, _, _, _, _, _] | [_, _, _, _, _, _, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
@@ -256,6 +257,10 @@ enum Operation {
     WeekTrunc,
     AggregateBool,
     BitInteger,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
     CountIf,
     Number,
     Split,
@@ -381,8 +386,16 @@ impl ScalarUDFImpl for Compatible {
                     | DataType::Null),
                 ],
             ) => Ok(ty.clone()),
-            (Operation::BitInteger, [ty])
-                if is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null =>
+            (
+                Operation::BitInteger
+                | Operation::BitNot
+                | Operation::BitAnd
+                | Operation::BitOr
+                | Operation::BitXor,
+                args,
+            ) if args
+                .iter()
+                .all(|ty| is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null) =>
             {
                 Ok(DataType::Int64)
             }
@@ -772,6 +785,16 @@ impl ScalarUDFImpl for Compatible {
                         _ => None,
                     };
                     ScalarValue::Utf8(result)
+                }
+                Operation::BitNot => ScalarValue::Int64(bit_integer(input)?.map(|v| !v)),
+                Operation::BitAnd | Operation::BitOr | Operation::BitXor => {
+                    let left = bit_integer(input)?;
+                    let right = bit_integer(ScalarValue::try_from_array(&arrays[1], i)?)?;
+                    ScalarValue::Int64(left.zip(right).map(|(a, b)| match self.op {
+                        Operation::BitAnd => a & b,
+                        Operation::BitOr => a | b,
+                        _ => a ^ b,
+                    }))
                 }
                 Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
                 Operation::AggregateBool => ScalarValue::Boolean(match input {
@@ -1308,7 +1331,7 @@ fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
     let overflow = || {
         engine_error(EngineError::new(
             ErrorCode::NumericValueOutOfRange,
-            "Bit aggregate input exceeds BIGINT",
+            "Bit function input exceeds BIGINT",
         ))
     };
     if let ScalarValue::Decimal128(Some(x), _, s @ 0..=38) = v {
@@ -1325,6 +1348,11 @@ fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
         return Ok(Some(i64::try_from(v.cast_to(&DataType::Int64)?)?));
     }
     let number = if let Some(text) = v.try_as_str().flatten() {
+        let text = text.trim();
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return text.parse::<i64>().map(Some).map_err(|_| overflow());
+        }
         let Ok(n) = text.trim().parse::<f64>() else {
             return Ok(None);
         };
@@ -1469,6 +1497,10 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
             Operation::Calendar(CalendarField::Quarter),
             1,
         ),
+        ("__lh_bitand", Operation::BitAnd, 2),
+        ("__lh_bitor", Operation::BitOr, 2),
+        ("__lh_bitxor", Operation::BitXor, 2),
+        ("__lh_bitnot", Operation::BitNot, 1),
         ("__lh_bit_integer", Operation::BitInteger, 1),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),

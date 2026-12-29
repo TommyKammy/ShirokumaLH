@@ -78,7 +78,7 @@ def calendar(row):
     assert row[2] == "2023-12-31 12:00:00 +05:30", row
 
 
-UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a
+UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a,COUNT(DISTINCT v) AS c, BITXOR(13,7) AS mask
 FROM (SELECT CAST(x AS NUMBER(38,8)) AS v FROM (VALUES ('1.00000001'),('2.00000002'),('1.00000001'),(NULL)) t(x)) d"""
 
 
@@ -93,8 +93,8 @@ def flags(row):
 
 
 def unique(row):
-    assert all(type(v) is Decimal for v in row), row
-    assert tuple(row) == (Decimal("3.00000003"), Decimal("1.50000002")), row
+    assert [type(v) for v in row] == [Decimal, Decimal, int, int], row
+    assert tuple(row) == (Decimal("3.00000003"), Decimal("1.50000002"), 2, 10), row
 
 
 def offsets(rows):
@@ -232,7 +232,7 @@ def run(port, work):
         unique(cur.execute(UNIQUE).fetchone())
         assert (
             cur.execute(UNIQUE).fetch_arrow_table().schema.types
-            == [pa.decimal128(38, 8)] * 2
+            == [pa.decimal128(38, 8)] * 2 + [pa.int64()] * 2
         )
         assert cur.execute(
             "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(NULL AS NUMBER(38,4)) x) t"
