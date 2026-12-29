@@ -1,0 +1,285 @@
+//! Fuse equal fixed-decimal DISTINCT inputs inside a single aggregate node.
+//! Keep the two range checks in separate projections: unused SUM may overflow
+//! even though the selected AVG is representable.
+use super::*;
+use datafusion::arrow::array::{Array, StructArray};
+use datafusion::arrow::datatypes::Field;
+use datafusion::logical_expr::{Projection, create_udf};
+
+fn candidate(e: &Expr) -> Option<(&AggregateFunction, bool)> {
+    let e = match e {
+        Expr::Alias(a) => a.expr.as_ref(),
+        e => e,
+    };
+    let Expr::AggregateFunction(f) = e else {
+        return None;
+    };
+    let avg = match f.func.name() {
+        "lh_unique_sum" => false,
+        "lh_unique_avg" => true,
+        _ => return None,
+    };
+    // Expr::is_volatile does not descend into subquery plans.
+    if e.is_volatile()
+        || !f.params.order_by.is_empty()
+        || e.exists(|x| {
+            Ok(matches!(
+                x,
+                Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+            ))
+        })
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    Some((f, avg))
+}
+
+pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
+    let n = agg.group_expr.len();
+    if agg.aggr_expr.len() < 2
+        || agg
+            .group_expr
+            .iter()
+            .any(|e| matches!(e, Expr::GroupingSet(_)))
+    {
+        return Ok(LogicalPlan::Aggregate(agg));
+    }
+    let mut fields = agg
+        .schema
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect::<Vec<_>>();
+    let mut keep = vec![];
+    let mut used = vec![false; agg.aggr_expr.len()];
+    for (i, e) in agg.aggr_expr.iter().enumerate() {
+        if used[i] {
+            continue;
+        }
+        let Some((f, avg)) = candidate(e) else {
+            keep.push(e.clone());
+            continue;
+        };
+        let partner = (i + 1..agg.aggr_expr.len()).find(|&j| {
+            !used[j]
+                && candidate(&agg.aggr_expr[j])
+                    .is_some_and(|(other, b)| b != avg && other.params == f.params)
+        });
+        let Some(j) = partner else {
+            keep.push(e.clone());
+            continue;
+        };
+        let input = f.params.args[0].get_type(agg.input.schema())?;
+        let DataType::Decimal128(_, scale) = input else {
+            unreachable!()
+        };
+        let name = format!("__lh_distinct_pair_{i}");
+        if agg.schema.has_column_with_unqualified_name(&name) {
+            keep.push(e.clone());
+            continue;
+        }
+        let expr = AggregateFunction {
+            func: aggregate(input, scale),
+            params: f.params.clone(),
+        };
+        keep.push(Expr::AggregateFunction(expr).alias(&name));
+        used[j] = true;
+        for (index, average) in [(i, avg), (j, !avg)] {
+            let (q, field) = agg.schema.qualified_field(n + index);
+            let value = Expr::Column(datafusion::common::Column::new_unqualified(&name));
+            fields[n + index] = finish(scale, average)
+                .call(vec![value])
+                .alias_qualified(q.cloned(), field.name());
+        }
+    }
+    if keep.len() == agg.aggr_expr.len() {
+        return Ok(LogicalPlan::Aggregate(agg));
+    }
+    let inner = Aggregate::try_new(agg.input, agg.group_expr, keep)?;
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        fields,
+        Arc::new(LogicalPlan::Aggregate(inner)),
+    )?))
+}
+
+pub(super) fn output(scale: i8) -> DataType {
+    DataType::Struct(
+        vec![
+            Field::new("total", DataType::Decimal256(76, scale), false),
+            Field::new("count", DataType::UInt64, false),
+        ]
+        .into(),
+    )
+}
+pub(super) fn pair(t: &DecimalTotal) -> Result<ScalarValue> {
+    let DataType::Struct(fields) = output(t.scale) else {
+        unreachable!()
+    };
+    let sum = Decimal256Array::from(vec![t.total]).with_precision_and_scale(76, t.scale)?;
+    Ok(ScalarValue::Struct(Arc::new(StructArray::try_new(
+        fields,
+        vec![Arc::new(sum), Arc::new(UInt64Array::from(vec![t.count]))],
+        None,
+    )?)))
+}
+fn finish(scale: i8, average: bool) -> ScalarUDF {
+    let out_scale = if average { scale.max(6) } else { scale };
+    create_udf(
+        if average {
+            "lh_finish_unique_avg"
+        } else {
+            "lh_finish_unique_sum"
+        },
+        vec![output(scale)],
+        DataType::Decimal128(38, out_scale),
+        Volatility::Immutable,
+        Arc::new(move |args| {
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let pair = arrays[0]
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| DataFusionError::Internal("Expected decimal totals".into()))?;
+            let sums = pair
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .ok_or_else(|| DataFusionError::Internal("Expected decimal sum".into()))?;
+            let counts = pair
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| DataFusionError::Internal("Expected decimal count".into()))?;
+            let mut out = Vec::with_capacity(pair.len());
+            for i in 0..pair.len() {
+                if pair.is_null(i) {
+                    out.push(None);
+                    continue;
+                }
+                let mut t = DecimalTotal {
+                    total: sums.value(i),
+                    count: counts.value(i),
+                    scale,
+                    average,
+                };
+                let ScalarValue::Decimal128(value, ..) = t.evaluate()? else {
+                    unreachable!()
+                };
+                out.push(value);
+            }
+            Ok(ColumnarValue::Array(Arc::new(
+                Decimal128Array::from(out).with_precision_and_scale(38, out_scale)?,
+            )))
+        }),
+    )
+}
+
+// The scale is fixed for each group. Narrow only after checking the unscaled
+// signed value. The remaining keys stay exact, including 38-digit negatives.
+#[derive(Debug, Default)]
+struct Keys {
+    compact: roaring::RoaringBitmap,
+    wide: datafusion::common::HashSet<i128>,
+    scale: i8,
+}
+
+impl Accumulator for Keys {
+    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let xs = v[0]
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .ok_or_else(|| DataFusionError::Internal("Expected decimal keys".into()))?;
+        for x in xs.iter().flatten() {
+            if let Ok(n) = i32::try_from(x) {
+                self.compact.insert(n as u32);
+            } else {
+                self.wide.insert(x);
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let mut bytes = Vec::with_capacity(self.compact.serialized_size());
+        self.compact.serialize_into(&mut bytes)?;
+        let values = Decimal128Array::from_iter_values(self.wide.iter().copied())
+            .with_precision_and_scale(38, self.scale)?;
+        Ok(vec![
+            ScalarValue::Binary(Some(bytes)),
+            datafusion::common::utils::SingleRowListArrayBuilder::new(Arc::new(values))
+                .build_list_scalar(),
+        ])
+    }
+
+    fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        use datafusion::arrow::array::{BinaryArray, ListArray};
+        let sets = v[0]
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| DataFusionError::Internal("Expected compact keys".into()))?;
+        let lists = v[1]
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| DataFusionError::Internal("Expected wide keys".into()))?;
+        for bytes in sets.iter().flatten() {
+            self.compact |= roaring::RoaringBitmap::deserialize_from(bytes)?;
+        }
+        for list in lists.iter().flatten() {
+            self.update_batch(&[list])?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        // At most 2^32 distinct signed 32-bit values. Even the sum of all
+        // positives or all negatives fits in i64.
+        let small = self
+            .compact
+            .iter()
+            .map(|x| i64::from(x as i32))
+            .sum::<i64>();
+        let mut total = DecimalTotal {
+            total: i256::from_i128(small.into()),
+            count: self.compact.len(),
+            scale: self.scale,
+            average: false,
+        };
+        for &x in &self.wide {
+            total.add(i256::from_i128(x), 1)?;
+        }
+        pair(&total)
+    }
+
+    fn size(&self) -> usize {
+        let stats = self.compact.statistics();
+        std::mem::size_of::<Self>()
+            + self.wide.capacity() * 17
+            + stats.n_containers as usize * 32
+            // roaring 0.11.5 reports bitset capacity in bits. Each dense
+            // container covers 2^16 bits, regardless of the number of keys.
+            + stats.n_bitset_containers as usize * (65536 / 8)
+            + (stats.n_bytes_array_containers + stats.n_bytes_run_containers) as usize
+    }
+}
+
+fn aggregate(input: DataType, scale: i8) -> Arc<AggregateUDF> {
+    Arc::new(create_udaf(
+        "lh_unique_pair",
+        vec![input],
+        Arc::new(output(scale)),
+        Volatility::Immutable,
+        Arc::new(move |_| {
+            Ok(Box::new(Keys {
+                scale,
+                ..Default::default()
+            }))
+        }),
+        Arc::new(vec![
+            DataType::Binary,
+            DataType::new_list(DataType::Decimal128(38, scale), true),
+        ]),
+    ))
+}

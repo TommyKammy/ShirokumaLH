@@ -507,3 +507,81 @@ async fn distinct_decimal_union_and_signed_half() {
     );
     assert_eq!(decimal_value("SELECT AVG(DISTINCT CAST(v AS NUMBER(38,8))) FROM (VALUES ('-1.00000001'),('-2.00000002'),('-1.00000001')) t(v)").await,(DataType::Decimal128(38,8),-150000002));
 }
+
+#[tokio::test]
+async fn distinct_fusion_preserves_names_groups_and_filter_boundaries() {
+    let ctx = ctx().await;
+    let data = "FROM (SELECT k,CAST(v AS NUMBER(20,2)) AS x FROM (VALUES (1,3),(1,5),(1,3),(2,NULL)) t(k,v)) s";
+    let df=ctx.sql(&format!("SELECT k,AVG(DISTINCT x) AS av,COUNT(*) AS c,SUM(DISTINCT x) AS s {data} GROUP BY k ORDER BY k")).await.unwrap();
+    let plan = df
+        .clone()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    assert_eq!(plan.matches("lh_unique_pair(").count(), 1, "{plan}");
+    let result = df.collect().await.unwrap();
+    let b = &result[0];
+    assert_eq!(
+        b.schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["k", "av", "c", "s"]
+    );
+    for (i, value, s) in [(1, 4000000, 6), (3, 800, 2)] {
+        let a = b
+            .column(i)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!((a.value(0), a.scale()), (value, s));
+        assert!(a.is_null(1));
+    }
+    for measures in [
+        "SUM(DISTINCT x),AVG(DISTINCT x+1)",
+        "SUM(DISTINCT CASE WHEN k=1 THEN x END),AVG(DISTINCT CASE WHEN k=2 THEN x END)",
+    ] {
+        let df = ctx.sql(&format!("SELECT {measures} {data}")).await.unwrap();
+        let plan = df
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert!(!plan.contains("lh_unique_pair("), "{plan}");
+    }
+}
+
+#[tokio::test]
+async fn fused_distinct_only_checks_selected_result_range() {
+    let max = "9".repeat(38);
+    let sql = format!(
+        "SELECT SUM(DISTINCT x) AS total, AVG(DISTINCT x) AS mean FROM (SELECT CAST('{max}' AS NUMBER(38,0)) AS x) t"
+    );
+    assert_eq!(
+        decimal_value(&format!("SELECT total FROM ({sql}) s")).await,
+        (DataType::Decimal128(38, 0), 10i128.pow(38) - 1)
+    );
+    assert_eq!(
+        run(&sql).await.unwrap_err().code,
+        ErrorCode::NumericValueOutOfRange
+    );
+}
+
+#[tokio::test]
+async fn shared_distinct_signed_and_wide_keys() {
+    let sql = "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(v AS NUMBER(38,0)) AS x FROM (VALUES ('-2147483648'),('2147483647'),('-1'),('0'),('1'),('2147483648'),('4294967295'),('4294967295'),('-4294967295'),('-2147483648'),(NULL)) t(v)) s";
+    let rows = run(sql).await.unwrap();
+    for (i, expected) in [(0, 2147483647i128), (1, 268435455875000)] {
+        assert_eq!(
+            rows[0]
+                .column(i)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+}

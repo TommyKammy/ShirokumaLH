@@ -8,6 +8,7 @@
 //! 書き換えた式は元の名前で別名を付け、上のノードからの参照を保つ。型が変わるので、各ノードのスキーマを作り直す。
 
 use std::sync::Arc;
+mod shared;
 
 use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
@@ -699,7 +700,7 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                     }
                 });
             }
-            LogicalPlan::Aggregate(Aggregate::try_new(agg.input, group, aggr)?)
+            shared::combine(Aggregate::try_new(agg.input, group, aggr)?)?
         }
         LogicalPlan::Window(w) => {
             let input_schema = Arc::clone(w.input.schema());
