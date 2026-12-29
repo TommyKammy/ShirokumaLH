@@ -80,7 +80,7 @@ def main(port, phase, path):
             proof = r.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
             assert len(proof) == 1 and proof[0][:3] == (
                 op,
-                "MERGE",
+                "UPDATE" if mart else "MERGE",
                 "FAILED" if before else "COMMITTED",
             ), proof
             if mart:

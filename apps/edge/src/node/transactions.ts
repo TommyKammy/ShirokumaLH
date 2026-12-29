@@ -11,6 +11,7 @@ interface Batch {
   statements: string[];
   locks: string[];
   pending?: string;
+  prepared?: string;
   aborted?: boolean;
   touched?: number;
 }
@@ -27,10 +28,13 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
   db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
   const directBusy = new Set<string>();
-  const commits = new Map<string, Promise<void>>();
+  // Point increments share the durable UPDATE queue (including its preview
+  // slot). A MERGE must drain the entire preceding cohort and fence the next.
+  const commits = new Map<string, {done:Promise<void>, gate:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>) {
+    operation = operation?.toLowerCase();
     const cmd = sql.trim().replace(/;$/, "").trim().toUpperCase();
     const begin = /^(BEGIN( TRANSACTION)?|START TRANSACTION)$/.test(cmd);
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
@@ -91,9 +95,9 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
     try {
       // Reuse the ledger path (including its authorization checks) on lost replies.
       if (cmd === "COMMIT" && operation) {
-        const receipt = db.prepare("SELECT context, statement FROM point_receipts WHERE id=? AND operation=?").get(key, operation);
+        const receipt = db.prepare("SELECT context, statement FROM point_receipts WHERE id=? AND operation=? COLLATE NOCASE").get(key, operation);
         if (receipt) {
-          if ((row && JSON.parse(String(row.payload)).pending !== operation) || receipt.context !== context)
+          if ((row && JSON.parse(String(row.payload)).pending?.toLowerCase() !== operation) || receipt.context !== context)
             throw edgeError("COMMIT_CONFLICT", "Cannot reuse completed COMMIT in another transaction or context.");
           if (!row) return await run(String(receipt.statement), operation);
         }
@@ -105,6 +109,7 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
         return result;
       }
       const state: Batch = JSON.parse(String(row.payload));
+      if (state.pending) state.pending = state.pending.toLowerCase();
       if (cmd === "ROLLBACK" && !state.pending) {
         const result = await run("ROLLBACK");
         if (result.ok) clear();
@@ -124,25 +129,32 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
         let result: Response;
         if (state.statements.length) {
           const plan = core.call({op:"session_batch", statements:state.statements});
+          const single = state.statements.length === 1 ? state.statements[0]! : "";
+          const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+$/i.test(single)
+            && (!state.pending || state.prepared === single);
+          // Older pending operations were always MERGEs. Never change the
+          // statement behind an existing ledger ID.
+          const statement = state.prepared ?? (point ? single : plan.sql);
+          state.prepared = statement;
           state.pending ??= operation ?? uuid7();
           save(state);
-          // Stage disjoint keys independently. Sequence final commits per physical
-          // namespace so each MERGE starts after its predecessor has settled.
           const table = JSON.stringify([session.database,session.schema,plan.table]);
           const prior = commits.get(table);
           let release!: () => void;
           const next = new Promise<void>(resolve => { release = resolve; });
-          commits.set(table,next);
+          const gate = prior ? point && prior.point ? prior.gate : prior.done : Promise.resolve();
+          const cohort = {point,gate,done:Promise.all([prior?.done,next]).then(()=>{})};
+          commits.set(table,cohort);
           try {
-            await prior;
-            result = await run(plan.sql, state.pending);
+            await gate;
+            result = await run(statement, state.pending);
             // executeStatement converts known MERGE failures to CoreFailure.
             // An unexpected transport response does not prove non-publication.
             if (!result.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Retry COMMIT with the original operation.");
             // Record before clearing. A crash between these writes must
             // leave the pending batch available for the same ledger replay.
             db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)")
-              .run(key, state.pending, context, plan.sql);
+              .run(key, state.pending, context, statement);
           } catch (error) {
             if (error instanceof CoreFailure && ["COMMIT_CONFLICT","INVALID_PARAMETER_VALUE",
               "INSUFFICIENT_PRIVILEGES","SYNTAX_ERROR","OBJECT_NOT_FOUND","FEATURE_NOT_SUPPORTED",
@@ -154,7 +166,7 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
             throw error;
           } finally {
             release();
-            if (commits.get(table) === next) commits.delete(table);
+            void cohort.done.then(() => { if (commits.get(table) === cohort) commits.delete(table); });
           }
         } else result = await run("COMMIT");
         if (result.ok) clear();

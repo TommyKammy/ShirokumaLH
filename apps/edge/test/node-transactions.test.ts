@@ -54,7 +54,7 @@ it("replays a completed COMMIT through the original MERGE ledger after restart",
     await send("BEGIN");
     await send("DELETE FROM T WHERE id=1");
     await send("COMMIT", "original");
-    await send("COMMIT", "original");
+    await send("COMMIT", "ORIGINAL");
     expect(calls.slice(-2)).toEqual([["MERGE", "original"], ["MERGE", "original"]]);
     await send("BEGIN");
     await expect(send("COMMIT", "original")).rejects.toThrow("Cannot reuse");
@@ -110,5 +110,45 @@ it("excludes direct DML and deferred reservations in both directions", async () 
     await send("a","ROLLBACK");
     await send("a","BEGIN");
     await send("a","DELETE FROM t WHERE id=1");
+  } finally { db.close(); }
+});
+
+it("drains all overlapping point writes before admitting a mixed MERGE", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const dispatch = transactions(db);
+    const session = {database:"D",schema:"S"} as SessionInfo;
+    const core = {call:({statements}:{statements:string[]})=>({
+      table:"T",keys:[statements[0]!.slice(-1)],sql:"MERGE"
+    })} as unknown as CoreWasm;
+    const active:string[]=[];
+    const release=new Map<string,()=>void>();
+    const send=(id:string,text:string)=>dispatch(core,id,text,session,id,async sql=>{
+      if(sql!=="ROLLBACK"){
+        active.push(sql);
+        await new Promise<void>(resolve=>release.set(id,resolve));
+      }
+      return new Response();
+    });
+    const inputs=["UPDATE T SET v=v+1 WHERE id=1","UPDATE T SET v=v+2 WHERE id=2","DELETE FROM T WHERE id=3","UPDATE T SET v=v+3 WHERE id=4"];
+    for(const [i,sql] of inputs.entries()){
+      await send(String(i),"BEGIN");
+      await send(String(i),sql);
+    }
+    const jobs=inputs.map((_,i)=>send(String(i),"COMMIT"));
+    const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
+    await tick();
+    expect(active).toEqual(inputs.slice(0,2));
+    release.get("1")!();
+    await tick();
+    expect(active).toHaveLength(2);
+    release.get("0")!();
+    await tick();
+    expect(active[2]).toBe("MERGE");
+    release.get("2")!();
+    await tick();
+    expect(active[3]).toBe(inputs[3]);
+    release.get("3")!();
+    await Promise.all(jobs);
   } finally { db.close(); }
 });
