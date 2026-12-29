@@ -181,6 +181,26 @@ impl Engine {
         self.publish_sql(&journal, op).await
     }
 
+    /// Reconstruct publication metadata only from the confirmed journal.
+    pub fn atomic_publication(
+        op: OperationId,
+        dir: &Path,
+        confirmed: &[i64],
+    ) -> Result<Vec<serde_json::Value>> {
+        let bytes = fs::read(dir.join(format!("{:032x}.json", op.0))).map_err(|_| unknown())?;
+        let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+        if journal.targets.len() != confirmed.len() {
+            return Err(unknown());
+        }
+        journal.targets.iter().zip(confirmed).map(|(t,id)|{
+            let snapshot=t.body.updates.as_array().and_then(|a|a.iter().find_map(|u|u.get("snapshot"))).ok_or_else(unknown)?;
+            if snapshot["snapshot-id"].as_i64()!=Some(*id) {return Err(unknown())}
+            let parent=snapshot["parent-snapshot-id"].as_i64().map(|n|n.to_string());
+            let at=snapshot["timestamp-ms"].as_i64().ok_or_else(unknown)?;
+            Ok(serde_json::json!({"namespace":t.namespace,"schema":snapshot["schema-id"].as_i64().ok_or_else(unknown)?,"table":t.table.strip_prefix("t_").ok_or_else(unknown)?,"uuid":t.uuid,"snapshot":id.to_string(),"parent":parent,"at":at}))
+        }).collect()
+    }
+
     /// Resolve a previously submitted COMMIT from a private journal. This
     /// path never prepares SQL again. Missing or incomplete records are unknown.
     pub async fn resume_atomic_sql(
