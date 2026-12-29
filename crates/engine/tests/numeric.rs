@@ -585,3 +585,54 @@ async fn shared_distinct_signed_and_wide_keys() {
         );
     }
 }
+
+#[tokio::test]
+async fn decimal_count_fuses_in_any_position_and_preserves_empty_count() {
+    let ctx = ctx().await;
+    let data = "FROM (SELECT CAST(v AS NUMBER(38,2)) AS x FROM (VALUES (3),(5),(3),(NULL)) t(v)) s";
+    for cols in [
+        "COUNT(DISTINCT x),SUM(DISTINCT x)",
+        "AVG(DISTINCT x),COUNT(DISTINCT x)",
+        "SUM(DISTINCT x),COUNT(DISTINCT x),AVG(DISTINCT x)",
+    ] {
+        let df = ctx.sql(&format!("SELECT {cols} {data}")).await.unwrap();
+        let plan = df
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert_eq!(plan.matches("lh_unique_pair(").count(), 1, "{plan}");
+        assert!(plan.contains("lh_finish_unique_count"), "{plan}");
+        let rows = df.collect().await.unwrap();
+        let idx = usize::from(!cols.starts_with("COUNT"));
+        assert!(!rows[0].schema().field(idx).is_nullable());
+        assert_eq!(
+            rows[0]
+                .column(idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+    }
+    for suffix in ["WHERE x IS NULL", "WHERE 1=0"] {
+        let rows = run(&format!(
+            "SELECT COUNT(DISTINCT x),AVG(DISTINCT x) {data} {suffix}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .next(),
+            Some(Some(0))
+        );
+        assert!(rows[0].column(1).is_null(0));
+    }
+}

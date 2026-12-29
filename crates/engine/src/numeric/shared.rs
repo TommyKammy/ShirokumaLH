@@ -6,7 +6,14 @@ use datafusion::arrow::array::{Array, StructArray};
 use datafusion::arrow::datatypes::Field;
 use datafusion::logical_expr::{Projection, create_udf};
 
-fn candidate(e: &Expr) -> Option<(&AggregateFunction, bool)> {
+#[derive(Clone, Copy, PartialEq)]
+enum Measure {
+    Sum,
+    Avg,
+    Count,
+}
+
+fn candidate(e: &Expr) -> Option<(&AggregateFunction, Measure)> {
     let e = match e {
         Expr::Alias(a) => a.expr.as_ref(),
         e => e,
@@ -14,9 +21,10 @@ fn candidate(e: &Expr) -> Option<(&AggregateFunction, bool)> {
     let Expr::AggregateFunction(f) = e else {
         return None;
     };
-    let avg = match f.func.name() {
-        "lh_unique_sum" => false,
-        "lh_unique_avg" => true,
+    let kind = match f.func.name() {
+        "lh_unique_sum" => Measure::Sum,
+        "lh_unique_avg" => Measure::Avg,
+        "count" if f.params.distinct && f.params.args.len() == 1 => Measure::Count,
         _ => return None,
     };
     // Expr::is_volatile does not descend into subquery plans.
@@ -35,7 +43,7 @@ fn candidate(e: &Expr) -> Option<(&AggregateFunction, bool)> {
     {
         return None;
     }
-    Some((f, avg))
+    Some((f, kind))
 }
 
 pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
@@ -60,19 +68,29 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
         if used[i] {
             continue;
         }
-        let Some((f, avg)) = candidate(e) else {
+        let Some((f, kind)) = candidate(e) else {
             keep.push(e.clone());
             continue;
         };
-        let partner = (i + 1..agg.aggr_expr.len()).find(|&j| {
-            !used[j]
-                && candidate(&agg.aggr_expr[j])
-                    .is_some_and(|(other, b)| b != avg && other.params == f.params)
-        });
-        let Some(j) = partner else {
+        let mut params = f.params.clone();
+        params.distinct = false;
+        let mut matches = vec![(i, kind)];
+        for (j, other) in agg.aggr_expr.iter().enumerate().skip(i + 1) {
+            if used[j] {
+                continue;
+            }
+            if let Some((g, kind)) = candidate(other) {
+                let mut normalized = g.params.clone();
+                normalized.distinct = false;
+                if normalized == params && !matches.iter().any(|(_, k)| *k == kind) {
+                    matches.push((j, kind));
+                }
+            }
+        }
+        if matches.len() < 2 {
             keep.push(e.clone());
             continue;
-        };
+        }
         let input = f.params.args[0].get_type(agg.input.schema())?;
         let DataType::Decimal128(_, scale) = input else {
             unreachable!()
@@ -84,16 +102,22 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
         }
         let expr = AggregateFunction {
             func: aggregate(input, scale),
-            params: f.params.clone(),
+            params,
         };
         keep.push(Expr::AggregateFunction(expr).alias(&name));
-        used[j] = true;
-        for (index, average) in [(i, avg), (j, !avg)] {
+        for (index, measure) in matches {
+            used[index] = true;
             let (q, field) = agg.schema.qualified_field(n + index);
             let value = Expr::Column(datafusion::common::Column::new_unqualified(&name));
-            fields[n + index] = finish(scale, average)
-                .call(vec![value])
-                .alias_qualified(q.cloned(), field.name());
+            let result = finish(scale, measure).call(vec![value]);
+            // COUNT remains non-nullable in the projected Arrow schema.
+            let result = if measure == Measure::Count {
+                datafusion::functions::core::coalesce()
+                    .call(vec![result, datafusion::prelude::lit(0i64)])
+            } else {
+                result
+            };
+            fields[n + index] = result.alias_qualified(q.cloned(), field.name());
         }
     }
     if keep.len() == agg.aggr_expr.len() {
@@ -126,7 +150,33 @@ pub(super) fn pair(t: &DecimalTotal) -> Result<ScalarValue> {
         None,
     )?)))
 }
-fn finish(scale: i8, average: bool) -> ScalarUDF {
+fn finish(scale: i8, measure: Measure) -> ScalarUDF {
+    if measure == Measure::Count {
+        return create_udf(
+            "lh_finish_unique_count",
+            vec![output(scale)],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let pair = arrays[0]
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| DataFusionError::Internal("Expected decimal totals".into()))?;
+                Ok(ColumnarValue::Array(
+                    datafusion::arrow::compute::cast_with_options(
+                        pair.column(1),
+                        &DataType::Int64,
+                        &datafusion::arrow::compute::CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )?,
+                ))
+            }),
+        );
+    }
+    let average = measure == Measure::Avg;
     let out_scale = if average { scale.max(6) } else { scale };
     create_udf(
         if average {
