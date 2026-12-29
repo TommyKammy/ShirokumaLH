@@ -2,6 +2,8 @@
 
 import os
 import sys
+from statistics import median
+from time import perf_counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -15,6 +17,41 @@ origin = f"http://localhost:{port}"
 def setup(c):
     c.execute("USE WAREHOUSE AW")
     c.execute("USE SCHEMA AD.S")
+
+
+def reservation_probe(a, b):
+    # Compare equal row sets on the same fixture. Time BEGIN through both
+    # commits, including retry for the broader predicate.
+    a.execute("CREATE TABLE probe (id BIGINT, grp BIGINT, v BIGINT)")
+    a.execute("INSERT INTO probe VALUES (1,1,0),(2,2,0)")
+    elapsed = {False: [], True: []}
+    conflicts = {False: 0, True: 0}
+    with ThreadPoolExecutor(2) as pool:
+        for i in range(6):
+            for narrow in (bool(i % 2), not bool(i % 2)):
+                start = perf_counter()
+                a.begin()
+                b.begin()
+                a.execute("UPDATE probe SET v=v+1 WHERE grp=1" + (" AND id=1" if narrow else ""))
+                sql = "UPDATE probe SET v=v+1 WHERE grp=2" + (" AND id=2" if narrow else "")
+                try:
+                    b.execute(sql)
+                except lh.Error as exc:
+                    assert exc.code == "COMMIT_CONFLICT" and not narrow, exc
+                    conflicts[narrow] += 1
+                    b.rollback()
+                    a.commit()
+                    b.begin()
+                    b.execute(sql)
+                    b.commit()
+                else:
+                    assert narrow
+                    list(pool.map(lambda c: c.commit(), [a, b]))
+                elapsed[narrow].append(perf_counter() - start)
+    assert a.execute("SELECT v FROM probe ORDER BY id").fetchall() == [(12,), (12,)]
+    print("reservation pairs (conflicts, median ms)", {
+        str(k): (conflicts[k], round(median(v)*1000, 2)) for k,v in elapsed.items()
+    }, flush=True)
 
 
 with (
@@ -89,6 +126,7 @@ with (
         assert b.execute("SELECT SUM(v) FROM aa").fetchone() == (42,)
         a.rollback()
         b.rollback()
+        reservation_probe(a,b)
         a.execute("CREATE TABLE copies (id BIGINT,v BIGINT)")
         for cancel in [True, False]:
             a.begin()
