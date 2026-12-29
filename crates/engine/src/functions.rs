@@ -1389,9 +1389,21 @@ impl ScalarUDFImpl for DecodeFn {
             result_types.push(arrays[index].data_type().clone());
         }
         let out_ty = common_type(&result_types).map_err(engine_error)?;
-        let expr = cast_array(&arrays[0], &compare_ty).map_err(engine_error)?;
+        // DECODE compares instants; result branches keep the original offset.
+        let comparison = |array: &ArrayRef| -> Result<ArrayRef> {
+            let typed = cast_array(array, &compare_ty)?;
+            if crate::formats::stored_tz(&compare_ty) {
+                let pair = typed
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StructArray>()
+                    .ok_or_else(|| EngineError::internal("Expected timestamp pair"))?;
+                return Ok(pair.flatten().1[0].clone());
+            }
+            Ok(typed)
+        };
+        let expr = comparison(&arrays[0]).map_err(engine_error)?;
         let searches: Vec<ArrayRef> = (0..(arrays.len() - 1) / 2)
-            .map(|i| cast_array(&arrays[1 + 2 * i], &compare_ty))
+            .map(|i| comparison(&arrays[1 + 2 * i]))
             .collect::<Result<Vec<_>>>()
             .map_err(engine_error)?;
         let outputs: Vec<ArrayRef> = results

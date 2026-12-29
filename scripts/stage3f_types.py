@@ -165,6 +165,9 @@ def run(port, work):
         cur.execute("INSERT INTO epoch_times VALUES(NULL)")
         cur.execute("UPDATE epoch_times SET z=IFF(z IS NULL,TO_TIMESTAMP_TZ(0),z)")
         assert cur.execute("SELECT COUNT(DISTINCT z),COUNT(z) FROM epoch_times").fetchone() == (1,3)
+        assert cur.execute("SELECT DECODE(z,TO_TIMESTAMP_TZ(0),1,0) FROM epoch_times").fetchall() == [(1,)] * 3
+        dates = cur.execute("SELECT CAST(z AS DATE) AS d1, z::DATE AS d2 FROM boundary_times ORDER BY id").fetchall()
+        assert [(str(a),str(b)) for a,b in dates] == [(d,d) for d in ("2024-01-01","2023-12-31","None")], dates
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

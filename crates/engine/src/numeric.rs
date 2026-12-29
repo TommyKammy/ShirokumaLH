@@ -512,6 +512,14 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         } else {
             e
         };
+        if let Expr::Cast(c) = &e
+            && c.field.data_type() == &DataType::Date32
+            && crate::formats::stored_tz(&c.expr.get_type(schema)?)
+        {
+            return Ok(Transformed::yes(crate::formats::stored_date(
+                *c.expr.clone(),
+            )));
+        }
         if let Expr::WindowFunction(mut w) = e {
             let mut changed = false;
             for key in w
