@@ -282,6 +282,17 @@ class Connection:
 # ---------------------------------------------------------------------------
 # Arrow -> DB-API description / rows
 # ---------------------------------------------------------------------------
+def _offset_pair(dtype: Any) -> bool:
+    return (
+        _pa.types.is_struct(dtype)
+        and dtype.num_fields == 2
+        and dtype[0].name == "__lh_utc_us"
+        and dtype[0].type in (_pa.timestamp("us", tz="UTC"), _pa.timestamp("us", tz="+00:00"))
+        and dtype[1].name == "__lh_offset_minutes"
+        and dtype[1].type in (_pa.int16(), _pa.int32())
+    )
+
+
 def _arrow_type_name(dtype: Any) -> str:
     if _pa.types.is_dictionary(dtype):
         return _arrow_type_name(dtype.value_type)
@@ -314,6 +325,8 @@ def _arrow_type_name(dtype: Any) -> str:
         return "DATE"
     if _pa.types.is_time(dtype):
         return "TIME"
+    if _offset_pair(dtype):
+        return "TIMESTAMP_TZ"
     if _pa.types.is_timestamp(dtype):
         return "TIMESTAMP_TZ" if dtype.tz else "TIMESTAMP_NTZ"
     if _pa.types.is_null(dtype):
@@ -341,10 +354,42 @@ def _description_from_table(table: _pa.Table) -> tuple[tuple[Any, ...], ...] | N
     )
 
 
+def _offset_decoder(dtype: _pa.DataType):
+    """Build a converter only for branches containing offset timestamp pairs."""
+    if _offset_pair(dtype):
+        return lambda v: None if v is None else v["__lh_utc_us"].astimezone(
+            _datetime.timezone(_datetime.timedelta(minutes=v["__lh_offset_minutes"]))
+        )
+    if _pa.types.is_dictionary(dtype):
+        return _offset_decoder(dtype.value_type)
+    if _pa.types.is_list(dtype) or _pa.types.is_large_list(dtype) or _pa.types.is_fixed_size_list(dtype):
+        child = _offset_decoder(dtype.value_type)
+        if child:
+            return lambda v: None if v is None else [child(item) for item in v]
+    if _pa.types.is_struct(dtype):
+        fields = {f.name: decode for f in dtype if (decode := _offset_decoder(f.type))}
+        if fields:
+            return lambda v: None if v is None else {**v, **{k: fn(v[k]) for k, fn in fields.items()}}
+    if _pa.types.is_map(dtype):
+        key = _offset_decoder(dtype.key_type)
+        item = _offset_decoder(dtype.item_type)
+        if key or item:
+            return lambda v: None if v is None else [
+                (key(k) if key else k, item(x) if item else x) for k, x in v
+            ]
+    return None
+
+
 def _rows_from_table(table: _pa.Table) -> list[tuple[Any, ...]]:
     if table is None or table.num_columns == 0:
         return []
-    columns = [table.column(i).to_pylist() for i in range(table.num_columns)]
+    columns = []
+    for column in table.columns:
+        values = column.to_pylist()
+        decode = _offset_decoder(column.type)
+        if decode:
+            values = [decode(v) for v in values]
+        columns.append(values)
     return [tuple(row) for row in zip(*columns)]
 
 

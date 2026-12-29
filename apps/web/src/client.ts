@@ -1,4 +1,4 @@
-import { DataType, tableFromIPC, type Timestamp } from "apache-arrow";
+import { DataType, tableFromIPC, type Timestamp, type Vector } from "apache-arrow";
 import type { Session } from "./shared";
 
 export interface Result {
@@ -126,6 +126,14 @@ function value(cell: unknown, type: DataType): unknown {
 
 // Arrow の Timestamp は秒・ミリ秒・マイクロ秒・ナノ秒。Vector.get() では
 // ミリ秒の浮動小数になるので、符号付き整数を直接読み、秒未満は整数で保持する。
+function offsetPair(t: DataType) {
+  if (!DataType.isStruct(t) || t.children.length !== 2) return null;
+  const [utc, zone] = t.children;
+  return utc?.name === "__lh_utc_us" && DataType.isTimestamp(utc.type) && utc.type.unit === 2 && utc.type.timezone &&
+    zone?.name === "__lh_offset_minutes" && DataType.isInt(zone.type) && zone.type.isSigned && [16, 32].includes(zone.type.bitWidth)
+    ? timestampText(utc.type) : null;
+}
+
 function timestampText(type: Timestamp) {
   const digits = [0, 3, 6, 9][type.unit]!;
   const unit = 10n ** BigInt(digits);
@@ -134,11 +142,17 @@ function timestampText(type: Timestamp) {
     type.timezone && type.timezone !== "UTC"
       ? new Intl.DateTimeFormat("en-US", { timeZone: type.timezone, timeZoneName: "longOffset" })
       : null;
-  return (raw: bigint) => {
+  return (raw: bigint, minutes?: number) => {
     const remainder = ((raw % unit) + unit) % unit;
     const ms = Number((raw - remainder) / unit) * 1000;
     const fraction = digits ? "." + String(remainder).padStart(digits, "0") : "";
     // 夏時間を含めて、その行の時点の時差を使う。longOffset は GMT または GMT±hh:mm。
+    if (minutes !== undefined) {
+      if (!Number.isInteger(minutes) || Math.abs(minutes) >= 1440) throw new Error("Invalid timestamp offset");
+      const n = Math.abs(minutes);
+      const suffix = (minutes < 0 ? "-" : "+") + String(Math.floor(n / 60)).padStart(2, "0") + String(n % 60).padStart(2, "0");
+      return new Date(ms + minutes * 60000).toISOString().slice(0, -5).replace("T", " ") + fraction + " " + suffix;
+    }
     const offset =
       zone
         ?.formatToParts(ms)
@@ -212,6 +226,8 @@ export async function decode(response: Response, path?: string): Promise<Result>
     const table = tableFromIPC(bytes);
     // 同名の列も保持するため、名前ではなく位置で読む。
     const fields = table.schema.fields;
+    const arrayPairs = fields.map((f) => DataType.isList(f.type) ? offsetPair(f.type.valueType) : null);
+    const pairs = fields.map((f) => offsetPair(f.type));
     const times = fields.map((f) => (DataType.isTimestamp(f.type) ? timestampText(f.type) : null));
     const rows: unknown[][] = [];
     for (const batch of table.batches) {
@@ -219,6 +235,21 @@ export async function decode(response: Response, path?: string): Promise<Result>
       for (let i = 0; i < batch.numRows; i++) {
         rows.push(
           vectors.map((vector, j) => {
+            const arrayPair = arrayPairs[j];
+            if (arrayPair) {
+              const entries = vector.get(i) as Vector | null;
+              if (!entries) return null;
+              const utc = entries.getChildAt(0)!;
+              const zone = entries.getChildAt(1)!;
+              return Array.from({ length: entries.length }, (_, k) =>
+                entries.isValid(k) && utc.isValid(k) ? arrayPair(utc.data[0]!.values[k], zone.get(k)) : null);
+            }
+            const pair = pairs[j];
+            if (pair) {
+              if (!vector.isValid(i)) return null;
+              const utc = vector.getChildAt(0)!;
+              return utc.isValid(i) ? pair(utc.data[0]!.values[i], vector.getChildAt(1)!.get(i)) : null;
+            }
             const format = times[j];
             if (!format) return value(vector.get(i), fields[j]!.type);
             return vector.isValid(i) ? format(vector.data[0]!.values[i]) : null;

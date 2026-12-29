@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
 from typing import Any, Iterable, Iterator, Tuple
 
 import pyarrow as pa
 
+from ._types import is_offset_timestamp
 from .errors import OperationalError, client_error
 
 _STREAM_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
@@ -199,6 +201,32 @@ def combine_tables(tables: Iterable[pa.Table], *, query_id: str | None = None) -
         raise _error("Result pages could not be combined.", query_id) from exc
 
 
+def _offset_decoder(dtype: pa.DataType):
+    """Build a converter only for branches containing offset timestamp pairs."""
+    if is_offset_timestamp(dtype):
+        return lambda v: None if v is None else v["__lh_utc_us"].astimezone(
+            timezone(timedelta(minutes=v["__lh_offset_minutes"]))
+        )
+    if pa.types.is_dictionary(dtype):
+        return _offset_decoder(dtype.value_type)
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        child = _offset_decoder(dtype.value_type)
+        if child:
+            return lambda v: None if v is None else [child(item) for item in v]
+    if pa.types.is_struct(dtype):
+        fields = {f.name: decode for f in dtype if (decode := _offset_decoder(f.type))}
+        if fields:
+            return lambda v: None if v is None else {**v, **{k: fn(v[k]) for k, fn in fields.items()}}
+    if pa.types.is_map(dtype):
+        key = _offset_decoder(dtype.key_type)
+        item = _offset_decoder(dtype.item_type)
+        if key or item:
+            return lambda v: None if v is None else [
+                (key(k) if key else k, item(x) if item else x) for k, x in v
+            ]
+    return None
+
+
 def iter_table_rows(table: pa.Table) -> Iterator[Tuple[Any, ...]]:
     """Yield result rows as tuples, preserving duplicate column names by index."""
     for batch in table.to_batches():
@@ -206,7 +234,13 @@ def iter_table_rows(table: pa.Table) -> Iterator[Tuple[Any, ...]]:
             for _ in range(batch.num_rows):
                 yield ()
             continue
-        columns = [column.to_pylist() for column in batch.columns]
+        columns = []
+        for column in batch.columns:
+            values = column.to_pylist()
+            decode = _offset_decoder(column.type)
+            if decode:
+                values = [decode(v) for v in values]
+            columns.append(values)
         for row in zip(*columns):
             yield tuple(row)
 

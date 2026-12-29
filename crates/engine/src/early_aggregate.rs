@@ -99,6 +99,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         if j.schema.has_column_with_unqualified_name(&name) {
             return None;
         }
+        let mut checked_scale = None;
         let mut combine: fn(Expr) -> Expr = sum;
         let part = if Arc::ptr_eq(&f.func, &count_udaf()) {
             match arg {
@@ -109,7 +110,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
                 _ => return None,
             }
             Expr::AggregateFunction(f)
-        } else if Arc::ptr_eq(&f.func, &sum_udaf())
+        } else if (Arc::ptr_eq(&f.func, &sum_udaf()) || f.func.name() == "lh_decimal_sum")
             && matches!(arg, Expr::Column(c) if c.relation.is_some())
         {
             let DataType::Decimal128(1..=18, scale) = arg.get_type(j.left.schema()).ok()? else {
@@ -117,10 +118,13 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
             };
             // A partial group may be discarded by the join. Widen before
             // summing so even u64::MAX rows of 18 digits fit the accumulator.
+            if f.func.name() == "lh_decimal_sum" {
+                checked_scale = Some(scale);
+            }
             sum(cast(arg.clone(), DataType::Decimal128(28, scale)))
         } else if matches!(arg, Expr::Column(c) if c.relation.is_some()) {
             let ty = arg.get_type(j.left.schema()).ok()?;
-            if Arc::ptr_eq(&f.func, &avg_udaf()) {
+            if Arc::ptr_eq(&f.func, &avg_udaf()) || f.func.name() == "lh_decimal_avg" {
                 // Each output group has exactly one left group: every left
                 // join key and every other left grouping column is retained.
                 // Duplicate right matches replicate that whole group equally.
@@ -146,7 +150,13 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
             return None;
         };
         partial.push(part.alias(name.clone()));
-        totals.push(combine(Expr::Column(Column::new_unqualified(name))));
+        let col = Expr::Column(Column::new_unqualified(name));
+        totals.push(if let Some(scale) = checked_scale {
+            crate::numeric::decimal_aggregate(DataType::Decimal128(38, scale), scale, false)
+                .call(vec![col])
+        } else {
+            combine(col)
+        });
     }
     let first = Aggregate::try_new(j.left.clone(), keys, partial).ok()?;
     let joined = Join::try_new(

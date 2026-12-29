@@ -322,6 +322,7 @@ async fn decimal_boundaries_and_overflow_are_exact_and_checked() {
     }
 
     for sql in [
+        "SELECT CAST('99999999999999999999999999999999999999' AS NUMBER)+CAST('0.0' AS NUMBER(2,1))",
         "SELECT CAST('10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
         "SELECT CAST('-10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
         "SELECT CAST(10000000000000000000000000000.0000000000 AS NUMBER(38,10)) AS V",
@@ -431,4 +432,364 @@ async fn sort_join_and_filter_expressions_follow_the_numeric_rules() {
     // WHERE の除算も decimal: 7 / 2 = 3.5 は 3 ではない。
     let batches = run("SELECT N FROM T WHERE N / 2 = 3").await.unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}
+
+#[tokio::test]
+async fn mixed_decimal_precision_and_wide_intermediate() {
+    for (expr, p, s, n) in [
+        (
+            "CAST('0.99999999999999999999' AS NUMBER(20,20))*CAST('0.99999999999999999999' AS NUMBER(20,20))",
+            20,
+            20,
+            99999999999999999998_i128,
+        ),
+        (
+            "CAST('12.34' AS NUMBER(8,2))+CAST('0.005' AS NUMBER(6,3))",
+            10,
+            3,
+            12345,
+        ),
+        ("CAST('1.00' AS NUMBER(6,2))/3", 12, 8, 33333333),
+        ("CAST('1.00' AS NUMBER(6,2))*3", 25, 2, 300),
+    ] {
+        assert_eq!(
+            decimal_value(&format!("SELECT {expr}")).await,
+            (DataType::Decimal128(p, s), n)
+        );
+    }
+}
+
+#[tokio::test]
+async fn wide_product_uses_analyzed_avg_scale() {
+    let (ty,value)=decimal_value("SELECT AVG(CAST('0.5' AS NUMBER(38,20))) * CAST('0.5' AS NUMBER(38,20)) FROM (VALUES(1)) t(x)").await;
+    assert_eq!(
+        (ty, value),
+        (DataType::Decimal128(38, 20), 25000000000000000000_i128)
+    );
+}
+
+#[tokio::test]
+async fn distinct_decimals_retract_only_the_last_copy() {
+    for (name, scale, expected) in [
+        (
+            "SUM",
+            2,
+            vec![Some(100), Some(100), Some(300), Some(200), None],
+        ),
+        (
+            "AVG",
+            6,
+            vec![
+                Some(1000000),
+                Some(1000000),
+                Some(1500000),
+                Some(2000000),
+                None,
+            ],
+        ),
+    ] {
+        let batches=run(&format!("SELECT {name}(DISTINCT CAST(v AS NUMBER(20,2))) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (VALUES(1,1),(2,1),(3,2),(4,NULL),(5,NULL)) t(id,v) ORDER BY id")).await.unwrap();
+        assert_eq!(
+            single_decimal(&batches),
+            (DataType::Decimal128(38, scale), expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn distinct_decimal_union_and_signed_half() {
+    let source = "(SELECT '1.00' AS v UNION ALL SELECT '1.00' UNION ALL SELECT '2.00' UNION ALL SELECT NULL) t";
+    assert_eq!(
+        decimal_value(&format!(
+            "SELECT SUM(DISTINCT CAST(v AS NUMBER(38,2))) FROM {source}"
+        ))
+        .await,
+        (DataType::Decimal128(38, 2), 300)
+    );
+    assert_eq!(decimal_value("SELECT AVG(DISTINCT CAST(v AS NUMBER(38,8))) FROM (VALUES ('-1.00000001'),('-2.00000002'),('-1.00000001')) t(v)").await,(DataType::Decimal128(38,8),-150000002));
+}
+
+#[tokio::test]
+async fn distinct_fusion_preserves_names_groups_and_filter_boundaries() {
+    let ctx = ctx().await;
+    let data = "FROM (SELECT k,CAST(v AS NUMBER(20,2)) AS x FROM (VALUES (1,3),(1,5),(1,3),(2,NULL)) t(k,v)) s";
+    let df=ctx.sql(&format!("SELECT k,AVG(DISTINCT x) AS av,COUNT(*) AS c,SUM(DISTINCT x) AS s {data} GROUP BY k ORDER BY k")).await.unwrap();
+    let plan = df
+        .clone()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    assert_eq!(plan.matches("lh_unique_pair(").count(), 1, "{plan}");
+    let result = df.collect().await.unwrap();
+    let b = &result[0];
+    assert_eq!(
+        b.schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["k", "av", "c", "s"]
+    );
+    for (i, value, s) in [(1, 4000000, 6), (3, 800, 2)] {
+        let a = b
+            .column(i)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!((a.value(0), a.scale()), (value, s));
+        assert!(a.is_null(1));
+    }
+    for measures in [
+        "SUM(DISTINCT x),AVG(DISTINCT x+1)",
+        "SUM(DISTINCT CASE WHEN k=1 THEN x END),AVG(DISTINCT CASE WHEN k=2 THEN x END)",
+    ] {
+        let df = ctx.sql(&format!("SELECT {measures} {data}")).await.unwrap();
+        let plan = df
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert_eq!(plan.matches("lh_unique_pair(").count(), 2, "{plan}");
+    }
+}
+
+#[tokio::test]
+async fn fused_distinct_only_checks_selected_result_range() {
+    let max = "9".repeat(38);
+    let sql = format!(
+        "SELECT SUM(DISTINCT x) AS total, AVG(DISTINCT x) AS mean FROM (SELECT CAST('{max}' AS NUMBER(38,0)) AS x) t"
+    );
+    assert_eq!(
+        decimal_value(&format!("SELECT total FROM ({sql}) s")).await,
+        (DataType::Decimal128(38, 0), 10i128.pow(38) - 1)
+    );
+    assert_eq!(
+        run(&sql).await.unwrap_err().code,
+        ErrorCode::NumericValueOutOfRange
+    );
+}
+
+#[tokio::test]
+async fn shared_distinct_signed_and_wide_keys() {
+    let sql = "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(v AS NUMBER(38,0)) AS x FROM (VALUES ('-2147483648'),('2147483647'),('-1'),('0'),('1'),('2147483648'),('4294967295'),('4294967295'),('-4294967295'),('-2147483648'),(NULL)) t(v)) s";
+    let rows = run(sql).await.unwrap();
+    for (i, expected) in [(0, 2147483647i128), (1, 268435455875000)] {
+        assert_eq!(
+            rows[0]
+                .column(i)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn decimal_count_fuses_in_any_position_and_preserves_empty_count() {
+    let ctx = ctx().await;
+    let data = "FROM (SELECT CAST(v AS NUMBER(38,2)) AS x FROM (VALUES (3),(5),(3),(NULL)) t(v)) s";
+    for cols in [
+        "COUNT(DISTINCT x),SUM(DISTINCT x)",
+        "AVG(DISTINCT x),COUNT(DISTINCT x)",
+        "SUM(DISTINCT x),COUNT(DISTINCT x),AVG(DISTINCT x)",
+    ] {
+        let df = ctx.sql(&format!("SELECT {cols} {data}")).await.unwrap();
+        let plan = df
+            .clone()
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert_eq!(plan.matches("lh_unique_pair(").count(), 1, "{plan}");
+        assert!(plan.contains("lh_finish_unique_count"), "{plan}");
+        let rows = df.collect().await.unwrap();
+        let idx = usize::from(!cols.starts_with("COUNT"));
+        assert!(!rows[0].schema().field(idx).is_nullable());
+        assert_eq!(
+            rows[0]
+                .column(idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+    }
+    for suffix in ["WHERE x IS NULL", "WHERE 1=0"] {
+        let rows = run(&format!(
+            "SELECT COUNT(DISTINCT x),AVG(DISTINCT x) {data} {suffix}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .next(),
+            Some(Some(0))
+        );
+        assert!(rows[0].column(1).is_null(0));
+    }
+}
+
+#[tokio::test]
+async fn unsigned_rank_arithmetic_and_signed_rounding() {
+    for (expr, value) in [
+        ("1 / ROW_NUMBER() OVER ()", 1000000),
+        ("ROW_NUMBER() OVER () / 3", 333333),
+        ("-1/2000000", -1),
+        ("1/2000001", 0),
+    ] {
+        assert_eq!(
+            decimal_value(&format!("SELECT {expr} FROM (VALUES(1)) t(v)")).await,
+            (DataType::Decimal128(38, 6), value)
+        );
+    }
+    assert_eq!(
+        decimal_value("SELECT ROW_NUMBER() OVER () * 9223372036854775807 FROM (VALUES(1)) t(v)")
+            .await,
+        (DataType::Decimal128(38, 0), 9223372036854775807)
+    );
+}
+
+#[tokio::test]
+async fn mixed_full_width_add_preserves_fraction() {
+    for (op, raw) in [("+", 125), ("-", 75)] {
+        assert_eq!(
+            decimal_value(&format!(
+                "SELECT CAST(1 AS NUMBER(38,0)) {op} CAST('0.25' AS NUMBER(12,2))"
+            ))
+            .await,
+            (DataType::Decimal128(38, 2), raw)
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_column_count_uses_typed_keys_and_excludes_partial_nulls() {
+    let batches=run("SELECT COUNT(DISTINCT a,b) AS pairs, COUNT(DISTINCT a,b,NULL) AS none FROM (VALUES ('a','bc'),('ab','c'),('a','bc'),(NULL,'bc'),('a',NULL)) t(a,b)").await.unwrap();
+    for (i, expected) in [2, 0].into_iter().enumerate() {
+        assert_eq!(
+            batches[0]
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn try_cast_timestamp_only_nulls_invalid_offsets() {
+    use datafusion::arrow::array::{
+        ArrayRef, Date32Array, Int32Array, StructArray, TimestampMicrosecondArray,
+    };
+    let ctx = ctx().await;
+    let utc = TimestampMicrosecondArray::from(vec![0, 0, 0]).with_timezone("UTC");
+    let offsets = Int32Array::from(vec![330, 1440, -210]);
+    let pair = StructArray::from(vec![
+        (
+            Arc::new(Field::new("__lh_utc_us", utc.data_type().clone(), true)),
+            Arc::new(utc) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("__lh_offset_minutes", DataType::Int32, true)),
+            Arc::new(offsets) as ArrayRef,
+        ),
+    ]);
+    let batch = RecordBatch::try_from_iter([("Z", Arc::new(pair) as ArrayRef)]).unwrap();
+    ctx.register_batch("tz_bad", batch).unwrap();
+    let rows = ctx
+        .sql("SELECT TRY_CAST(Z AS DATE) FROM tz_bad")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let days = rows[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .unwrap();
+    assert_eq!(
+        days.iter().collect::<Vec<_>>(),
+        vec![Some(0), None, Some(-1)]
+    );
+    assert!(
+        ctx.sql("SELECT CAST(Z AS DATE) FROM tz_bad")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn stored_timestamp_interval_preserves_offset_and_nulls() {
+    use datafusion::arrow::array::{
+        ArrayRef, Int32Array, IntervalMonthDayNanoArray, StructArray, TimestampMicrosecondArray,
+    };
+    let ctx = ctx().await;
+    let utc = TimestampMicrosecondArray::from(vec![0, 0, 0]).with_timezone("UTC");
+    let offsets = Int32Array::from(vec![330, -210, 0]);
+    let pair = StructArray::from(vec![
+        (
+            Arc::new(Field::new("__lh_utc_us", utc.data_type().clone(), true)),
+            Arc::new(utc) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("__lh_offset_minutes", DataType::Int32, true)),
+            Arc::new(offsets) as ArrayRef,
+        ),
+    ]);
+    use datafusion::arrow::datatypes::IntervalMonthDayNanoType;
+    let month = IntervalMonthDayNanoType::make_value(1, 0, 0);
+    let delta = IntervalMonthDayNanoArray::from(vec![Some(month), Some(month), None]);
+    let batch = RecordBatch::try_from_iter([
+        ("Z", Arc::new(pair) as ArrayRef),
+        ("D", Arc::new(delta) as ArrayRef),
+    ])
+    .unwrap();
+    ctx.register_batch("tz_delta", batch).unwrap();
+    let rows = ctx
+        .sql("SELECT Z + D AS a, D + Z AS b, Z - D AS c FROM tz_delta")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let day = 86_400_000_000_i64;
+    // UTC midnight is Dec 31 at -03:30. Subtracting a month clamps to Nov 30.
+    for (i, days) in [[31, 31], [31, 31], [-31, -31]].into_iter().enumerate() {
+        let pair = rows[0]
+            .column(i)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(pair.is_null(2));
+        let utc = pair
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(
+            utc.iter().collect::<Vec<_>>(),
+            vec![Some(days[0] * day), Some(days[1] * day), None]
+        );
+        let offsets = pair
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(&offsets.values()[..2], &[330, -210]);
+    }
 }

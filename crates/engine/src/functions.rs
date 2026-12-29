@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, Int64Array, ListArray, StringArray, new_empty_array,
 };
@@ -39,6 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use crate::error::{EngineError, ErrorCode, Result};
 
 mod compatibility;
+
 mod discrete;
 
 fn engine_error(err: EngineError) -> DataFusionError {
@@ -563,7 +564,120 @@ impl VisitorMut for FunctionRewriter {
     }
 }
 
+pub(crate) fn preserve_offset(expr: &mut Expr) -> Result<()> {
+    if let Expr::Function(f) = expr
+        && single_name(&f.name).as_deref() == Some("TO_TIMESTAMP_TZ")
+    {
+        set_name(f, "__lh_tz_store")?;
+    }
+    Ok(())
+}
+pub(crate) fn offset_insert(q: &mut ast::Query, indices: &[usize]) -> Result<()> {
+    for &i in indices {
+        match q.body.as_mut() {
+            ast::SetExpr::Values(v) => {
+                for row in &mut v.rows {
+                    if let Some(expr) = row.get_mut(i) {
+                        preserve_offset(expr)?;
+                    }
+                }
+            }
+            ast::SetExpr::Select(s) if s.distinct.is_none() => {
+                if let Some(
+                    ast::SelectItem::UnnamedExpr(expr)
+                    | ast::SelectItem::ExprWithAlias { expr, .. },
+                ) = s.projection.get_mut(i)
+                {
+                    preserve_offset(expr)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
+    let ast::SetExpr::Select(select) = q.body.as_mut() else {
+        return Ok(());
+    };
+    if matches!(select.distinct, Some(ast::Distinct::On(_)))
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !matches!(&select.group_by,ast::GroupByExpr::Expressions(exprs,mods) if exprs.is_empty() && mods.is_empty())
+    {
+        return Ok(());
+    }
+    for item in &mut select.projection {
+        let (expr, alias) = match item {
+            ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+            ast::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.as_str())),
+            _ => continue,
+        };
+        let Expr::Function(f) = expr else { continue };
+        if single_name(&f.name).as_deref() != Some("TO_TIMESTAMP_TZ") {
+            continue;
+        }
+        // An ordinal or an expression in ORDER BY can depend on this result.
+        // Do not change the sort key to a pair of instant and offset.
+        if let Some(order) = &q.order_by
+            && !matches!(&order.kind,ast::OrderByKind::Expressions(keys)
+                if keys.iter().all(|key| matches!(&key.expr,Expr::Identifier(i)
+                    if !alias.is_some_and(|a|a.eq_ignore_ascii_case(&i.value)))))
+        {
+            continue;
+        }
+        let name = alias
+            .is_none()
+            .then(|| Ident::with_quote('"', f.to_string()));
+        set_name(f, "__lh_tz_result")?;
+        if let Some(alias) = name {
+            *item = ast::SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias,
+            };
+        }
+    }
+    Ok(())
+}
+
+fn week_extractor(unit: &str) -> Option<&'static str> {
+    Some(match unit {
+        "week" | "wk" | "w" | "ww" | "weekofyear" | "woy" => "__lh_week",
+        "weekiso" | "week_iso" | "weekofyeariso" => "__lh_weekiso",
+        "dayofweek" | "dow" | "dw" => "__lh_dayofweek",
+        "dayofweekiso" | "dayofweek_iso" | "isodow" => "__lh_dayofweekiso",
+        "yearofweek" => "__lh_yearofweek",
+        "yearofweekiso" => "__lh_yearofweekiso",
+        _ => return None,
+    })
+}
+
 fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()> {
+    if let Expr::Extract {
+        field, expr: value, ..
+    } = expr
+        && let Some(target) = week_extractor(&field.to_string().to_ascii_lowercase())
+    {
+        *expr = parse_expr_sql(&format!("{target}({value})"))?;
+        return Ok(());
+    }
+    if let Expr::Cast {
+        kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+        expr: input,
+        data_type,
+        format: None,
+        ..
+    } = expr
+        && let name = data_type.to_string().to_ascii_uppercase()
+        && matches!(
+            name.as_str(),
+            "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ"
+        )
+    {
+        *expr = parse_expr_sql(&format!("TO_{name}({input})"))?;
+        return Ok(());
+    }
     if let Expr::RLike {
         negated,
         expr: subject,
@@ -587,7 +701,8 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
     };
     let over = match (name.as_str(), &f.over) {
         (
-            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC",
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC" | "BITAND_AGG" | "BITOR_AGG"
+            | "BITXOR_AGG" | "BOOLXOR_AGG",
             Some(ast::WindowType::WindowSpec(spec)),
         ) if spec.window_name.is_none()
             && spec.order_by.is_empty()
@@ -595,12 +710,69 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         {
             format!(" OVER ({spec})")
         }
-        ("RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC", Some(_)) => {
+        (
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC" | "BITAND_AGG" | "BITOR_AGG"
+            | "BITXOR_AGG" | "BOOLXOR_AGG",
+            Some(_),
+        ) => {
             return Err(unsupported("Only full partition windows are supported"));
         }
         _ => String::new(),
     };
     match name.as_str() {
+        "BITAND_AGG" | "BITOR_AGG" | "BITXOR_AGG" | "BOOLXOR_AGG" => {
+            f.over = None;
+            if name != "BOOLXOR_AGG"
+                && let FunctionArguments::List(list) = &mut f.args
+            {
+                // Snowflake ignores DISTINCT for bitwise aggregates, including XOR.
+                list.duplicate_treatment = None;
+            }
+            let args = positional_exprs(f).ok_or_else(|| syntax("Expected one aggregate input"))?;
+            let [x] = args.as_slice() else {
+                return Err(syntax("Expected one aggregate input"));
+            };
+            let sql = match name.as_str() {
+                "BOOLXOR_AGG" => {
+                    format!("(SUM(CAST(__lh_aggregate_bool({x}) AS BIGINT)){over} = 1)")
+                }
+                _ => {
+                    let fun = match name.as_str() {
+                        "BITAND_AGG" => "bit_and",
+                        "BITOR_AGG" => "bit_or",
+                        _ => "bit_xor",
+                    };
+                    format!("{fun}(__lh_bit_integer({x})){over}")
+                }
+            };
+            *expr = parse_expr_sql(&sql)?;
+        }
+        "DATE_TRUNC" | "DATE_PART" => {
+            if let Some(args) = positional_exprs(f)
+                && let [unit, value] = args.as_slice()
+            {
+                let part = match unit {
+                    Expr::Identifier(i) => i.value.to_ascii_lowercase(),
+                    Expr::Value(v) => match &v.value {
+                        Value::SingleQuotedString(t) => t.to_ascii_lowercase(),
+                        _ => return Ok(()),
+                    },
+                    _ => return Ok(()),
+                };
+                let target = match (name.as_str(), part.as_str()) {
+                    ("DATE_TRUNC", "week" | "wk" | "w" | "ww") => "__lh_week_trunc",
+                    ("DATE_PART", unit) => {
+                        let Some(target) = week_extractor(unit) else {
+                            return Ok(());
+                        };
+                        target
+                    }
+                    _ => return Ok(()),
+                };
+                set_name(f, target)?;
+                replace_args(f, vec![value.clone()])?;
+            }
+        }
         "MIN_BY" | "MAX_BY" => {
             // positional_exprs rejects filters, windows and DISTINCT.
 
@@ -698,6 +870,19 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 ("TO_DECIMAL" | "TO_NUMBER" | "TO_NUMERIC", [x]) => {
                     format!("CAST(({x}) AS DECIMAL(38,0))")
                 }
+                ("TO_DECIMAL" | "TO_NUMBER" | "TO_NUMERIC", [x, p] | [x, p, _]) => {
+                    let integer = |e: &Expr| {
+                        e.to_string()
+                            .parse::<u8>()
+                            .map_err(|_| syntax("Expected literal precision or scale"))
+                    };
+                    let precision = integer(p)?;
+                    let scale = args.get(2).map(integer).transpose()?.unwrap_or(0);
+                    if !(1..=38).contains(&precision) || scale > precision {
+                        return Err(syntax("Invalid NUMBER precision or scale"));
+                    }
+                    format!("CAST(({x}) AS DECIMAL({precision},{scale}))")
+                }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
                 ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1,'',0)"),
@@ -736,6 +921,12 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         | "TRY_BASE64_DECODE_STRING"
         | "SPACE"
         | "INSERT"
+        | "BITAND"
+        | "BITOR"
+        | "BITXOR"
+        | "BITNOT"
+        | "UNICODE"
+        | "BIT_LENGTH"
         | "SQUARE"
         | "SPLIT_PART"
         | "NULLIFZERO"
@@ -1041,6 +1232,15 @@ fn common_type(types: &[DataType]) -> Result<DataType> {
         if current == ty {
             continue;
         }
+        if crate::formats::stored_tz(current)
+            && (crate::formats::stored_tz(ty) || matches!(ty, DataType::Timestamp(_, Some(_))))
+        {
+            continue;
+        }
+        if crate::formats::stored_tz(ty) && matches!(current, DataType::Timestamp(_, Some(_))) {
+            out = Some(ty.clone());
+            continue;
+        }
         let merged = if is_string_like(current) && is_string_like(ty) {
             DataType::Utf8
         } else if is_binary_like(current) && is_binary_like(ty) {
@@ -1071,6 +1271,13 @@ fn null_scalar(ty: &DataType) -> Result<ScalarValue> {
 }
 
 fn cast_array(array: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if crate::formats::stored_tz(target)
+        && array.data_type() != target
+        && (crate::formats::stored_tz(array.data_type())
+            || matches!(array.data_type(), DataType::Timestamp(_, Some(_))))
+    {
+        return crate::formats::native_pairs(array, target).map_err(EngineError::from);
+    }
     if array.data_type() == target {
         return Ok(Arc::clone(array));
     }
@@ -1186,9 +1393,21 @@ impl ScalarUDFImpl for DecodeFn {
             result_types.push(arrays[index].data_type().clone());
         }
         let out_ty = common_type(&result_types).map_err(engine_error)?;
-        let expr = cast_array(&arrays[0], &compare_ty).map_err(engine_error)?;
+        // DECODE compares instants; result branches keep the original offset.
+        let comparison = |array: &ArrayRef| -> Result<ArrayRef> {
+            let typed = cast_array(array, &compare_ty)?;
+            if crate::formats::stored_tz(&compare_ty) {
+                let pair = typed
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StructArray>()
+                    .ok_or_else(|| EngineError::internal("Expected timestamp pair"))?;
+                return Ok(pair.flatten().1[0].clone());
+            }
+            Ok(typed)
+        };
+        let expr = comparison(&arrays[0]).map_err(engine_error)?;
         let searches: Vec<ArrayRef> = (0..(arrays.len() - 1) / 2)
-            .map(|i| cast_array(&arrays[1 + 2 * i], &compare_ty))
+            .map(|i| comparison(&arrays[1 + 2 * i]))
             .collect::<Result<Vec<_>>>()
             .map_err(engine_error)?;
         let outputs: Vec<ArrayRef> = results
@@ -1833,7 +2052,11 @@ fn epoch_nanos_to_raw(nanos: i128, unit: TimeUnit) -> Result<i64> {
 enum TemporalValue {
     Date(NaiveDate),
     Naive(NaiveDateTime),
-    Zoned { local: NaiveDateTime, tz: Tz },
+    Zoned {
+        local: NaiveDateTime,
+        tz: Tz,
+        epoch: i128,
+    },
 }
 
 impl TemporalValue {
@@ -1857,6 +2080,22 @@ fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<Tempo
         return Ok(None);
     }
     match dtype {
+        ty if crate::formats::stored_tz(ty) => {
+            let ScalarValue::Struct(pair) = value else {
+                return Err(invalid_type("Expected timestamp pair"));
+            };
+            let ScalarValue::Int32(Some(m)) = scalar_from_array(pair.column(1), 0)? else {
+                return Err(invalid_type("Missing timestamp offset"));
+            };
+            let offset = m
+                .checked_mul(60)
+                .and_then(chrono::FixedOffset::east_opt)
+                .ok_or_else(|| invalid_type("Invalid timestamp offset"))?;
+            decode_temporal(
+                &scalar_from_array(pair.column(0), 0)?,
+                &DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into())),
+            )
+        }
         DataType::Time64(unit) => {
             let raw = match value {
                 ScalarValue::Time64Microsecond(Some(v))
@@ -1902,7 +2141,11 @@ fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<Tempo
                 let tz = parse_tz(zone)?;
                 let utc = naive_from_epoch_nanos(nanos)?;
                 let local = Utc.from_utc_datetime(&utc).with_timezone(&tz).naive_local();
-                Ok(Some(TemporalValue::Zoned { local, tz }))
+                Ok(Some(TemporalValue::Zoned {
+                    local,
+                    tz,
+                    epoch: nanos,
+                }))
             } else {
                 Ok(Some(TemporalValue::Naive(naive_from_epoch_nanos(nanos)?)))
             }
@@ -1959,13 +2202,35 @@ fn encode_temporal(value: &TemporalValue, dtype: &DataType) -> Result<ScalarValu
                 .num_milliseconds();
             Ok(ScalarValue::Date64(Some(ms)))
         }
+        DataType::Struct(fields) if crate::formats::stored_tz(dtype) => {
+            use chrono::Offset;
+            use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+            let TemporalValue::Zoned { local, tz, epoch } = value else {
+                return Err(invalid_type("Expected zoned result"));
+            };
+            let utc = epoch_nanos_to_raw(*epoch, TimeUnit::Microsecond)?;
+            let minutes = tz
+                .offset_from_local_datetime(local)
+                .single()
+                .ok_or_else(|| invalid_type("Invalid offset"))?
+                .fix()
+                .local_minus_utc()
+                / 60;
+            let instant = TimestampMicrosecondArray::from(vec![utc])
+                .with_data_type(fields[0].data_type().clone());
+            Ok(ScalarValue::Struct(Arc::new(StructArray::try_new(
+                fields.clone(),
+                vec![Arc::new(instant), Arc::new(Int32Array::from(vec![minutes]))],
+                None,
+            )?)))
+        }
         DataType::Timestamp(unit, tz) => {
             let nanos = match value {
                 TemporalValue::Date(date) => {
                     epoch_nanos_from_naive(date.and_hms_opt(0, 0, 0).expect("valid midnight"))
                 }
                 TemporalValue::Naive(dt) => epoch_nanos_from_naive(*dt),
-                TemporalValue::Zoned { local, tz } => local_to_epoch_nanos(*local, Some(*tz))?,
+                TemporalValue::Zoned { epoch, .. } => *epoch,
             };
             let raw = epoch_nanos_to_raw(nanos, *unit)?;
             let tz = tz.clone();
@@ -2035,6 +2300,9 @@ fn calendar_add_temporal(
     amount: i64,
     value: &TemporalValue,
 ) -> Result<TemporalValue> {
+    if amount == 0 && matches!(value, TemporalValue::Zoned { .. }) {
+        return Ok(value.clone());
+    }
     let adjust_date = |date: NaiveDate| -> Result<NaiveDate> {
         match part {
             DatePart::Year => add_months(
@@ -2069,15 +2337,22 @@ fn calendar_add_temporal(
             TemporalValue::Date(date) => date.and_hms_opt(0, 0, 0).expect("valid midnight"),
             TemporalValue::Naive(dt) | TemporalValue::Zoned { local: dt, .. } => *dt,
         };
-        let next = add_duration_nanos(base, delta)?;
-        return match value {
-            TemporalValue::Date(_) => Ok(TemporalValue::Naive(next)),
-            TemporalValue::Naive(_) => Ok(TemporalValue::Naive(next)),
-            TemporalValue::Zoned { tz, .. } => Ok(TemporalValue::Zoned {
-                local: next,
+        if let TemporalValue::Zoned { tz, epoch, .. } = value {
+            let epoch = epoch
+                .checked_add(delta)
+                .ok_or_else(|| invalid_type("DATEADD overflow"))?;
+            let local = Utc
+                .from_utc_datetime(&naive_from_epoch_nanos(epoch)?)
+                .with_timezone(tz)
+                .naive_local();
+            return Ok(TemporalValue::Zoned {
+                local,
                 tz: *tz,
-            }),
-        };
+                epoch,
+            });
+        }
+        let next = add_duration_nanos(base, delta)?;
+        return Ok(TemporalValue::Naive(next));
     }
     match value {
         TemporalValue::Date(date) => Ok(TemporalValue::Date(adjust_date(*date)?)),
@@ -2085,18 +2360,41 @@ fn calendar_add_temporal(
             adjust_date(dt.date())?,
             dt.time(),
         ))),
-        TemporalValue::Zoned { local, tz } => Ok(TemporalValue::Zoned {
-            local: NaiveDateTime::new(adjust_date(local.date())?, local.time()),
-            tz: *tz,
-        }),
+        TemporalValue::Zoned { local, tz, .. } => {
+            let local = NaiveDateTime::new(adjust_date(local.date())?, local.time());
+            Ok(TemporalValue::Zoned {
+                local,
+                tz: *tz,
+                epoch: local_to_epoch_nanos(local, Some(*tz))?,
+            })
+        }
     }
 }
 
-fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -> Result<i64> {
+fn datediff_scalar(
+    weeks: compatibility::WeekRules,
+    part: DatePart,
+    start: &TemporalValue,
+    end: &TemporalValue,
+) -> Result<i64> {
     let diff = if part.is_subday() {
         let unit = part.unit_nanos().unwrap_or(1);
-        let start = epoch_nanos_from_naive(start.local()).div_euclid(unit);
-        let end = epoch_nanos_from_naive(end.local()).div_euclid(unit);
+        let boundary = |v: &TemporalValue| -> Result<i128> {
+            let nanos = match v {
+                TemporalValue::Zoned { epoch, .. }
+                    if matches!(
+                        (start, end),
+                        (TemporalValue::Zoned { .. }, TemporalValue::Zoned { .. })
+                    ) =>
+                {
+                    *epoch
+                }
+                _ => epoch_nanos_from_naive(v.local()),
+            };
+            Ok(nanos.div_euclid(unit))
+        };
+        let start = boundary(start)?;
+        let end = boundary(end)?;
         i64::try_from(end.checked_sub(start).ok_or_else(|| {
             EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEDIFF overflow")
         })?)
@@ -2117,7 +2415,7 @@ fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -
             DatePart::Week => {
                 let index = |date: NaiveDate| -> i64 {
                     let days = date.signed_duration_since(epoch_date()).num_days();
-                    let offset = i64::from(date.weekday().num_days_from_monday());
+                    let offset = weeks.offset(date);
                     (days - offset).div_euclid(7)
                 };
                 index(end_date) - index(start_date)
@@ -2139,6 +2437,7 @@ fn dateadd_return_type(part: DatePart, input: &DataType) -> Result<DataType> {
                 Ok(DataType::Date32)
             }
         }
+        t if crate::formats::stored_tz(t) => Ok(input.clone()),
         DataType::Timestamp(_, _) => Ok(input.clone()),
         DataType::Null => Ok(DataType::Null),
         other => Err(unsupported(format!(
@@ -2238,6 +2537,7 @@ impl ScalarUDFImpl for DateAddFn {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DateDiffFn {
+    weeks: compatibility::WeekRules,
     part: DatePart,
     name: &'static str,
     signature: Signature,
@@ -2261,6 +2561,7 @@ impl DateDiffFn {
         (
             name,
             Self {
+                weeks: Default::default(),
                 part,
                 name,
                 signature: Signature::any(2, Volatility::Immutable),
@@ -2290,10 +2591,15 @@ impl ScalarUDFImpl for DateDiffFn {
             return Ok(datediff_return_type());
         }
         for ty in arg_types {
-            if !matches!(
-                ty,
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
-            ) {
+            if !crate::formats::stored_tz(ty)
+                && !matches!(
+                    ty,
+                    DataType::Date32
+                        | DataType::Date64
+                        | DataType::Timestamp(_, _)
+                        | DataType::Null
+                )
+            {
                 return Err(engine_error(unsupported(format!(
                     "DATEDIFF does not support input type {ty}."
                 ))));
@@ -2322,7 +2628,8 @@ impl ScalarUDFImpl for DateDiffFn {
                 values.push(null_out.clone());
                 continue;
             };
-            let diff = datediff_scalar(self.part, &start, &end).map_err(engine_error)?;
+            let diff =
+                datediff_scalar(self.weeks, self.part, &start, &end).map_err(engine_error)?;
             values.push(ScalarValue::Int64(Some(diff)));
         }
         finish_values(values, scalar, &DataType::Int64)
@@ -2413,8 +2720,19 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
 
 /// Register Snowflake-compatible functions. DECODE uses a private function and
 /// does not shadow DataFusion's internal binary hex decode.
-pub(crate) fn register(ctx: &SessionContext) {
-    compatibility::register(ctx);
+pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) {
+    let weeks = compatibility::WeekRules::new(&security.formats);
+    compatibility::register(ctx, weeks);
+    for udf in [
+        datafusion::functions::core::coalesce(),
+        datafusion::functions::core::nullif(),
+        datafusion::functions::core::greatest(),
+        datafusion::functions::core::least(),
+        datafusion::functions::datetime::date_part(),
+        datafusion::functions::datetime::date_trunc(),
+    ] {
+        ctx.register_udf(crate::numeric::OffsetAware::wrap(udf));
+    }
     ctx.register_udf(datafusion::logical_expr::create_udf(
         "__lh_substr_re",
         vec![
@@ -2467,7 +2785,8 @@ pub(crate) fn register(ctx: &SessionContext) {
     for part in DatePart::ALL {
         let (_, add) = DateAddFn::for_part(part);
         ctx.register_udf(ScalarUDF::new_from_impl(add));
-        let (_, diff) = DateDiffFn::for_part(part);
+        let (_, mut diff) = DateDiffFn::for_part(part);
+        diff.weeks = weeks;
         ctx.register_udf(ScalarUDF::new_from_impl(diff));
     }
     ctx.register_udaf(AggregateUDF::new_from_impl(ListAggFn::new()));

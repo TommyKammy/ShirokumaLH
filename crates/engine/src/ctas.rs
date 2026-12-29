@@ -147,6 +147,7 @@ impl Engine {
         }
         .session()
         .await?;
+        crate::functions::offset_results(&mut query)?;
         let physical = ctx
             .sql(&query.to_string())
             .await?
@@ -278,6 +279,11 @@ impl Engine {
             })
             .await;
             let result = result?;
+            let conversion = target
+                .fields()
+                .iter()
+                .any(|f| crate::formats::stored_tz(f.data_type()))
+                .then(|| base_session(&plan.scope.security));
             let mut batches = Vec::new();
             for batch in result.batches {
                 let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
@@ -286,7 +292,14 @@ impl Engine {
                     let mut col = if vectors.iter().any(|v| v.name == field.name().as_str()) {
                         crate::vector_storage::coerce_vector_array(column, field)?
                     } else {
-                        cast_ctas_column(column, field.data_type())?
+                        if let Some(ctx) = &conversion
+                            && crate::formats::stored_tz(field.data_type())
+                        {
+                            validate_tz_source(column)?;
+                            crate::formats::store_tz(ctx, column, field.data_type())?
+                        } else {
+                            cast_ctas_column(column, field.data_type())?
+                        }
                     };
                     if let Some(kind) = plan
                         .columns
@@ -319,12 +332,41 @@ impl Engine {
     }
 }
 
+fn validate_tz_source(column: &ArrayRef) -> Result<()> {
+    match column.data_type() {
+        ty if crate::formats::stored_tz(ty) || ty == &crate::formats::offset_type() => Ok(()),
+        DataType::Timestamp(unit, Some(zone)) if zone.starts_with(['+', '-']) => {
+            if *unit == TimeUnit::Nanosecond
+                && column
+                    .as_primitive::<TimestampNanosecondType>()
+                    .iter()
+                    .flatten()
+                    .any(|n| n % 1000 != 0)
+            {
+                return Err(EngineError::new(
+                    ErrorCode::NumericValueOutOfRange,
+                    "CTAS TIMESTAMP_TZ would lose sub-microsecond precision",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(EngineError::unsupported(
+            "CTAS expected an explicit timestamp offset",
+        )),
+    }
+}
+
 // Iceberg TIME and TIMESTAMP use microseconds. Arrow's strict casts still
 // truncate nanoseconds, so check the remainder before converting any batch.
 fn cast_ctas_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
     use DataType::*;
     use TimeUnit::*;
     let invalid = match (column.data_type(), target) {
+        (Date64, Date32) => column
+            .as_primitive::<datafusion::arrow::datatypes::Date64Type>()
+            .iter()
+            .flatten()
+            .any(|ms| ms % 86_400_000 != 0 || i32::try_from(ms / 86_400_000).is_err()),
         (UInt64, Int64) => column
             .as_primitive::<UInt64Type>()
             .iter()
@@ -398,6 +440,10 @@ fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
         Date32 | Date64 => "DATE".into(),
         Time32(_) | Time64(_) => "TIME".into(),
         Timestamp(_, None) => "TIMESTAMP_NTZ".into(),
+        Timestamp(_, Some(zone)) if zone.starts_with(['+', '-']) => "TIMESTAMP_TZ".into(),
+        ty if crate::formats::stored_tz(ty) || ty == &crate::formats::offset_type() => {
+            "TIMESTAMP_TZ".into()
+        }
         FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
             let dimension = u32::try_from(*size).map_err(|_| {
                 EngineError::new(
@@ -524,6 +570,28 @@ mod tests {
             ctas_logical_type(&field(DataType::Utf8), Some("VARIANT")).unwrap(),
             "VARIANT"
         );
+    }
+    #[test]
+    fn ctas_tz_and_date_boundaries() {
+        use datafusion::arrow::array::{Date64Array, TimestampNanosecondArray};
+        for (zone, v, valid) in [
+            ("+05:30", -1000, true),
+            ("-03:30", -1001, false),
+            ("UTC", 1000, false),
+        ] {
+            let col: ArrayRef =
+                Arc::new(TimestampNanosecondArray::from(vec![None, Some(v)]).with_timezone(zone));
+            assert_eq!(validate_tz_source(&col).is_ok(), valid);
+        }
+        for (ms, valid) in [
+            (-86400000, true),
+            (1, false),
+            (-1, false),
+            (i64::from(i32::MAX) * 86400000 + 86400000, false),
+        ] {
+            let col: ArrayRef = Arc::new(Date64Array::from(vec![None, Some(ms)]));
+            assert_eq!(cast_ctas_column(&col, &DataType::Date32).is_ok(), valid);
+        }
     }
     #[test]
     fn ctas_checked_boundaries() {

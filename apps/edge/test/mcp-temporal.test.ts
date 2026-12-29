@@ -1,5 +1,5 @@
 // 3C-04 MCP の日時・高精度数値・NULL（既存の Web 表示と結果上限の契約を保つ）。
-import {
+import { Field, List, Struct, Int16, Int32, makeData as structData,
   DateDay,
   DateMillisecond,
   Decimal,
@@ -191,4 +191,25 @@ describe("MCP の高精度数値と NULL", () => {
       [null, null],
     ]);
   });
+});
+
+it("renders stored and projected timestamp pairs without losing microseconds", async () => {
+  for (const zone of [new Int16(), new Int32()]) {
+    const utc = new TimestampMicrosecond("UTC");
+    const type = new Struct([new Field("__lh_utc_us", utc), new Field("__lh_offset_minutes", zone)]);
+    const z = makeVector(structData({ type, length: 2, children: [
+      structData({ type: utc, data: BigInt64Array.of(-1n, 1n) }),
+      structData({ type: zone, data: zone.bitWidth === 16 ? Int16Array.of(330, -210) : Int32Array.of(330, -210) }),
+    ] }));
+    const series = makeVector(structData({
+      type: new List(new Field("item", type, true)), length: 2,
+      valueOffsets: Int32Array.of(0, 1, 2), child: z.data[0]!,
+    }));
+    const table = new Table({ z, series });
+    const result = await decodeResult(ipc(table));
+    expect(result.rows).toEqual([
+      ["1970-01-01 05:29:59.999999 +0530", ["1970-01-01 05:29:59.999999 +0530"]],
+      ["1969-12-31 20:30:00.000001 -0330", ["1969-12-31 20:30:00.000001 -0330"]],
+    ]);
+  }
 });

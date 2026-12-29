@@ -286,6 +286,193 @@ def sixth_gap(cur, dest):
     compare_gap(cur, dest, base, cases, 6)
 
 
+def seventh_gap(cur, dest):
+    """Exact decimal and timezone boundaries. Compare text to include offsets."""
+    cases = {
+        "mixed_add": (
+            "CAST('12.34' AS NUMBER(8,2))+CAST('0.005' AS NUMBER(6,3))",
+            "12.345",
+        ),
+        "mixed_sub": (
+            "CAST('12.34' AS NUMBER(8,2))-CAST('0.005' AS NUMBER(6,3))",
+            "12.335",
+        ),
+        "mixed_mul": (
+            "CAST('-1.23' AS NUMBER(5,2))*CAST('0.125' AS NUMBER(5,3))",
+            "-0.15375",
+        ),
+        "mixed_div": ("CAST('1.00' AS NUMBER(6,2))/3", "0.33333333"),
+        "carry": (
+            "CAST('9999999999999999999999999999999999999' AS NUMBER)+CAST('0.1' AS NUMBER(2,1))",
+            "9" * 37 + ".1",
+        ),
+        "wide_product": (
+            "CAST('0.99999999999999999999' AS NUMBER(20,20))*CAST('0.99999999999999999999' AS NUMBER(20,20))",
+            "0.99999999999999999998",
+        ),
+        "signed_tie": ("ROUND(CAST('-0.005' AS NUMBER(5,3)),2)", "-0.01"),
+        "divide_null": ("CAST(NULL AS NUMBER(8,2))/3", None),
+        "avg": (
+            "AVG(CAST(v AS NUMBER(6,2))) FROM (VALUES(1),(2),(2),(NULL)) t(v)",
+            "1.666667",
+        ),
+        "sum": (
+            "SUM(CAST(v AS NUMBER(6,2))) FROM (VALUES(1),(2),(2),(NULL)) t(v)",
+            "5.00",
+        ),
+        "empty_avg": ("AVG(CAST(NULL AS NUMBER(6,2)))", None),
+        "empty_sum": ("SUM(CAST(NULL AS NUMBER(6,2)))", None),
+        "ntz": (
+            "CAST(TO_TIMESTAMP_TZ('2024-01-01T00:15:00+05:45') AS TIMESTAMP_NTZ)",
+            "2024-01-01 00:15:00",
+        ),
+        "ltz": (
+            "CAST(TO_TIMESTAMP_TZ('2024-01-01T00:15:00+05:45') AS TIMESTAMP_LTZ)",
+            "2023-12-31 18:30:00+00:00",
+        ),
+        "tz": (
+            "CAST('2024-03-01T00:00:00-03:30' AS TIMESTAMP_TZ)",
+            "2024-03-01 00:00:00-03:30",
+        ),
+        "leap": (
+            "DATEADD(month,1,TO_TIMESTAMP_TZ('2024-01-31T00:15:00+05:45'))",
+            "2024-02-29 00:15:00+05:45",
+        ),
+    }
+    results = {}
+    for name, (expr, expected) in cases.items():
+        sql = "SELECT " + expr
+        row = results[name] = {"sql": sql, "expected": expected, "match": False}
+        try:
+            value = cur.execute(sql).fetchone()[0]
+            actual = None if value is None else str(value)
+            kind = cur.description[0][1].name
+            expected_type = (
+                "DATETIME" if name in ("ntz", "ltz", "tz", "leap") else "NUMBER"
+            )
+            row.update(
+                actual=actual,
+                type=kind,
+                match=actual == expected and kind == expected_type,
+            )
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(".gap7.json").write_text(json.dumps(results, indent=2))
+    failures = {k: r for k, r in results.items() if not r["match"]}
+    print("Gap 7", failures)
+    assert not failures, failures
+
+
+def eighth_gap(cur, dest):
+    from decimal import Decimal
+
+    base = "WITH s AS (SELECT k,v,CAST(v AS NUMBER(20,2)) AS n FROM (VALUES(1,3),(1,5),(1,3),(2,6),(2,NULL)) t(k,v)) "
+    cases = {
+        "sum_avg": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n) FROM s",
+            [(Decimal("14.00"), Decimal("4.666667"))],
+        ),
+        "group": (
+            "SELECT k,AVG(DISTINCT n),SUM(DISTINCT n) FROM s GROUP BY k ORDER BY k",
+            [(1, 4, 8), (2, 6, 6)],
+        ),
+        "empty": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n) FROM s WHERE v IS NULL",
+            [(None, None)],
+        ),
+        "separate": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n+1) FROM s",
+            [(14, Decimal("5.666667"))],
+        ),
+        "and": ("SELECT BITAND_AGG(v) FROM s", [(0,)]),
+        "or": ("SELECT BITOR_AGG(v) FROM s", [(7,)]),
+        "xor": ("SELECT BITXOR_AGG(v) FROM s", [(3,)]),
+        "xor_distinct": ("SELECT BITXOR_AGG(DISTINCT v) FROM s", [(3,)]),
+        "bit_empty": ("SELECT BITOR_AGG(v) FROM s WHERE v IS NULL", [(None,)]),
+        "bit_round": ("SELECT BITOR_AGG(CAST('2.5' AS NUMBER(3,1)))", [(3,)]),
+        "bit_window": (
+            "SELECT DISTINCT k,BITAND_AGG(v) OVER(PARTITION BY k) FROM s ORDER BY k",
+            [(1, 1), (2, 6)],
+        ),
+        "one_true": ("SELECT BOOLXOR_AGG(v=5) FROM s", [(True,)]),
+        "three_true": ("SELECT BOOLXOR_AGG(v<6) FROM s", [(False,)]),
+        "zero_true": ("SELECT BOOLXOR_AGG(v=0) FROM s", [(False,)]),
+        "null_bool": ("SELECT BOOLXOR_AGG(v=0) FROM s WHERE v IS NULL", [(None,)]),
+        "bool_window": (
+            "SELECT DISTINCT k,BOOLXOR_AGG(v=5) OVER(PARTITION BY k) FROM s ORDER BY k",
+            [(1, True), (2, False)],
+        ),
+    }
+    compare_gap(cur, dest, base, cases, 8)
+
+
+def ninth_gap(cur, dest):
+    from decimal import Decimal
+
+    base = "WITH s AS (SELECT k,CAST(v AS NUMBER(38,2)) AS n FROM (VALUES (1,3),(1,3),(1,5),(2,NULL)) t(k,v)) "
+    cases = {
+        "triple": (
+            "SELECT COUNT(DISTINCT n),SUM(DISTINCT n),AVG(DISTINCT n) FROM s",
+            [(2, 8, 4)],
+        ),
+        "pairs": ("SELECT AVG(DISTINCT n),COUNT(DISTINCT n) FROM s", [(4, 2)]),
+        "groups": (
+            "SELECT k,SUM(DISTINCT n),COUNT(DISTINCT n) FROM s GROUP BY k ORDER BY k",
+            [(1, 8, 2), (2, None, 0)],
+        ),
+        "empty": (
+            "SELECT COUNT(DISTINCT n),AVG(DISTINCT n) FROM s WHERE k=9",
+            [(0, None)],
+        ),
+        "and": ("SELECT BITAND(13,7)", [(5,)]),
+        "or": ("SELECT BITOR(12,5)", [(13,)]),
+        "xor": ("SELECT BITXOR(12,5)", [(9,)]),
+        "not": ("SELECT BITNOT(0)", [(-1,)]),
+        "negative": ("SELECT BITAND(-1,7)", [(7,)]),
+        "null": ("SELECT BITXOR(NULL,1)", [(None,)]),
+        "nested": ("SELECT BITOR(BITAND(5,3),8)", [(9,)]),
+        "string": ("SELECT BITAND('12.3',7)", [(4,)]),
+        "decimal": ("SELECT BITOR(CAST('2.8' AS NUMBER(5,1)),4)", [(7,)]),
+        "mask": ("SELECT COUNT(*) FROM s WHERE BITAND(n,2)=2", [(2,)]),
+        "flags": ("SELECT BITOR_AGG(BITXOR(n,1)) FROM s", [(6,)]),
+        "sum": ("SELECT SUM(DISTINCT BITAND(n,3)) FROM s", [(Decimal(4),)]),
+    }
+    compare_gap(cur, dest, base, cases, 9)
+
+
+def tenth_gap(cur, dest):
+    from decimal import Decimal
+
+    cases = {
+        "round_pos": ("SELECT 1/2000000", [(Decimal("0.000001"),)]),
+        "round_neg": ("SELECT -1/2000000", [(Decimal("-0.000001"),)]),
+        "div": (
+            "SELECT 9223372036854775807/3",
+            [(Decimal("3074457345618258602.333333"),)],
+        ),
+        "mul": (
+            "SELECT CAST('1.25' AS NUMBER(3,2))*9223372036854775807",
+            [(Decimal("11529215046068469758.75"),)],
+        ),
+        "empty": ("SELECT UNICODE('')", [(0,)]),
+        "ascii": ("SELECT UNICODE('Aa')", [(65,)]),
+        "kanji": ("SELECT UNICODE('雪だるま')", [(38634,)]),
+        "emoji": ("SELECT UNICODE('🐻')", [(128059,)]),
+        "null": ("SELECT UNICODE(CAST(NULL AS VARCHAR))", [(None,)]),
+        "bits": ("SELECT BIT_LENGTH('abc')", [(24,)]),
+        "utf8": ("SELECT BIT_LENGTH('雪🐻')", [(56,)]),
+        "bytes": ("SELECT BIT_LENGTH(TO_BINARY('00FF','HEX'))", [(16,)]),
+        "bits_null": ("SELECT BIT_LENGTH(CAST(NULL AS VARCHAR))", [(None,)]),
+        "zero": ("SELECT BIT_LENGTH('')", [(0,)]),
+        "groups": (
+            "SELECT BIT_LENGTH(x),COUNT(*) FROM (VALUES('A'),('猫'),('B')) s(x) GROUP BY BIT_LENGTH(x) ORDER BY 1",
+            [(8, 2), (24, 1)],
+        ),
+        "nested": ("SELECT BITAND(UNICODE('A'),7)", [(1,)]),
+    }
+    compare_gap(cur, dest, "", cases, 10)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -442,6 +629,10 @@ def measure(port, dest):
         fourth_gap(cur, dest)
         fifth_gap(cur, dest)
         sixth_gap(cur, dest)
+        seventh_gap(cur, dest)
+        eighth_gap(cur, dest)
+        ninth_gap(cur, dest)
+        tenth_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

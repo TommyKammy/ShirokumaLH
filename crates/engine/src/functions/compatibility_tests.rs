@@ -115,7 +115,7 @@ async fn invalid_forms_are_not_successes() {
         "SELECT TRY_TO_NUMBER('12.3', '99.9', 4, 1)",
         "SELECT TRY_TO_DECIMAL('12.3', $$99.9$$)",
         "SELECT TRY_TO_NUMBER('12', fmt) FROM (VALUES ('99')) t(fmt)",
-        "SELECT LAST_DAY(DATE '2024-01-01', week)",
+        "SELECT LAST_DAY(DATE '2024-01-01', hour)",
     ] {
         let error = query(sql).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{sql}: {error}");
@@ -777,4 +777,128 @@ async fn cleaning_unicode_labels_and_bounded_distance() {
     ] {
         assert!(query(sql).await.is_err(), "{sql}");
     }
+}
+
+#[tokio::test]
+async fn number38_checked_arithmetic() {
+    let max = "9".repeat(38);
+    let m = format!("CAST('{max}' AS NUMBER(38,0))");
+    for expr in [
+        format!("{m}+1"),
+        format!("(-{m})-1"),
+        format!("{m}*2"),
+        format!("{m}/1"),
+        format!("ROUND({m},-1)"),
+    ] {
+        let error = query(&format!("SELECT {expr}")).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::NumericValueOutOfRange,
+            "{expr}: {error}"
+        );
+    }
+    check(&format!("SELECT {m}-1 AS a, {m}/{m} AS b, CAST(-2 AS NUMBER)/3 AS c, CAST(NULL AS NUMBER)+1 AS d"),
+        &[Some("99999999999999999999999999999999999998"),Some("1.000000"),Some("-0.666667"),None]).await;
+    check("SELECT ROUND(CAST('-12345678901234567890123456789012345675' AS NUMBER),-1) AS a, TO_NUMBER('12.5',38,0) AS b,ROUND(CAST('-1.5' AS NUMBER(38,1))) AS c",
+        &[Some("-12345678901234567890123456789012345680"),Some("13"),Some("-2")]).await;
+}
+
+#[tokio::test]
+async fn timestamp_offset_survives_model_cast_and_calendar_math() {
+    check("SELECT TO_CHAR(CAST('2024-02-29T23:30:00-03:30' AS TIMESTAMP_TZ),'YYYY-MM-DD HH24:MI TZH:TZM') AS a,
+        TO_CHAR(DATEADD(month,1,TO_TIMESTAMP_TZ('2024-01-31 00:30:00 +0545','YYYY-MM-DD HH24:MI:SS TZHTZM')),'YYYY-MM-DD HH24:MI TZH:TZM') AS b",
+        &[Some("2024-02-29 23:30 -03:30"),Some("2024-02-29 00:30 +05:45")]).await;
+}
+
+#[tokio::test]
+async fn configurable_weeks_keep_iso_fields_stable() {
+    let sql=crate::variant::rewrite_sql_typed("SELECT WEEK(d),YEAROFWEEK(d),DAYOFWEEK(d),WEEKISO(d),YEAROFWEEKISO(d),DAYOFWEEKISO(d),DATE_TRUNC('week',d),LAST_DAY(d,'week'),DATEDIFF(week,DATE '2021-01-02',d) FROM (VALUES(DATE '2021-01-03')) t(d)",&crate::variant::TypeCatalog::empty()).unwrap();
+    for (start, policy, week, year, weekday, first, last, diff) in [
+        ("0", "0", "53", "2020", "0", "2020-12-28", "2021-01-03", "0"),
+        ("1", "1", "1", "2021", "7", "2020-12-28", "2021-01-03", "0"),
+        ("7", "0", "1", "2021", "1", "2021-01-03", "2021-01-09", "1"),
+        ("7", "1", "2", "2021", "1", "2021-01-03", "2021-01-09", "1"),
+    ] {
+        let mut security = crate::SecurityContext::default();
+        security.formats.insert("WEEK_START".into(), start.into());
+        security
+            .formats
+            .insert("WEEK_OF_YEAR_POLICY".into(), policy.into());
+        let ctx = crate::engine::base_session(&security);
+        let rows = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let values = rows[0]
+            .columns()
+            .iter()
+            .map(|c| array_value_to_string(c, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [week, year, weekday, "53", "2020", "7", first, last, diff]
+        );
+    }
+}
+
+#[tokio::test]
+async fn wednesday_week_boundary_and_extract() {
+    let mut security = crate::SecurityContext::default();
+    security.formats.insert("WEEK_START".into(), "3".into());
+    let ctx = crate::engine::base_session(&security);
+    let query=crate::variant::rewrite_sql_typed(
+        "SELECT EXTRACT(WEEK FROM d) AS w,EXTRACT(DOW FROM d) AS dow,DATE_PART('yearofweek',d) AS y, DATE_PART('WEEKISO',d) AS iso, DATE_TRUNC('week',d) AS first FROM (VALUES(DATE '2021-01-01')) t(d)",
+        &crate::variant::TypeCatalog::empty()).unwrap();
+    let rows = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+    let values = rows[0]
+        .columns()
+        .iter()
+        .map(|c| array_value_to_string(c, 0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["1", "3", "2021", "53", "2020-12-30"]);
+}
+
+#[tokio::test]
+async fn bitwise_and_exactly_one_truth() {
+    assert!(
+        query("SELECT BITOR_AGG(CAST('9223372036854775808' AS NUMBER(38,0)))")
+            .await
+            .is_err()
+    );
+    check("SELECT BITAND_AGG(n),BITOR_AGG(n),BITXOR_AGG(DISTINCT n),BOOLXOR_AGG(n) FROM (VALUES (1),(1),(1),(0),(NULL)) t(n)",&[Some("0"),Some("1"),Some("1"),Some("false")]).await;
+    check(
+        "SELECT BITOR_AGG(x) FROM (VALUES ('bad'),('2.5'),('4')) t(x)",
+        &[Some("7")],
+    )
+    .await;
+    check(
+        "SELECT BITAND_AGG(CAST('-2.5' AS NUMBER(3,1))),BOOLXOR_AGG(NULL)",
+        &[Some("-3"), None],
+    )
+    .await;
+    assert!(
+        query("SELECT BITOR_AGG(x) OVER (ORDER BY x) FROM (VALUES(1)) t(x)")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
+    check(
+        "SELECT BITAND('9007199254740993.0',1), BITAND('9007199254740992.5',1)",
+        &[Some("1"), Some("1")],
+    )
+    .await;
+    check("SELECT BITAND(-1,7),BITOR(4,3),BITXOR(5,3),BITNOT(0),BITNOT(NULL),BITAND('9007199254740993',1)",&[Some("7"),Some("7"),Some("6"),Some("-1"),None,Some("1")]).await;
+    assert_eq!(
+        query("SELECT BITAND('-9223372036854775809',1)")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NumericValueOutOfRange
+    );
+    assert!(query("SELECT BITNOT(1,2)").await.is_err());
+    assert!(
+        query("SELECT BITAND(CAST('9223372036854775808' AS NUMBER(38,0)),1)")
+            .await
+            .is_err()
+    );
 }

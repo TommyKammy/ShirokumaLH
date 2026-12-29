@@ -16,10 +16,39 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur, months=12, count=N, batch_rows=50_000):
+def load_sales(
+    cur, months=12, count=N, batch_rows=50_000, *, cardinalities=(), extreme=False, random_values=None
+):
     assert batch_rows in (50_000, 100_000) and count > 0 and count % batch_rows == 0
-    cur.execute("""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
-                 units BIGINT, net_sales NUMBER(12,2))""")
+    extra_columns = "".join(f", price_{int(n)} NUMBER(12,2)" for n in cardinalities)
+    extra_values = "".join(
+        f", CAST((id%{int(n)}+1)*0.01 AS NUMBER(12,2))" for n in cardinalities
+    )
+    if extreme:
+        extra_columns += ", sparse_n NUMBER(12,0), wide_n NUMBER(38,0)"
+        extra_values += """, (id%100000)*19997,
+            CASE WHEN id%200000 < 100000
+              THEN CAST('10000000000000000000000000000000000000' AS NUMBER(38,0)) + id%100000
+              ELSE CAST('-10000000000000000000000000000000000000' AS NUMBER(38,0)) - id%100000 END"""
+    join = ""
+    if random_values is not None:
+        assert len(random_values) == 5000
+        if not extreme:
+            extra_columns += ", sparse_n NUMBER(12,0)"
+            extra_values += ", (id%100000)*19997"
+        cur.execute("CREATE TABLE samples (k BIGINT, v NUMBER(38,0))")
+        for start in range(0, len(random_values), 500):
+            data = ",".join(
+                f"({k},CAST('{v}' AS NUMBER(38,0)))"
+                for k, v in enumerate(random_values[start : start + 500], start)
+            )
+            cur.execute("INSERT INTO samples VALUES " + data)
+        join = " JOIN samples ON id%5000=k"
+        extra_columns += ", random_n NUMBER(38,0)"
+        extra_values += """, CASE WHEN id%100000 < 50000 THEN v + CAST(FLOOR((id%50000)/5000) AS BIGINT)
+              ELSE CAST(1 AS NUMBER(38,0)) - v - CAST(FLOOR((id%50000)/5000) AS BIGINT) END"""
+    cur.execute(f"""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
+                 units BIGINT, net_sales NUMBER(12,2){extra_columns})""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")
     cur.execute("INSERT INTO delta_sales VALUES (?), (?), (?)", KEYS)
     # One INSERT per range of consecutive IDs. Avoid a million client round trips.
@@ -34,7 +63,7 @@ def load_sales(cur, months=12, count=N, batch_rows=50_000):
                       CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < {batch_rows // 10_000})
             SELECT id, DATEADD(month,id%{months},DATE '2024-01-01'),
                    CASE id%5 {case} END, id%7+1,
-                   CAST((id%997+1)*0.01 AS NUMBER(12,2)) FROM sales""")
+                   CAST((id%997+1)*0.01 AS NUMBER(12,2)){extra_values} FROM sales{join}""")
         if offset % 250000 == 0:
             print("Loaded", offset + batch_rows, flush=True)
     seconds = round(time.perf_counter()-start, 3)

@@ -123,8 +123,13 @@ fn arm(
     let state = ctx.state();
     let expressions = values
         .into_iter()
-        .map(|e| {
-            let expr = df.parse_sql_expr(&e.to_string())?;
+        .zip(&columns)
+        .map(|(e, p)| {
+            let mut value = e.clone();
+            if crate::formats::stored_tz(base.field(*p).data_type()) {
+                crate::functions::preserve_offset(&mut value)?;
+            }
+            let expr = df.parse_sql_expr(&value.to_string())?;
             let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
             // Standalone physical expressions skip the SELECT optimizer.
             // DataFusion's COALESCE requires lowering to CASE. Do only this
@@ -158,6 +163,7 @@ fn arm(
 impl Arm {
     fn evaluate(
         &self,
+        ctx: &SessionContext,
         rows: &RecordBatch,
         base: &SchemaRef,
         limits: &[(usize, u32)],
@@ -167,7 +173,9 @@ impl Arm {
         for (expr, &pos) in self.expressions.iter().zip(&self.columns) {
             let value = expr.evaluate(rows)?.into_array(rows.num_rows())?;
             let field = base.field(pos);
-            let mut col = if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
+            let mut col = if crate::formats::stored_tz(field.data_type()) {
+                crate::formats::store_tz(ctx, &value, field.data_type())?
+            } else if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
                 crate::vector_storage::coerce_vector_array(&value, field)?
             } else {
                 cast_with_options(
@@ -340,7 +348,7 @@ pub(super) fn prepare<'a>(
                 }
                 let rows = filter_record_batch(&batch, &mask)?;
                 let n = rows.num_rows();
-                let values = arm.evaluate(&rows, &base, &limits, &target.variants)?;
+                let values = arm.evaluate(&ctx, &rows, &base, &limits, &target.variants)?;
                 if matches!(arm.action, Action::Insert) {
                     let cols = base
                         .fields()

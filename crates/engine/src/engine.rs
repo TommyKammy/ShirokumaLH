@@ -1569,12 +1569,9 @@ impl Engine {
                 "an identifier column cannot be dropped",
             ));
         }
-        if metadata
-            .default_sort_order()
-            .fields
-            .iter()
-            .any(|sort| sort.source_id == field.id)
-        {
+        if metadata.default_sort_order().fields.iter().any(|sort| {
+            sort.source_id == field.id || clustering_source(&field) == Some(sort.source_id)
+        }) {
             return Err(EngineError::unsupported(
                 "a clustering key column cannot be dropped; drop the clustering key first",
             ));
@@ -2026,12 +2023,9 @@ impl Engine {
                             "an identifier column cannot be dropped",
                         ));
                     }
-                    if metadata
-                        .default_sort_order()
-                        .fields
-                        .iter()
-                        .any(|sort| sort.source_id == f.id)
-                    {
+                    if metadata.default_sort_order().fields.iter().any(|sort| {
+                        sort.source_id == f.id || clustering_source(f) == Some(sort.source_id)
+                    }) {
                         return Err(EngineError::unsupported(
                             "a clustering key column cannot be dropped; drop the clustering key first",
                         ));
@@ -2076,7 +2070,18 @@ impl Engine {
                 let same_logical_vector =
                     crate::vector_storage::is_vector_iceberg_type(&f.field_type)
                         && crate::vector_storage::is_vector_iceberg_type(&new_type);
-                if *f.field_type == new_type || same_logical_vector {
+                use iceberg::spec::PrimitiveType;
+                let same_offset = logical_type
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("TIMESTAMP_TZ")
+                    && matches!(f.field_type.as_ref(), Type::Struct(s) if matches!(s.fields(), [utc,offset]
+                        if utc.name=="__lh_utc_us" && offset.name=="__lh_offset_minutes"
+                        && *utc.field_type==Type::Primitive(PrimitiveType::Timestamptz)
+                        && *offset.field_type==Type::Primitive(PrimitiveType::Int)));
+                if *f.field_type == new_type || same_logical_vector || same_offset {
                     // 論理型だけの変更（文字列の長さ、VECTORの次元など）。Iceberg側は変えない。
                     ("set-type", None)
                 } else {
@@ -2334,21 +2339,25 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         .iter()
         .position(|r| r.name() == datafusion::optimizer::AnalyzerRule::name(&TypeCoercion::new()))
         .unwrap_or(rules.len());
-    rules.insert(at, Arc::new(NumericRules));
-    let state = SessionStateBuilder::new()
+    rules.insert(at, Arc::new(NumericRules(security.formats.clone())));
+    let mut state = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(crate::runtime::env())
         .with_default_features()
         .with_analyzer_rules(rules)
         .with_type_planner(Arc::new(crate::numeric::SnowflakeTypePlanner))
-        .with_query_planner(Arc::new(ShirokumaQueryPlanner))
-        .build();
+        .with_query_planner(Arc::new(ShirokumaQueryPlanner));
+    state
+        .expr_planners()
+        .get_or_insert_with(Vec::new)
+        .insert(0, Arc::new(crate::numeric::WideProduct));
+    let state = state.build();
     let ctx = SessionContext::new_with_state(state);
     crate::visibility::register(&ctx);
     crate::context::register(&ctx, security);
     crate::variant::register(&ctx);
     crate::vector::register(&ctx);
-    crate::functions::register(&ctx);
+    crate::functions::register(&ctx, security);
     ctx
 }
 
@@ -3578,6 +3587,7 @@ fn run_statement<'a>(
                 Statement::Query(mut q) => {
                     let ctx = resolved.session().await?;
                     crate::functions::dynamic_pivot(&ctx, &mut q).await?;
+                    crate::functions::offset_results(&mut q)?;
                     let (schema, batches) = run_query(ctx, q.to_string()).await?;
                     let (schema, batches) =
                         annotate_logical_types(schema, batches, query_types.as_deref())?;
@@ -3861,6 +3871,27 @@ fn arrow_field_id(field: &Field) -> Option<i32> {
         .and_then(|v| v.parse::<i32>().ok())
 }
 
+// Iceberg sort orders must point to a primitive leaf. Keep SQL and
+// column-drop checks bound to the parent TIMESTAMP_TZ field.
+fn clustering_source(field: &NestedField) -> Option<i32> {
+    use iceberg::spec::PrimitiveType;
+    match field.field_type.as_ref() {
+        Type::Primitive(_) => Some(field.id),
+        Type::Struct(s) => match s.fields() {
+            [utc, offset]
+                if utc.name == "__lh_utc_us"
+                    && offset.name == "__lh_offset_minutes"
+                    && *utc.field_type == Type::Primitive(PrimitiveType::Timestamptz)
+                    && *offset.field_type == Type::Primitive(PrimitiveType::Int) =>
+            {
+                Some(utc.id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn validate_maintain_fields(
     metadata: &TableMetadata,
     variants: &[(String, String)],
@@ -3894,11 +3925,11 @@ fn validate_maintain_fields(
             .iter()
             .find(|f| f.id == id)
             .ok_or_else(invalid_maintenance)?;
-        if !matches!(field.field_type.as_ref(), Type::Primitive(_)) {
-            return Err(EngineError::unsupported(
-                "a clustering key column must be a primitive column",
-            ));
-        }
+        let source = clustering_source(field).ok_or_else(|| {
+            EngineError::unsupported(
+                "a clustering key column must be a primitive column or TIMESTAMP_TZ",
+            )
+        })?;
         if variants
             .iter()
             .any(|(name, kind)| name == &field.name && crate::variant::is_variant_type(kind))
@@ -3907,7 +3938,7 @@ fn validate_maintain_fields(
                 "a semi-structured column cannot be a clustering key",
             ));
         }
-        out.push(id);
+        out.push(source);
     }
     Ok(out)
 }
@@ -4525,8 +4556,15 @@ fn prepare_rewrite<'a>(
         };
         let set_exprs: Vec<String> = assignments
             .iter()
-            .map(|a| requalify(&a.value).to_string())
-            .collect();
+            .zip(&assign)
+            .map(|(a, p)| {
+                let mut expr = requalify(&a.value);
+                if crate::formats::stored_tz(base.field(*p).data_type()) {
+                    crate::functions::preserve_offset(&mut expr)?;
+                }
+                Ok(expr.to_string())
+            })
+            .collect::<Result<_>>()?;
         let where_sql = selection
             .map(|e| format!(" WHERE {}", requalify(e)))
             .unwrap_or_default();
@@ -4690,8 +4728,14 @@ fn prepare_insert<'a>(
             .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
         let metadata = target.pinned.table().metadata();
         let identity = crate::row_identity::field_id(metadata)?;
-        let df = ctx.sql(&source.to_string()).await?;
         let pinned_schema = target.pinned.iceberg_schema();
+        let mut source = source.clone();
+        let indices=pinned_schema.as_struct().fields().iter().enumerate().filter_map(|(i,f)|{
+            if !matches!(f.field_type.as_ref(),iceberg::spec::Type::Struct(s) if s.fields().first().is_some_and(|c|c.name=="__lh_utc_us")) {return None}
+            if insert.columns.is_empty(){Some(i)}else{insert.columns.iter().position(|c|matches!(c.0.as_slice(),[ObjectNamePart::Identifier(n)] if n.value==f.name))}
+        }).collect::<Vec<_>>();
+        crate::functions::offset_insert(&mut source, &indices)?;
+        let df = ctx.sql(&source.to_string()).await?;
         // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
         let expected = if insert.columns.is_empty() {
             pinned_schema.as_struct().fields().len()
@@ -4779,6 +4823,9 @@ fn prepare_insert<'a>(
                 let mut col = match positions[i] {
                     Some(p) => match vector {
                         Some(_) => crate::vector_storage::coerce_vector_array(b.column(p), field)?,
+                        None if crate::formats::stored_tz(field.data_type()) => {
+                            crate::formats::store_tz(ctx, b.column(p), field.data_type())?
+                        }
                         None => cast_with_options(
                             b.column(p),
                             field.data_type(),

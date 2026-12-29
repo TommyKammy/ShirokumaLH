@@ -324,6 +324,50 @@ impl Decoder<'_> {
                         Arc::clone(&input)
                     };
                 crate::vector_storage::coerce_vector_array(&vector_input, field)?
+            } else if crate::formats::stored_tz(field.data_type())
+                && matches!(input.data_type(), DataType::Timestamp(..))
+            {
+                crate::formats::native_pairs(&input, field.data_type()).map_err(|_| bad())?
+            } else if crate::formats::stored_tz(field.data_type())
+                && input.data_type() == &DataType::Utf8
+            {
+                use datafusion::arrow::array::{
+                    Int32Array, StructArray, TimestampMicrosecondArray,
+                };
+                let DataType::Struct(fields) = field.data_type() else {
+                    return Err(bad());
+                };
+                // Null children on malformed text feed the usual ON_ERROR row checks below.
+                let (times, offsets): (Vec<_>, Vec<_>) = input
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|text| {
+                        text.and_then(|s| {
+                            let us =
+                                crate::formats::parse_timestamp(s, "AUTO", "UTC", false).ok()?;
+                            let offset = chrono::DateTime::parse_from_rfc3339(s)
+                                .or_else(|_| {
+                                    chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %z")
+                                })
+                                .map_or(0, |dt| dt.offset().local_minus_utc() / 60);
+                            Some((Some(us), Some(offset)))
+                        })
+                        .unwrap_or_default()
+                    })
+                    .unzip();
+                let utc = TimestampMicrosecondArray::from(times)
+                    .with_data_type(fields[0].data_type().clone());
+                let valid = utc.nulls().cloned();
+                Arc::new(
+                    StructArray::try_new(
+                        fields.clone(),
+                        vec![Arc::new(utc), Arc::new(Int32Array::from(offsets))],
+                        valid,
+                    )
+                    .map_err(|_| bad())?,
+                ) as ArrayRef
             } else {
                 cast(input.as_ref(), field.data_type()).map_err(|_| bad())?
             };
@@ -1012,8 +1056,19 @@ mod tests {
         let bytes: &[u8] = &[0xff, 0, 0x80];
         let binary = BinaryArray::from(vec![Some(bytes), None, Some(bytes), Some(bytes)]);
         let ids = StringArray::from(vec!["1", "2", "invalid", "4"]);
+        use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+        let stamps = TimestampMicrosecondArray::from(vec![Some(-1), None, Some(0), Some(1)])
+            .with_timezone("UTC");
+        let tz = DataType::Struct(
+            vec![
+                Field::new("__lh_utc_us", stamps.data_type().clone(), true),
+                Field::new("__lh_offset_minutes", DataType::Int32, true),
+            ]
+            .into(),
+        );
         let names = StringArray::from(vec!["one", "two", "ok", "long"]);
         let source = RecordBatch::try_from_iter(vec![
+            ("stamp", Arc::new(stamps) as ArrayRef),
             ("bytes", Arc::new(binary) as ArrayRef),
             ("id", Arc::new(ids) as ArrayRef),
             ("name", Arc::new(names) as ArrayRef),
@@ -1038,6 +1093,7 @@ mod tests {
                 Field::new("BYTES", DataType::Binary, true),
                 Field::new("NAME", DataType::Utf8, false),
                 Field::new("MISSING", DataType::Int64, true),
+                Field::new("STAMP", tz, true),
             ])),
             limits: &[(2, 3)],
             variants: &[],
@@ -1060,6 +1116,28 @@ mod tests {
         assert_eq!(data.value(0), bytes);
         assert!(data.is_null(1));
         assert_eq!(batch.column(3).null_count(), 2);
+        let pair = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(pair.is_null(1));
+        assert_eq!(
+            pair.column(0)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap()
+                .value(0),
+            -1
+        );
+        assert_eq!(
+            pair.column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
     }
 
     #[test]

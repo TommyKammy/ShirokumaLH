@@ -52,8 +52,13 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
                 .map(date_part_arg)
                 .transpose()?
                 .unwrap_or(DatePart::Month);
-            if !matches!(part, DatePart::Month | DatePart::Quarter | DatePart::Year) {
-                return Err(unsupported("LAST_DAY supports month, quarter and year"));
+            if !matches!(
+                part,
+                DatePart::Month | DatePart::Quarter | DatePart::Year | DatePart::Week
+            ) {
+                return Err(unsupported(
+                    "LAST_DAY supports week, month, quarter and year",
+                ));
             }
             set_name(f, &format!("__lh_last_day_{}", part.canonical()))?;
             replace_args(f, vec![date.clone()])?;
@@ -68,7 +73,11 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("TRANSLATE", [_, _, _])
         | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
-        | ("SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
+        | ("BITAND" | "BITOR" | "BITXOR", [_, _])
+        | (
+            "UNICODE" | "BIT_LENGTH" | "BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND",
+            [_],
+        )
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
         | ("TIMESTAMP_FROM_PARTS", [_, _, _, _, _, _] | [_, _, _, _, _, _, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
@@ -186,7 +195,49 @@ enum CalendarField {
     Quarter,
 }
 
-// WEEK_START=0, WEEK_OF_YEAR_POLICY=0. Only DAYOFWEEK differs from ISO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(super) struct WeekRules {
+    start: u32,
+    jan1: bool,
+}
+
+impl WeekRules {
+    pub(super) fn new(params: &std::collections::BTreeMap<String, String>) -> Self {
+        Self {
+            start: params
+                .get("WEEK_START")
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n <= 7)
+                .unwrap_or(0),
+            jan1: params.get("WEEK_OF_YEAR_POLICY").is_some_and(|v| v == "1"),
+        }
+    }
+
+    pub(super) fn offset(self, date: NaiveDate) -> i64 {
+        i64::from((date.weekday().num_days_from_monday() + 7 - self.start.saturating_sub(1)) % 7)
+    }
+
+    fn first(self, date: NaiveDate) -> Result<NaiveDate> {
+        add_days(date, -self.offset(date))
+    }
+
+    fn parts(self, date: NaiveDate) -> Result<(i64, i64)> {
+        let first_day = self.first(date)?;
+        // Policy 0 assigns the week to the year containing its fourth day.
+        let year = if self.jan1 {
+            date.year()
+        } else {
+            add_days(first_day, 3)?.year()
+        };
+        let anchor = NaiveDate::from_ymd_opt(year, 1, if self.jan1 { 1 } else { 4 })
+            .ok_or_else(|| invalid_type("Week year out of range"))?;
+        Ok((
+            i64::from(year),
+            1 + (first_day - self.first(anchor)?).num_days() / 7,
+        ))
+    }
+}
+
 impl CalendarField {
     fn extract(&self, d: NaiveDate) -> i64 {
         match self {
@@ -206,7 +257,15 @@ impl CalendarField {
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Operation {
     Calendar(CalendarField),
+    WeekTrunc,
     AggregateBool,
+    Unicode,
+    BitLength,
+    BitInteger,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
     CountIf,
     Number,
     Split,
@@ -242,6 +301,7 @@ enum Operation {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Compatible {
+    weeks: WeekRules,
     name: &'static str,
     op: Operation,
     signature: Signature,
@@ -288,11 +348,40 @@ impl ScalarUDFImpl for Compatible {
                 Ok(DataType::Utf8)
             }
             (Operation::Base64Decode { .. }, args) if args.iter().all(text) => Ok(DataType::Utf8),
+            (Operation::Calendar(_) | Operation::Clock(_), [t]) if crate::formats::stored_tz(t) => {
+                Ok(DataType::Int64)
+            }
+            (Operation::WeekTrunc, [t]) if crate::formats::stored_tz(t) => Ok(t.clone()),
+            (Operation::AddMonths, [t, n]) if crate::formats::stored_tz(t) && integer(n) => {
+                Ok(t.clone())
+            }
+            (Operation::LastDay(_), [t]) if crate::formats::stored_tz(t) => Ok(DataType::Date32),
+            (Operation::NextDay | Operation::PreviousDay, [t, d])
+                if crate::formats::stored_tz(t) && text(d) =>
+            {
+                Ok(DataType::Date32)
+            }
+            (Operation::DayName | Operation::MonthName, [t]) if crate::formats::stored_tz(t) => {
+                Ok(DataType::Utf8)
+            }
             (Operation::Space, [n]) if integer(n) => Ok(DataType::Utf8),
             (Operation::Insert, [a, pos, len, b])
                 if text(a) && integer(pos) && integer(len) && text(b) =>
             {
                 Ok(DataType::Utf8)
+            }
+            (Operation::Unicode, [a]) if text(a) => Ok(DataType::Int64),
+            (Operation::BitLength, [a])
+                if text(a)
+                    || matches!(
+                        a,
+                        DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::BinaryView
+                            | DataType::FixedSizeBinary(_)
+                    ) =>
+            {
+                Ok(DataType::Int64)
             }
             (Operation::Square, [a]) if is_numeric_type(a) || *a == DataType::Null => {
                 Ok(DataType::Float64)
@@ -306,6 +395,28 @@ impl ScalarUDFImpl for Compatible {
                     | DataType::Null,
                 ],
             ) => Ok(DataType::Int64),
+            (
+                Operation::WeekTrunc,
+                [
+                    ty @ (DataType::Date32
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Null),
+                ],
+            ) => Ok(ty.clone()),
+            (
+                Operation::BitInteger
+                | Operation::BitNot
+                | Operation::BitAnd
+                | Operation::BitOr
+                | Operation::BitXor,
+                args,
+            ) if args
+                .iter()
+                .all(|ty| is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null) =>
+            {
+                Ok(DataType::Int64)
+            }
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
             {
@@ -448,7 +559,41 @@ impl ScalarUDFImpl for Compatible {
                 Operation::Calendar(ref field) => {
                     let value =
                         decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
-                    ScalarValue::Int64(value.map(|v| field.extract(v.date())))
+                    ScalarValue::Int64(
+                        value
+                            .map(|v| -> Result<i64> {
+                                let date = v.date();
+                                Ok(match self.name {
+                                    "__lh_week" | "__lh_weekofyear" => self.weeks.parts(date)?.1,
+                                    "__lh_yearofweek" => self.weeks.parts(date)?.0,
+                                    "__lh_dayofweek" if self.weeks.start != 0 => {
+                                        self.weeks.offset(date) + 1
+                                    }
+                                    _ => field.extract(date),
+                                })
+                            })
+                            .transpose()
+                            .map_err(engine_error)?,
+                    )
+                }
+                Operation::WeekTrunc => {
+                    if let Some(v) = decode_temporal(&input, ty).map_err(engine_error)? {
+                        let date = self.weeks.first(v.date()).map_err(engine_error)?;
+                        let local = date.and_hms_opt(0, 0, 0).expect("midnight");
+                        let value = match v {
+                            TemporalValue::Date(_) => TemporalValue::Date(date),
+                            TemporalValue::Naive(_) => TemporalValue::Naive(local),
+                            TemporalValue::Zoned { tz, .. } => TemporalValue::Zoned {
+                                local,
+                                tz,
+                                epoch: local_to_epoch_nanos(local, Some(tz))
+                                    .map_err(engine_error)?,
+                            },
+                        };
+                        encode_temporal(&value, ty).map_err(engine_error)?
+                    } else {
+                        null_scalar(ty).map_err(engine_error)?
+                    }
                 }
                 Operation::AddMonths | Operation::NextDay | Operation::PreviousDay => {
                     let arg = ScalarValue::try_from_array(&arrays[1], i)?;
@@ -605,6 +750,22 @@ impl ScalarUDFImpl for Compatible {
                         .then_some(value)
                     }))
                 }
+                Operation::Unicode => ScalarValue::Int64(
+                    input
+                        .try_as_str()
+                        .flatten()
+                        .map(|s| s.chars().next().map_or(0, |v| v as i64)),
+                ),
+                Operation::BitLength => {
+                    let length = match &input {
+                        ScalarValue::Binary(Some(v))
+                        | ScalarValue::LargeBinary(Some(v))
+                        | ScalarValue::BinaryView(Some(v))
+                        | ScalarValue::FixedSizeBinary(_, Some(v)) => Some(v.len()),
+                        v => v.try_as_str().flatten().map(str::len),
+                    };
+                    ScalarValue::Int64(length.map(|n| n as i64 * 8))
+                }
                 Operation::Square => {
                     let ScalarValue::Float64(v) = input.cast_to(&DataType::Float64)? else {
                         return Err(engine_error(invalid_type("SQUARE expects numeric input")));
@@ -659,6 +820,17 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Utf8(result)
                 }
+                Operation::BitNot => ScalarValue::Int64(bit_integer(input)?.map(|v| !v)),
+                Operation::BitAnd | Operation::BitOr | Operation::BitXor => {
+                    let left = bit_integer(input)?;
+                    let right = bit_integer(ScalarValue::try_from_array(&arrays[1], i)?)?;
+                    ScalarValue::Int64(left.zip(right).map(|(a, b)| match self.op {
+                        Operation::BitAnd => a & b,
+                        Operation::BitOr => a | b,
+                        _ => a ^ b,
+                    }))
+                }
+                Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
                 Operation::AggregateBool => ScalarValue::Boolean(match input {
                     ScalarValue::Boolean(v) => v,
                     ref n if n.is_null() => None,
@@ -698,9 +870,16 @@ impl ScalarUDFImpl for Compatible {
                     let date =
                         decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
                     ScalarValue::Date32(
-                        date.map(|d| last_day(d.date(), part))
-                            .transpose()
-                            .map_err(engine_error)?,
+                        date.map(|d| {
+                            if part == DatePart::Week {
+                                Ok((add_days(self.weeks.first(d.date())?, 6)? - epoch_date())
+                                    .num_days() as i32)
+                            } else {
+                                last_day(d.date(), part)
+                            }
+                        })
+                        .transpose()
+                        .map_err(engine_error)?,
                     )
                 }
             };
@@ -1025,7 +1204,7 @@ fn division_type(left: &DataType, right: &DataType) -> DFResult<DataType> {
 
 // Preserve the significant digits of both fixed-point operands. Adding half
 // the absolute divisor before division rounds ties away from zero.
-fn quotient(a: i128, b: i128, shift: u32) -> Option<i128> {
+pub(crate) fn quotient(a: i128, b: i128, shift: u32) -> Option<i128> {
     use datafusion::arrow::datatypes::i256;
     let left = i256::from_i128(a).checked_abs()?;
     let right = i256::from_i128(b).checked_abs()?;
@@ -1179,6 +1358,51 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let overflow = || {
+        engine_error(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "Bit function input exceeds BIGINT",
+        ))
+    };
+    if let ScalarValue::Decimal128(Some(x), _, s @ 0..=38) = v {
+        let d = 10i128.pow(s as u32);
+        let rounded = x / d
+            + if d > 1 && (x % d).abs() >= d / 2 {
+                x.signum()
+            } else {
+                0
+            };
+        return i64::try_from(rounded).map(Some).map_err(|_| overflow());
+    }
+    if v.data_type().is_integer() {
+        return Ok(Some(i64::try_from(v.cast_to(&DataType::Int64)?)?));
+    }
+    let number = if let Some(text) = v.try_as_str().flatten() {
+        let text = text.trim();
+        if let Some(n) = decimal(text, 38, 0) {
+            return i64::try_from(n).map(Some).map_err(|_| overflow());
+        }
+        // Distinguish malformed text from overflow. Never use a float's
+        // rounded significand for the resulting bits.
+        return match text.parse::<f64>() {
+            Err(_) => Ok(None),
+            Ok(0.0) => Ok(Some(0)),
+            Ok(_) => Err(overflow()),
+        };
+    } else {
+        f64::try_from(v.cast_to(&DataType::Float64)?)?
+    };
+    let rounded = number.round();
+    if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&rounded) {
+        return Err(overflow());
+    }
+    Ok(Some(rounded as i64))
+}
+
 // Unlike DATEADD, a month-end input must stay at the end of the destination month.
 fn add_calendar_months(value: TemporalValue, amount: i64) -> Result<TemporalValue> {
     let start = value.date();
@@ -1260,8 +1484,10 @@ fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
     Ok((end - epoch_date()).num_days() as i32)
 }
 
-pub(super) fn register(ctx: &SessionContext) {
+pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
     for (name, op, arity) in [
+        ("__lh_week_trunc", Operation::WeekTrunc, 1),
+        ("__lh_last_day_week", Operation::LastDay(DatePart::Week), 1),
         ("__lh_day", Operation::Calendar(CalendarField::Day), 1),
         (
             "__lh_dayofmonth",
@@ -1307,6 +1533,11 @@ pub(super) fn register(ctx: &SessionContext) {
             Operation::Calendar(CalendarField::Quarter),
             1,
         ),
+        ("__lh_bitand", Operation::BitAnd, 2),
+        ("__lh_bitor", Operation::BitOr, 2),
+        ("__lh_bitxor", Operation::BitXor, 2),
+        ("__lh_bitnot", Operation::BitNot, 1),
+        ("__lh_bit_integer", Operation::BitInteger, 1),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (
@@ -1338,6 +1569,8 @@ pub(super) fn register(ctx: &SessionContext) {
             Operation::Base64Decode { tolerant: true },
             1,
         ),
+        ("__lh_unicode", Operation::Unicode, 1),
+        ("__lh_bit_length", Operation::BitLength, 1),
         ("__lh_square", Operation::Square, 1),
         ("__lh_split_part", Operation::SplitPart, 3),
         ("__lh_strtok", Operation::Strtok, 3),
@@ -1405,6 +1638,7 @@ pub(super) fn register(ctx: &SessionContext) {
             Signature::any(arity, Volatility::Immutable)
         };
         ctx.register_udf(ScalarUDF::new_from_impl(Compatible {
+            weeks,
             name,
             op,
             signature,
