@@ -422,7 +422,7 @@ fn preview(
     for (key, row) in rows {
         if row.deleted {
             if !row.inserted {
-                filter += &format!(" AND LHT.ID <> {key}")
+                filter += &format!(" AND (LHT.ID IS NULL OR LHT.ID <> {key})")
             }
         } else if row.inserted {
             let mut values = Vec::new();
@@ -1081,8 +1081,10 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                     let c = ident(col)?;
                     let old = prior.change.fields.get(&c).unwrap_or(&c);
                     let expr = match rhs {
-                        [_, op, n]
-                            if (op.is_symbol("+") || op.is_symbol("-")) && number(n).is_ok() =>
+                        [lhs, op, n]
+                            if ident(lhs)? == c
+                                && (op.is_symbol("+") || op.is_symbol("-"))
+                                && number(n).is_ok() =>
                         {
                             let op = if op.is_symbol("+") { "+" } else { "-" };
                             format!(
@@ -1273,7 +1275,12 @@ mod tests {
             ops.pop();
         }
         ops.push("SELECT id, amount FROM sales WHERE id=50001".into());
-        assert!(plan(&ops).unwrap().sql.contains("AND LHT.ID <> 50001"));
+        assert!(
+            plan(&ops)
+                .unwrap()
+                .sql
+                .contains("LHT.ID IS NULL OR LHT.ID <> 50001")
+        );
     }
 }
 
@@ -1602,6 +1609,15 @@ fn captured_rows_are_stable() {
 }
 #[test]
 fn varying_predicate_length() {
+    for rhs in ["w+1", "10+1", "w", "v*2", "10-v"] {
+        assert!(
+            plan(&[
+                "UPDATE t SET v=v+1 WHERE grp=1".into(),
+                format!("UPDATE t SET v={rhs} WHERE grp=2"),
+            ])
+            .is_err()
+        );
+    }
     let mut writes = Vec::new();
     for i in 1..=64 {
         writes.push(format!("UPDATE t SET v=v+1 WHERE grp={i}"));
