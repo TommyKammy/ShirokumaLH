@@ -636,3 +636,23 @@ async fn decimal_count_fuses_in_any_position_and_preserves_empty_count() {
         assert!(rows[0].column(1).is_null(0));
     }
 }
+
+#[tokio::test]
+async fn unsigned_rank_arithmetic_and_signed_rounding() {
+    for (expr, value) in [
+        ("1 / ROW_NUMBER() OVER ()", 1000000),
+        ("ROW_NUMBER() OVER () / 3", 333333),
+        ("-1/2000000", -1),
+        ("1/2000001", 0),
+    ] {
+        assert_eq!(
+            decimal_value(&format!("SELECT {expr} FROM (VALUES(1)) t(v)")).await,
+            (DataType::Decimal128(38, 6), value)
+        );
+    }
+    assert_eq!(
+        decimal_value("SELECT ROW_NUMBER() OVER () * 9223372036854775807 FROM (VALUES(1)) t(v)")
+            .await,
+        (DataType::Decimal128(38, 0), 9223372036854775807)
+    );
+}

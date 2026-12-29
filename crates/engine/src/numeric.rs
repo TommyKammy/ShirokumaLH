@@ -33,6 +33,7 @@ use crate::error::EngineError;
 
 pub const SUM_TYPE: DataType = DataType::Decimal128(38, 0);
 pub const FRACTION_TYPE: DataType = DataType::Decimal128(38, 6);
+
 /// `AVG(整数)` の引数の型。DataFusionの `AVG(decimal(p,s))` は `decimal(p+4, s+4)` を返すので、
 /// `decimal(34,2)` にすると結果がちょうど `decimal(38,6)` になる（外側の型変換が要らず、ウィンドウ関数でも使える）。
 /// 64ビット整数は19桁なので、整数部32桁に収まる。
@@ -445,10 +446,13 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                 _ => None,
             };
             if let (Some(a), Some(b)) = (fixed(&l), fixed(&r))
-                && !(is_integer(&l) && is_integer(&r))
+                && (!(is_integer(&l) && is_integer(&r))
+                    || (*op != Operator::Divide
+                        && (l == DataType::UInt64 || r == DataType::UInt64)))
             {
                 let digits = |t: &DataType| match t {
                     DataType::Decimal128(p, s) => *p as i8 - *s,
+                    DataType::UInt64 => 20,
                     _ => 19,
                 };
                 let (x, y) = (digits(&l), digits(&r));
@@ -503,12 +507,15 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             let lt = left.get_type(schema)?;
             let rt = right.get_type(schema)?;
             if is_integer(&lt) && is_integer(&rt) {
-                let division = Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(cast((**left).clone(), FRACTION_TYPE)),
-                    Operator::Divide,
-                    Box::new(cast((**right).clone(), FRACTION_TYPE)),
-                ));
-                return Ok(Transformed::yes(cast(division, FRACTION_TYPE)));
+                // Scale once in i256 and round the original ratio directly.
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::Binary(Operator::Divide, 0, 0, 38),
+                    6,
+                    vec![
+                        cast((**left).clone(), SUM_TYPE),
+                        cast((**right).clone(), SUM_TYPE),
+                    ],
+                )));
             }
         }
         Ok(Transformed::no(e))
