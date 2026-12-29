@@ -351,7 +351,10 @@ impl ScalarUDFImpl for Fixed {
 
 /// 式の中の整数の演算を書き換える: 除算は `NUMBER(38,6)`、`+`・`-`・`*` はあふれを検査する。
 fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    if crate::formats::stored_tz(&expr.get_type(schema)?) {
+    let ty = expr.get_type(schema)?;
+    if crate::formats::stored_tz(&ty)
+        || matches!(ty, DataType::Struct(_)) && ty == crate::formats::offset_type()
+    {
         Ok(Transformed::yes(
             datafusion::functions::core::expr_fn::get_field(expr, "__lh_utc_us"),
         ))
@@ -629,11 +632,11 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn};
     let plan = match plan {
         LogicalPlan::Distinct(Distinct::All(input))
-            if input
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| crate::formats::stored_tz(f.data_type())) =>
+            if input.schema().fields().iter().any(|f| {
+                crate::formats::stored_tz(f.data_type())
+                    || (matches!(f.data_type(), DataType::Struct(_))
+                        && f.data_type() == &crate::formats::offset_type())
+            }) =>
         {
             // Group by absolute instant while returning one complete original row.
             let selected: Vec<_> = input

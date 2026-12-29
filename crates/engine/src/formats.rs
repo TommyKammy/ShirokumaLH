@@ -565,7 +565,12 @@ impl ScalarUDFImpl for Conversion {
             {
                 ty = offset_type();
             } else if let Some(DataType::Timestamp(_, Some(zone))) = types.first() {
-                ty = DataType::Timestamp(TimeUnit::Microsecond, Some(zone.clone()));
+                // A named LTZ zone can have different offsets on different rows.
+                ty = if pair && !zone.starts_with(['+', '-']) {
+                    offset_type()
+                } else {
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(zone.clone()))
+                };
             }
         }
         Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
@@ -616,7 +621,7 @@ impl ScalarUDFImpl for Conversion {
                     continue;
                 }
                 let input = ScalarValue::try_from_array(&arrays[0], i)?;
-                if matches!(input.data_type(), DataType::Timestamp(_, None)) {
+                if let DataType::Timestamp(_, source) = input.data_type() {
                     let ScalarValue::TimestampMicrosecond(Some(us), _) =
                         self.convert(input, None)?
                     else {
@@ -624,11 +629,17 @@ impl ScalarUDFImpl for Conversion {
                     };
                     let utc = DateTime::from_timestamp_micros(us)
                         .ok_or_else(|| invalid("Timestamp out of range"))?;
-                    let seconds = utc
-                        .with_timezone(&self.zone()?)
-                        .offset()
-                        .fix()
-                        .local_minus_utc();
+                    let seconds = if let Some(source) = source {
+                        utc.with_timezone(&arrow_zone(&source)?)
+                            .offset()
+                            .fix()
+                            .local_minus_utc()
+                    } else {
+                        utc.with_timezone(&self.zone()?)
+                            .offset()
+                            .fix()
+                            .local_minus_utc()
+                    };
                     if seconds % 60 != 0 {
                         return Err(invalid("Sub-minute offset is not supported"));
                     }

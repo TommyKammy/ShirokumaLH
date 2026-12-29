@@ -601,7 +601,7 @@ pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
     let ast::SetExpr::Select(select) = q.body.as_mut() else {
         return Ok(());
     };
-    if select.distinct.is_some()
+    if matches!(select.distinct, Some(ast::Distinct::On(_)))
         || select.having.is_some()
         || select.qualify.is_some()
         || !matches!(&select.group_by,ast::GroupByExpr::Expressions(exprs,mods) if exprs.is_empty() && mods.is_empty())

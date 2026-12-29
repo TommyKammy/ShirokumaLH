@@ -284,6 +284,34 @@ def run(port, work):
         for table in ("copied_times", "projected_times"):
             offsets(cur.execute(f"SELECT event_at FROM {table} ORDER BY id").fetchall())
         calendar(cur.execute(CALENDAR).fetchone())
+        cur.execute(
+            "CREATE TABLE distinct_times AS SELECT DISTINCT TO_TIMESTAMP_TZ(raw_ts) AS z FROM raw_times"
+        )
+        assert cur.execute(
+            "SELECT COUNT(*),COUNT(z) FROM distinct_times"
+        ).fetchone() == (2, 1)
+        cur.execute(
+            "CREATE TABLE zoned_copy AS SELECT id,TO_TIMESTAMP_TZ(TO_TIMESTAMP_LTZ(raw_ts)) AS z FROM raw_times"
+        )
+        assert [
+            x[0].isoformat() if x[0] else None
+            for x in cur.execute("SELECT z FROM zoned_copy ORDER BY id").fetchall()
+        ] == ["2024-01-01T01:30:00-05:00"] * 2 + [None]
+        cur.execute(
+            "CREATE TABLE seasons AS SELECT id,TO_TIMESTAMP_TZ(TO_TIMESTAMP_LTZ(v)) AS z FROM (VALUES (1,'2024-01-15T12:00:00Z'),(2,'2024-07-15T12:00:00Z')) t(id,v)"
+        )
+        assert [
+            r[0].isoformat()
+            for r in cur.execute("SELECT z FROM seasons ORDER BY id").fetchall()
+        ] == ["2024-01-15T07:00:00-05:00", "2024-07-15T08:00:00-04:00"]
+        hour, last_day, shifted = cur.execute(
+            "SELECT HOUR(event_at),LAST_DAY(event_at),ADD_MONTHS(event_at,1) FROM copied_times WHERE id=1"
+        ).fetchone()
+        assert (hour, last_day, shifted.isoformat()) == (
+            12,
+            date(2024, 1, 31),
+            "2024-02-01T12:00:00+05:30",
+        )
         fold = cur.execute(
             "SELECT DATEDIFF(minute,a,b),DATEADD(hour,0,b),DATEADD(hour,1,a) FROM (SELECT TO_TIMESTAMP_LTZ('2024-11-03T01:30:00-04:00') a,TO_TIMESTAMP_LTZ('2024-11-03T01:30:00-05:00') b) t"
         ).fetchone()
