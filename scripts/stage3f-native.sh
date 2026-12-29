@@ -163,6 +163,11 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --snapshot-readers ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage3f_snapshot.py "$edge"
+  exit 0
+fi
 if [[ "${1:-}" == --type-perf ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_type_perf.py "$edge" "${pids[0]}" "$2"
