@@ -10,6 +10,14 @@
 - **3I** 継続更新後のファイル再編成、スキーマ変更を伴うTime Travel・CLONEとGCの整合性を確認。外部読取りは合成データから試す。
 - **3J** 1億行と偏った集計で応答時間・RSSを測り、実測したボトルネックから改善する。組織管理・多拠点運用は対象外。
 
+### 3G 条件更新と第十一次Gap（ローカル）
+
+- [仕様](../spec/snowflake-compat.md#11-snowflakeとの差異)と [DB-API試験](../../scripts/stage3f_pair.py) を参照。複数の条件更新から削除へ進む試験では、合計70から35への変更を本人だけが事前に参照。文字列IDと複合キー、LEFT JOINの未一致行、MERGEとINSERT SELECTの取消・確定も確認。
+- 2行の同じ表を2セッションで各1行ずつ更新。表予約とID条件を追加する方式を交互に各6回実行。BEGINから両方の確定までの中央値は最終の確定後停止試験で表予約186.32 ms（6回競合し再試行）、ID指定159.39 ms（競合0）。両行とも12回の更新を確認。小規模な競合回避の確認であり、速度差の一般化はしない。
+- 独立レビュー後、入力付きDMLと別表更新は順序を問わず受付時に拒否するよう修正。共通条件を列ごとに複製しない。1,400字の条件で条件列自体と50列を更新し、未確定の50列を照合。64連続加算ではデバッグ版のSQL実行スレッドが式名生成でスタックを使い切ったため、同じ条件をまとめ、SQLワーカーのスタックをデバッグ16 MiB・通常8 MiBに設定。10から74への変化を本人と確定後の別接続で確認。入力が異なる場合の合成SQLの大きさには上限が残る。
+- [第十一次](../../scripts/stage3f_compat.py) は [BOOLAND](https://docs.snowflake.com/en/sql-reference/functions/booland)、[BOOLOR](https://docs.snowflake.com/en/sql-reference/functions/boolor)、[BOOLXOR](https://docs.snowflake.com/en/sql-reference/functions/boolxor)、[BOOLNOT](https://docs.snowflake.com/en/sql-reference/functions/boolnot) の各4式。初回は16式すべて関数未登録。公式例に基づきORの真とNULL、小数丸めの期待値を調整し、実装後16/16、累計238式でローカル期待値に一致。実機比較は未実施。
+- 再現はローカルのNativeとWASMをビルドし、`SHIROKUMA_SESSION_TX=1` で `bash scripts/stage3f-native.sh --isolated` に `--atomic-edge before`、`--atomic-edge after`、`--atomic-tests`、`--compat78 <新規ファイル.json>` を別々に指定する。
+
 ### 3G 初回実装（ローカル、codex/3g-transactions）
 
 - `5ad4ca8` 文字列、日付、数値比較、IS NULL、AND・ORのUPDATEとDELETE。整数IDのない表でも使用可。条件指定は1表1書込み文で表を予約する。整数IDの点指定は従来のキー予約を維持。

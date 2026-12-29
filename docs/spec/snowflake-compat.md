@@ -986,9 +986,10 @@ DROP TAG sensitivity;
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
 - 既定は文ごとの自動コミット。Nativeで `SHIROKUMA_SESSION_TX=1` を設定した単一Node Edgeでは `BEGIN`・`START TRANSACTION` から確定または取消まで変更を保留する。複数表は共有エンジンとローカルジャーナルを使用。最大64書込み文、16表。複数表の確定は各表で変更スナップショットが必要。
-- 整数IDの点指定・IN・限定BETWEENは表ごとに最大256キー。その他のUPDATE・DELETEは表ごとに1文で、同一表の他の書込みと混在不可。対象表の書込みを予約し、確定時に条件を評価する。列と文字列・DATE・数値リテラルの比較、IS [NOT] NULL、AND・ORを扱う。括弧付き条件、列同士の比較、ID列の変更は対象外。既存のINSERTは整数ID指定。
-- 未確定変更の参照は単表または2表の等値内部結合。例 `SELECT SUM(a.v) AS x, SUM(b.v) AS y FROM a JOIN b ON a.id=b.id`。列は表名修飾、集計はSUM・AVG・MIN・MAX・COUNTに限定。結合時の表別名、追加WHERE、GROUP BYは対象外。1文ごとに評価し、複数文の同一スナップショットは保証しない。
-- 変換ツール（dbt、SQLMeshなど）が `BEGIN` を発行すると失敗する。変換ツールのADRでは、`BEGIN` を発行しない設定や実装が使えるかを確かめる。
+- 整数IDの点指定・IN・限定BETWEENは表ごとに最大256キー。それ以外の条件付きUPDATE・DELETEは同一表の条件文どうしを順に合成する。前のSETが次のWHEREに反映され、削除は後続文で取り消せない。点指定バッチと条件文の混在は対象外。条件は列と文字列・DATE・数値の比較、IS [NOT] NULL、AND・ORに限定。全書込みの全OR分岐で整数IDの等値条件を確認できればキーを予約し、それ以外は表を予約する。直接DMLの排他は表単位。生成SQLは64 KiBまで。
+- 文字列IDの1行INSERTは同一IDの存在を確認する。ローカル拡張 `INSERT INTO t (sku,site,v) KEY (sku,site) VALUES ('A','JP',1)` は指定した列の組で既存行を確認する。対象表を予約してNode Edgeで検査する。永続的な一意制約ではなく、他経路での重複防止は保証しない。IDもKEYもない場合は通常の追加。同じ表の他の変更と混在不可。
+- 未確定変更は単表または2表の等値JOIN・LEFT JOINで参照可能。例 `SELECT a.id, COUNT(b.v) AS n FROM a LEFT JOIN b ON a.id=b.id WHERE a.v>0 GROUP BY a.id`。表名修飾が必要。SUM・AVG・MIN・MAX・COUNTに対応。複数文の同一スナップショットは保証しない。
+- MERGEとINSERT SELECTは対象表を予約してCOMMIT時に既存のDML経路で入力を束縛する。取消時は実行しない。同一表の他の書込み・未確定参照は拒否。単一の書込み先に限定し、別表への書込みとの混在は順序にかかわらず受付時に拒否する。Rustの複数表専用APIでは利用不可。セッション機能が無効な経路ではBEGINを前提としない。
 - 複数テーブルへの `INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする（段階は未定）。
 
 #### 9.11.1 式と実行の制約（3A-05）
