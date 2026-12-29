@@ -320,6 +320,7 @@ fn preview(
         }
         [w, rest @ ..] if w.is_word("WHERE") => {
             if let Ok(keys) = predicate(rest) {
+                cols.insert("ID".to_string());
                 format!(
                     " WHERE ID IN ({})",
                     keys.iter()
@@ -904,6 +905,13 @@ fn conditional_writes() {
     .unwrap();
     assert!(read.sql.contains("CASE WHEN CODE = 'a''b'"));
     crate::parse(&read.sql).unwrap();
+    for query in [
+        "SELECT v FROM t WHERE id=1",
+        "SELECT COUNT(*) FROM t WHERE id IN (1,2)",
+    ] {
+        let view = plan(&[update.into(), query.into()]).unwrap();
+        assert!(view.sql.contains("LHT.ID AS ID"));
+    }
     for other in [
         "UPDATE t SET v=9 WHERE id=1",
         "DELETE FROM t WHERE code='x'",

@@ -60,8 +60,12 @@ with (
         a.execute("UPDATE bb SET v=20 WHERE id=1")
         for end in ["ROLLBACK", "COMMIT"]:
             a.begin()
-            a.execute("UPDATE aa SET v=v+1 WHERE id=1")
-            a.execute("UPDATE bb SET v=v+1 WHERE id=1")
+            # Exercise table reservations across a pre-publication crash and
+            # keep the original point-write path for the post-publication case.
+            conditional = os.environ["LH_EDGE_PAIR"] == "before"
+            for table, value in [("aa", 10), ("bb", 20)]:
+                predicate = f"v={value}" if conditional else "id=1"
+                a.execute(f"UPDATE {table} SET v=v+1 WHERE {predicate}")
             assert a.execute(totals).fetchone() == (41,61)
             assert a.execute("SELECT v FROM aa WHERE id=1").fetchone() == (11,)
             assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (10,)
