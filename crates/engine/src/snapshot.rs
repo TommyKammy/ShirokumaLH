@@ -286,13 +286,16 @@ async fn build_commit_inner(
     };
 
     let mut manifests: Vec<ManifestFile> = Vec::new();
+    // Replaced manifests retain their list indices until the whole window
+    // has finished writing. The list itself is published only after all joins.
+    let mut replacements = Vec::new();
     let mut deleted_files = 0u64;
     let mut deleted_records = 0u64;
     let mut removed_deletes = 0u64;
     if let Some(parent) = &parent {
         let list = table.manifest_list_reader(parent).load().await?;
         // Ordinary appends reuse the list. For overwrites read a bounded
-        // window of manifests, preserving list order and serializing writes.
+        // window of manifests, preserving list order.
         let inspect = change.remove_all || !change.removed.is_empty();
         let sequences = sequences.as_ref();
         let mut entries = stream::iter(list.entries().iter().cloned())
@@ -360,7 +363,14 @@ async fn build_commit_inner(
                     writer.add_existing_file(df, added_by, seq, file_seq)?;
                 }
             }
-            manifests.push(writer.write_manifest_file().await?);
+            let index = manifests.len();
+            manifests.push(mf);
+            replacements.push(async move { (index, writer.write_manifest_file().await) });
+            if replacements.len() == 4 {
+                for (i, result) in futures::future::join_all(replacements.drain(..)).await {
+                    manifests[i] = result?;
+                }
+            }
         }
     }
     if !change.remove_all && deleted_files as usize != change.removed.len() {
@@ -399,7 +409,18 @@ async fn build_commit_inner(
             }
             writer.add_file(df.clone(), sequence)?;
         }
-        manifests.push(writer.write_manifest_file().await?);
+        let (replaced, added) = futures::join!(
+            futures::future::join_all(replacements),
+            writer.write_manifest_file()
+        );
+        for (i, result) in replaced {
+            manifests[i] = result?;
+        }
+        manifests.push(added?);
+    } else {
+        for (i, result) in futures::future::join_all(replacements).await {
+            manifests[i] = result?;
+        }
     }
     if !change.added_deletes.is_empty() {
         let output = file_io.new_output(manifest_path())?;
