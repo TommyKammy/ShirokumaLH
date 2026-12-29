@@ -660,21 +660,27 @@ fn rewrite_with_formats(
                 .call(vec![*c.expr.clone()]),
             ));
         }
-        if let Expr::Cast(c) = &e
+        let cast_parts = match &e {
+            Expr::Cast(c) => Some((&c.expr, c.field.data_type(), false)),
+            Expr::TryCast(c) => Some((&c.expr, c.field.data_type(), true)),
+            _ => None,
+        };
+        if let Some((expr, target, try_mode)) = cast_parts
             && matches!(
-                c.field.data_type(),
+                target,
                 DataType::Date32 | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
             )
-            && crate::formats::stored_tz(&c.expr.get_type(schema)?)
+            && crate::formats::stored_tz(&expr.get_type(schema)?)
         {
             return Ok(Transformed::yes(crate::formats::stored_conversion(
                 formats,
-                if c.field.data_type() == &DataType::Date32 {
+                if target == &DataType::Date32 {
                     "to_date"
                 } else {
                     "to_varchar"
                 },
-                *c.expr.clone(),
+                *expr.clone(),
+                try_mode,
             )));
         }
         if let Expr::WindowFunction(mut w) = e {

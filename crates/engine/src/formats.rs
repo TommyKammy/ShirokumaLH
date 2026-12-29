@@ -217,6 +217,7 @@ pub(crate) fn native_pairs(
     target: &DataType,
 ) -> Result<datafusion::arrow::array::ArrayRef> {
     let conv = Conversion {
+        try_mode: false,
         name: "to_timestamp_tz",
         aliases: vec![],
         params: BTreeMap::new(),
@@ -317,6 +318,7 @@ pub(crate) fn offset_type() -> DataType {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Conversion {
+    try_mode: bool,
     name: &'static str,
     aliases: Vec<String>,
     signature: Signature,
@@ -704,10 +706,12 @@ impl ScalarUDFImpl for Conversion {
                 .get(1)
                 .map(|a| ScalarValue::try_from_array(a, i).map(|v| v.to_string()))
                 .transpose()?;
-            let mut converted = self.convert(
-                ScalarValue::try_from_array(&arrays[0], i)?,
-                model.as_deref(),
-            )?;
+            let value = ScalarValue::try_from_array(&arrays[0], i)?;
+            let mut converted = match self.convert(value, model.as_deref()) {
+                Ok(v) => v,
+                Err(_) if self.try_mode => ScalarValue::try_from(&ty)?,
+                Err(err) => return Err(err),
+            };
             if let (ScalarValue::TimestampMicrosecond(_, zone), DataType::Timestamp(_, output)) =
                 (&mut converted, &ty)
             {
@@ -735,8 +739,10 @@ pub(crate) fn stored_conversion(
     params: &BTreeMap<String, String>,
     name: &'static str,
     expr: datafusion::logical_expr::Expr,
+    try_mode: bool,
 ) -> datafusion::logical_expr::Expr {
     ScalarUDF::new_from_impl(Conversion {
+        try_mode,
         name,
         aliases: vec![],
         params: params.clone(),
@@ -759,6 +765,7 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
         "to_timestamp_ltz",
     ] {
         ctx.register_udf(ScalarUDF::new_from_impl(Conversion {
+            try_mode: false,
             name,
             aliases: vec![name.to_uppercase()],
             params: params.clone(),

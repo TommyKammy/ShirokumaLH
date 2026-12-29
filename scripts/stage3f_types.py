@@ -167,6 +167,9 @@ def run(port, work):
         assert cur.execute("SELECT COUNT(DISTINCT z),COUNT(z) FROM epoch_times").fetchone() == (1,3)
         assert cur.execute("SELECT DECODE(z,TO_TIMESTAMP_TZ(0),1,0) FROM epoch_times").fetchall() == [(1,)] * 3
         dates = cur.execute("SELECT CAST(z AS DATE) AS d1, z::DATE AS d2 FROM boundary_times ORDER BY id").fetchall()
+        tried = cur.execute("""SELECT TRY_CAST(z AS DATE) AS d, TRY_CAST(z AS VARCHAR) AS s,
+            TO_VARCHAR(z) AS plain FROM boundary_times ORDER BY id""").fetchall()
+        assert [r[0] for r in tried] == [r[0] for r in dates] and all(s == plain for _,s,plain in tried), tried
         assert [(str(a),str(b)) for a,b in dates] == [(d,d) for d in ("2024-01-01","2023-12-31","None")], dates
         assert cur.execute("SELECT COUNT(DISTINCT z) OVER () FROM epoch_times").fetchall() == [(1,)] * 3
         for grouping in ("ROLLUP(z)", "CUBE(z)", "GROUPING SETS ((z), ())"):

@@ -686,3 +686,49 @@ async fn multi_column_count_uses_typed_keys_and_excludes_partial_nulls() {
         );
     }
 }
+
+#[tokio::test]
+async fn try_cast_timestamp_only_nulls_invalid_offsets() {
+    use datafusion::arrow::array::{
+        ArrayRef, Date32Array, Int32Array, StructArray, TimestampMicrosecondArray,
+    };
+    let ctx = ctx().await;
+    let utc = TimestampMicrosecondArray::from(vec![0, 0, 0]).with_timezone("UTC");
+    let offsets = Int32Array::from(vec![330, 1440, -210]);
+    let pair = StructArray::from(vec![
+        (
+            Arc::new(Field::new("__lh_utc_us", utc.data_type().clone(), true)),
+            Arc::new(utc) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("__lh_offset_minutes", DataType::Int32, true)),
+            Arc::new(offsets) as ArrayRef,
+        ),
+    ]);
+    let batch = RecordBatch::try_from_iter([("Z", Arc::new(pair) as ArrayRef)]).unwrap();
+    ctx.register_batch("tz_bad", batch).unwrap();
+    let rows = ctx
+        .sql("SELECT TRY_CAST(Z AS DATE) FROM tz_bad")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let days = rows[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .unwrap();
+    assert_eq!(
+        days.iter().collect::<Vec<_>>(),
+        vec![Some(0), None, Some(-1)]
+    );
+    assert!(
+        ctx.sql("SELECT CAST(Z AS DATE) FROM tz_bad")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .is_err()
+    );
+}
