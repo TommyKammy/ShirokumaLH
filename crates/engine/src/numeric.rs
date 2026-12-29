@@ -633,7 +633,9 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
     };
     let mut changed = false;
     for (branch, t) in branches.into_iter().zip(types) {
-        if matches!(t, DataType::Timestamp(_, Some(_))) {
+        if matches!(t, DataType::Timestamp(_, Some(_)))
+            || (t != target && crate::formats::stored_tz(&t))
+        {
             *branch = ScalarUDF::new_from_impl(PairCast(
                 target.clone(),
                 Signature::any(1, Volatility::Immutable),
@@ -735,7 +737,11 @@ fn rewrite_with_formats(
         if let Some((expr, target, try_mode)) = cast_parts
             && matches!(
                 target,
-                DataType::Date32 | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+                DataType::Date32
+                    | DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond)
+                    | DataType::Utf8
+                    | DataType::Utf8View
+                    | DataType::LargeUtf8
             )
             && crate::formats::stored_tz(&expr.get_type(schema)?)
         {
@@ -743,6 +749,8 @@ fn rewrite_with_formats(
                 formats,
                 if target == &DataType::Date32 {
                     "to_date"
+                } else if matches!(target, DataType::Time64(_)) {
+                    "__lh_stored_time"
                 } else {
                     "to_varchar"
                 },

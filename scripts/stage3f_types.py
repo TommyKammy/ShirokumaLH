@@ -233,6 +233,17 @@ def run(port, work):
         assert [r[0].utcoffset().total_seconds() for r in nullified[:2]] == [19800,-12600], nullified
         assert nullified[2][0] is None and all(b.timestamp()==0 and c is None for _,b,c in nullified)
         assert cur.execute("SELECT NULLIF(z,TO_TIMESTAMP_TZ(0)) FROM epoch_times").fetchall() == [(None,)]*3
+        cur.execute("CREATE TABLE dual_times (id BIGINT,a TIMESTAMP_TZ,b TIMESTAMP_TZ)")
+        cur.execute("""INSERT INTO dual_times VALUES
+            (1,'2024-01-01T00:30:00.123456+05:30','2023-12-31T15:30:00.123456-03:30'),
+            (2,NULL,'2023-12-31T15:30:00.123456-03:30')""")
+        dual = cur.execute("""SELECT IFF(a IS NULL,b,a) AS x,COALESCE(a,b) AS y,
+            CASE WHEN a IS NULL THEN b ELSE a END AS z,DECODE(a,b,1,0) AS same_instant,
+            CAST(a AS TIME) AS t1,a::TIME AS t2,TRY_CAST(a AS TIME) AS t3
+            FROM dual_times ORDER BY id""").fetchall()
+        assert [[v.utcoffset().total_seconds() for v in r[:3]] for r in dual] == [[19800]*3,[-12600]*3], dual
+        assert [r[3] for r in dual] == [1,0] and all(str(t)=="00:30:00.123456" for t in dual[0][4:]), dual
+        assert dual[1][4:] == (None,None,None), dual
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

@@ -414,6 +414,14 @@ impl Conversion {
                 .checked_mul(60)
                 .and_then(chrono::FixedOffset::east_opt)
                 .ok_or_else(|| invalid("Invalid timestamp offset"))?;
+            if self.name == "__lh_stored_time" {
+                use chrono::Timelike;
+                let local = t.with_timezone(&offset).time();
+                return Ok(ScalarValue::Time64Nanosecond(Some(
+                    i64::from(local.num_seconds_from_midnight()) * 1_000_000_000
+                        + i64::from(local.nanosecond()),
+                )));
+            }
             ScalarValue::TimestampMicrosecond(
                 Some(t.timestamp_micros()),
                 Some(offset.to_string().into()),
@@ -519,6 +527,7 @@ impl ScalarUDFImpl for Conversion {
         Ok(match self.name {
             "to_char" | "to_varchar" => DataType::Utf8,
             "to_date" => DataType::Date32,
+            "__lh_stored_time" => DataType::Time64(TimeUnit::Nanosecond),
             "to_binary" => DataType::Binary,
             "to_timestamp" if types.first().is_some_and(DataType::is_numeric) => {
                 DataType::Timestamp(TimeUnit::Nanosecond, None)
