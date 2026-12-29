@@ -46,10 +46,41 @@ def test_no_new_operation_on_failure():
 
 
 def test_group_start_failure_rolls_back_prior_session():
-    a,b=Mock(),Mock()
-    b.execute.side_effect=TimeoutError()
-    group=TableGroup({"a":a,"b":b})
+    a, b = Mock(), Mock()
+    b.execute.side_effect = TimeoutError()
+    group = TableGroup({"a": a, "b": b})
     with pytest.raises(TimeoutError):
         group.begin()
     a.execute.assert_called_with("ROLLBACK")
-    assert group.state=="rolled_back"
+    assert group.state == "rolled_back"
+
+
+def test_journal_resumes_only_unconfirmed_after_restart(tmp_path):
+    from shirokumalh.recovery import CommitJournal
+
+    path = tmp_path / "pending.sqlite"
+    j = CommitJournal(path, "batch")
+    ids = j.prepare(["first", "second"])
+    with pytest.raises(FileExistsError):
+        j.prepare(["first"])
+    j.close()
+    wrong = CommitJournal(path, "another")
+    with pytest.raises(ValueError):
+        wrong.pending()
+    wrong.close()
+    a, b, observer = Mock(), Mock(), Mock()
+    observer.execute.return_value.fetchall.side_effect = [
+        [(ids["first"], "MERGE", "UNKNOWN")],
+        Error("missing", code="OBJECT_NOT_FOUND"),
+        [(ids["first"], "MERGE", "COMMITTED")],
+    ]
+    b.execute.side_effect = TimeoutError()
+    j = CommitJournal(path, "batch")
+    with pytest.raises(ValueError):
+        j.resume(observer, {"first": a, "second": a})
+    with pytest.raises(TimeoutError):
+        j.resume(observer, {"first": a, "second": b})
+    j.close()
+    j = CommitJournal(path, "batch")
+    assert j.pending() == {"second": ids["second"]}
+    j.close()

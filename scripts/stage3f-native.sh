@@ -90,7 +90,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED
+unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL
+if [[ "${1:-}" == --client-crash ]]; then
+  export LH_CLIENT_KILL=1
+  set -- --merge-crash after
+fi
 if [[ "${1:-}" == --eight-dbt ]]; then
   export LH_COMBINED="$work/dbt"
   set -- --eight-live "${2:-}"
@@ -189,8 +193,14 @@ if [[ "${1:-}" == --merge-crash ]]; then
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
   pids=("${pids[1]}")
-  touch "$work/arm.release"
-  wait "$worker"
+  if [[ -n "${LH_CLIENT_KILL:-}" ]]; then
+    kill -KILL "$worker"
+    rc=0; wait "$worker" 2>/dev/null || rc=$?; [[ "$rc" -eq 137 ]]
+    touch "$work/arm.release"
+  else
+    touch "$work/arm.release"
+    wait "$worker"
+  fi
   worker=""
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true

@@ -1,5 +1,6 @@
 """One local session across a lost MERGE acknowledgement and process death."""
 
+from contextlib import closing, nullcontext
 import json
 import os
 import sys
@@ -7,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 import shirokumalh as lh
+from shirokumalh.recovery import CommitJournal
 from stage3f_publish import operation
 from stage3f_restart import admin_token
 
@@ -15,8 +17,14 @@ def main(port, phase, path):
     mart = os.getenv("LH_RESULTS")
     setup = ("USE WAREHOUSE FOUR_WH", "USE SCHEMA FOUR_DB.S")
     update = "UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=1"
+    journal = (
+        CommitJournal(path, "local/merge") if os.getenv("LH_CLIENT_KILL") else None
+    )
     origin = f"http://localhost:{port}"
-    with lh.connect(origin, token=os.environ["LH_MERGE_SESSION"]) as conn:
+    with (
+        closing(journal) if journal else nullcontext(),
+        lh.connect(origin, token=os.environ["LH_MERGE_SESSION"]) as conn,
+    ):
         c = conn.cursor()
         if phase == "start":
             for sql in (
@@ -35,8 +43,9 @@ def main(port, phase, path):
                 )
             ):
                 c.execute(sql)
-            op = operation()
-            path.write_text(op)
+            op = journal.prepare(["writer"])["writer"] if journal else operation()
+            if not journal:
+                path.write_text(op)
             Path(os.environ["LH_ARM"]).touch()
             try:
                 c.execute("COMMIT", operation_id=op)
@@ -46,7 +55,7 @@ def main(port, phase, path):
             else:
                 raise AssertionError("commit unexpectedly acknowledged")
             return
-        op = path.read_text()
+        op = journal.pending()["writer"] if journal else path.read_text()
         with lh.connect(origin, token=admin_token(port)) as reader:
             r = reader.cursor()
             for sql in setup if mart else ("USE WAREHOUSE MW", "USE SCHEMA MD.S"):
@@ -65,6 +74,12 @@ def main(port, phase, path):
                 assert e.code == "COMMIT_CONFLICT", e
             else:
                 raise AssertionError("lost pending reservation")
+            if journal:
+                assert journal.resume(r, {"writer": c}) == [op]
+                reopened = CommitJournal(path, "local/merge")
+                assert reopened.pending() == {} and reopened.resume(r, {}) == []
+                reopened.close()
+                print("OK durable client replay after SIGKILL", flush=True)
             before = bool(os.getenv("LH_BEFORE"))
             try:
                 c.execute("COMMIT", operation_id=op)
