@@ -163,6 +163,11 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --dbt-rebuild ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_rebuild.py "$edge" "$work/dbt"
+  exit 0
+fi
 if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2" "$1"
   exit 0
