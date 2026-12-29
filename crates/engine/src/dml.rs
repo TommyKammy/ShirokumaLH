@@ -1003,15 +1003,31 @@ fn sort_batches(batches: Vec<RecordBatch>, order: &SortOrder) -> Result<Vec<Reco
         .fields
         .iter()
         .map(|field| {
-            let pos = schema
+            let values = schema
                 .fields()
                 .iter()
-                .position(|f| field_id_of(f) == Some(field.source_id))
+                .enumerate()
+                .find_map(|(pos, f)| {
+                    if field_id_of(f) == Some(field.source_id) {
+                        return Some(Arc::clone(all.column(pos)));
+                    }
+                    if let DataType::Struct(children) = f.data_type()
+                        && crate::formats::stored_tz(f.data_type())
+                        && field_id_of(&children[0]) == Some(field.source_id)
+                    {
+                        let pair = all
+                            .column(pos)
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::StructArray>()?;
+                        return Some(pair.flatten().1[0].clone());
+                    }
+                    None
+                })
                 .ok_or_else(|| {
                     EngineError::unsupported("a sort key column is not in the table schema")
                 })?;
             Ok(SortColumn {
-                values: Arc::clone(all.column(pos)),
+                values,
                 options: Some(SortOptions {
                     descending: matches!(field.direction, SortDirection::Descending),
                     nulls_first: matches!(field.null_order, NullOrder::First),

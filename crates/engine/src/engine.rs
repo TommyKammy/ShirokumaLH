@@ -1569,12 +1569,9 @@ impl Engine {
                 "an identifier column cannot be dropped",
             ));
         }
-        if metadata
-            .default_sort_order()
-            .fields
-            .iter()
-            .any(|sort| sort.source_id == field.id)
-        {
+        if metadata.default_sort_order().fields.iter().any(|sort| {
+            sort.source_id == field.id || clustering_source(&field) == Some(sort.source_id)
+        }) {
             return Err(EngineError::unsupported(
                 "a clustering key column cannot be dropped; drop the clustering key first",
             ));
@@ -2026,12 +2023,9 @@ impl Engine {
                             "an identifier column cannot be dropped",
                         ));
                     }
-                    if metadata
-                        .default_sort_order()
-                        .fields
-                        .iter()
-                        .any(|sort| sort.source_id == f.id)
-                    {
+                    if metadata.default_sort_order().fields.iter().any(|sort| {
+                        sort.source_id == f.id || clustering_source(f) == Some(sort.source_id)
+                    }) {
                         return Err(EngineError::unsupported(
                             "a clustering key column cannot be dropped; drop the clustering key first",
                         ));
@@ -3877,6 +3871,27 @@ fn arrow_field_id(field: &Field) -> Option<i32> {
         .and_then(|v| v.parse::<i32>().ok())
 }
 
+// Iceberg sort orders must point to a primitive leaf. Keep SQL and
+// column-drop checks bound to the parent TIMESTAMP_TZ field.
+fn clustering_source(field: &NestedField) -> Option<i32> {
+    use iceberg::spec::PrimitiveType;
+    match field.field_type.as_ref() {
+        Type::Primitive(_) => Some(field.id),
+        Type::Struct(s) => match s.fields() {
+            [utc, offset]
+                if utc.name == "__lh_utc_us"
+                    && offset.name == "__lh_offset_minutes"
+                    && *utc.field_type == Type::Primitive(PrimitiveType::Timestamptz)
+                    && *offset.field_type == Type::Primitive(PrimitiveType::Int) =>
+            {
+                Some(utc.id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn validate_maintain_fields(
     metadata: &TableMetadata,
     variants: &[(String, String)],
@@ -3910,11 +3925,11 @@ fn validate_maintain_fields(
             .iter()
             .find(|f| f.id == id)
             .ok_or_else(invalid_maintenance)?;
-        if !matches!(field.field_type.as_ref(), Type::Primitive(_)) {
-            return Err(EngineError::unsupported(
-                "a clustering key column must be a primitive column",
-            ));
-        }
+        let source = clustering_source(field).ok_or_else(|| {
+            EngineError::unsupported(
+                "a clustering key column must be a primitive column or TIMESTAMP_TZ",
+            )
+        })?;
         if variants
             .iter()
             .any(|(name, kind)| name == &field.name && crate::variant::is_variant_type(kind))
@@ -3923,7 +3938,7 @@ fn validate_maintain_fields(
                 "a semi-structured column cannot be a clustering key",
             ));
         }
-        out.push(id);
+        out.push(source);
     }
     Ok(out)
 }
