@@ -332,6 +332,8 @@ pub struct StatementResult {
     pub access: Option<String>,
 }
 
+#[path = "atomic_sql.rs"]
+mod atomic_sql;
 #[path = "copy.rs"]
 mod copy;
 #[path = "ctas.rs"]

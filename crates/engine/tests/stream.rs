@@ -936,3 +936,109 @@ async fn atomic_pair_rejects_stale_second_write() {
         stale[1].snapshot_id
     );
 }
+
+#[tokio::test]
+async fn sql_pair_replays_after_catalog_loss() {
+    let Some(f) = Fixture::new(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    let other = f
+        .new_table("DST", &[("ID", "BIGINT"), ("V", "BIGINT")])
+        .await;
+    let scope = StatementScope {
+        bindings: vec![f.raw_binding("SRC"), Binding::table("DST", &f.ns, &other)],
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let insert = [
+        "BEGIN",
+        "INSERT INTO src (id,v) VALUES (1,10)",
+        "INSERT INTO dst (id,v) VALUES (1,20)",
+        "COMMIT",
+    ]
+    .map(String::from);
+    let op = evidence().operation;
+    let arm = std::env::var_os("LH_ATOMIC_ARM").map(std::path::PathBuf::from);
+    if let Some(path) = &arm {
+        std::fs::write(path, "before").unwrap();
+        let err = f
+            .engine
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OperationOutcomeUnknown, "{err:?}");
+        assert!(path.with_extension("lost").exists());
+        assert_eq!(f.snapshot().await, None);
+        assert_eq!(
+            f.engine
+                .current_version(&f.ns, &other)
+                .await
+                .unwrap()
+                .snapshot_id,
+            None
+        );
+        std::fs::remove_file(path.with_extension("lost")).unwrap();
+        std::fs::write(path, "after").unwrap();
+    }
+    let fresh = Engine::connect(&config().unwrap()).await.unwrap();
+    let ids = fresh
+        .execute_atomic_sql(&insert, &scope, op, dir.path())
+        .await
+        .unwrap();
+    if let Some(path) = &arm {
+        assert!(path.with_extension("lost").exists())
+    }
+    let mut update = [
+        "BEGIN",
+        "UPDATE src SET v=v+1 WHERE id=1",
+        "DELETE FROM dst WHERE id=1",
+        "ROLLBACK",
+    ]
+    .map(String::from);
+    assert!(
+        fresh
+            .execute_atomic_sql(&update, &scope, evidence().operation, dir.path())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(f.snapshot().await, Some(ids[1]));
+    update[3] = "COMMIT".into();
+    assert_eq!(
+        fresh
+            .execute_atomic_sql(&update, &scope, op, dir.path())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CommitConflict
+    );
+    let next = evidence().operation;
+    fresh
+        .execute_atomic_sql(&update, &scope, next, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap(),
+        ids
+    );
+    f.engine
+        .execute_atomic_sql(&update, &scope, next, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&f.run_raw("SELECT V FROM DB.S.SRC").await),
+        vec![vec!["11".to_string()]]
+    );
+    assert!(
+        rows(
+            &fresh
+                .execute("SELECT * FROM DST", &[scope.bindings[1].clone()], None)
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
+}

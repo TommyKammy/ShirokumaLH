@@ -39,6 +39,13 @@ class Proxy(BaseHTTPRequestHandler):
                 and "/tables/" in self.path
                 and b"add-snapshot" in data
             )
+            atomic = (
+                self.path.endswith("/transactions/commit")
+                and os.getenv("LH_ATOMIC_ARM")
+                and arm.exists()
+            )
+            if atomic and arm.read_text() == "before" and self.consume_fault():
+                return
             if snapshot and os.getenv("LH_BEFORE") and self.consume_fault():
                 return
             conn.request(
@@ -53,6 +60,8 @@ class Proxy(BaseHTTPRequestHandler):
             )
             response = conn.getresponse()
             body = response.read()
+            if atomic and response.status in (200, 204) and self.consume_fault():
+                return
             if snapshot and response.status == 200 and os.getenv("LH_TRACE_FILES"):
                 for update in json.loads(data)["updates"]:
                     if update["action"] == "add-snapshot":
@@ -81,6 +90,7 @@ class Proxy(BaseHTTPRequestHandler):
             if (
                 snapshot
                 and response.status == 200
+                and not os.getenv("LH_ATOMIC_ARM")
                 and not os.getenv("LH_BEFORE")
                 and self.consume_fault()
             ):

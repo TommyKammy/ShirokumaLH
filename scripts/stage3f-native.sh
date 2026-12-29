@@ -78,6 +78,16 @@ run_engine() {
   fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
+if [[ "${1:-}" == --atomic-tests ]]; then
+  [[ -n "$project" ]] || exit 2
+  export RUST_TEST_THREADS=1
+  export LH_ATOMIC_ARM="$work/atomic"
+  python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ATOMIC_ARM" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$LH_ATOMIC_ARM.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$LH_ATOMIC_ARM.port")"
+  set -- --stream-tests
+fi
 if [[ "${1:-}" == --stream-tests ]]; then
   [[ -n "$project" ]] || { echo "--stream-tests requires --isolated" >&2; exit 2; }
   source deploy/native/env.sh
