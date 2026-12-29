@@ -1092,3 +1092,84 @@ fn staged_control_matches_full_ledger_and_preserves_duplicate_window() {
     }
     assert_eq!(staged.purge(at_ms(T0_MS + 40 * DAY_MS)), 4);
 }
+
+/// Synthetic catalog outcomes, not a benchmark of the Node SQLite log.
+#[test]
+#[ignore = "long local DML replay matrix"]
+fn dml_history_preserves_every_retry_decision() {
+    use std::time::Instant;
+    fn apply(ledger: &mut Ledger, seq: u64, outcome: u8) {
+        let now = at_ms(T0_MS + seq as i64);
+        let id = v7(T0_MS, seq);
+        let table = format!("t{seq}");
+        let Begun::New { epoch } = ledger
+            .begin(req(id, OperationKind::Data, Some(&table)), now)
+            .unwrap()
+        else {
+            panic!("duplicate")
+        };
+        let c = ledger
+            .add_child(id, epoch, spec(&table), None, None, now)
+            .unwrap();
+        ledger.claim_send(id, epoch, c, Some(1800), now).unwrap();
+        match outcome {
+            0 => {
+                ledger
+                    .record_committed(id, c, version(&table, seq as i64), now)
+                    .unwrap();
+            }
+            1 => assert!(ledger.record_rejected(id, epoch, c, now).unwrap()),
+            2 => ledger.mark_unknown(id, c, now).unwrap(),
+            _ => panic!("bad outcome"),
+        }
+        ledger.settle(id, now).unwrap();
+    }
+    for n in [1000_u64, 5000, 20000] {
+        let mut live = Ledger::default();
+        let mut log = Vec::new();
+        for seq in 1..=n {
+            let outcome = (seq % 3) as u8;
+            apply(&mut live, seq, outcome);
+            log.extend(seq.to_le_bytes());
+            log.push(outcome);
+        }
+        let mut restored = Ledger::default();
+        let start = Instant::now();
+        for record in log.chunks_exact(9) {
+            apply(
+                &mut restored,
+                u64::from_le_bytes(record[..8].try_into().unwrap()),
+                record[8],
+            );
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(restored.operations().count(), n as usize);
+        assert!(live == restored);
+        let now = at_ms(T0_MS + n as i64);
+        for seq in 1..=n {
+            let id = v7(T0_MS, seq);
+            let table = format!("t{seq}");
+            let request = req(id, OperationKind::Data, Some(&table));
+            let expected = [
+                OperationState::Committed,
+                OperationState::Failed,
+                OperationState::Unknown,
+            ][(seq % 3) as usize];
+            for ledger in [&mut live, &mut restored] {
+                let Begun::Existing(op) = ledger.begin(request.clone(), now).unwrap() else {
+                    panic!("re-admitted {seq}")
+                };
+                assert_eq!(op.state, expected);
+                assert!(!ledger.may_rerun(id));
+                let mut changed = request.clone();
+                changed.request_hash ^= 1;
+                assert_eq!(
+                    ledger.begin(changed, now).unwrap_err().code,
+                    ErrorCode::OperationIdConflict
+                );
+            }
+        }
+        assert!(live == restored);
+        eprintln!("DML records={n} replay={elapsed:?} retries={n} conflicts={n}");
+    }
+}
