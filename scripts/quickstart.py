@@ -82,9 +82,9 @@ def run(port, mode):
             c.execute(sql)
         seed = load(c, db, mode.endswith("-tlc"))
         if mode.startswith("demo-python"):
-            from quickstart_analysis import analyze
+            from quickstart_notebook import run_notebook
 
-            analyze(port, mode.endswith("-tlc"))
+            run_notebook(port, mode.endswith("-tlc"))
             return
         compare(c, db, "initial")
         db.execute("CREATE TABLE baseline AS SELECT * FROM sales")
