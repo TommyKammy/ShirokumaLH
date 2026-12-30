@@ -4188,6 +4188,15 @@ async fn maintain_rewrite_with_budget(
         )
         .await?;
     }
+    if std::env::var_os("SHIROKUMA_TRACE_REWRITES").is_some() {
+        eprintln!(
+            "maintenance files={} bytes={} output_files={} output_bytes={}",
+            tasks.len(),
+            tasks.iter().map(|t| t.file_size_in_bytes()).sum::<u64>(),
+            files.len(),
+            files.iter().map(|f| f.file_size_in_bytes()).sum::<u64>()
+        );
+    }
     Ok(files)
 }
 

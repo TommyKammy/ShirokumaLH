@@ -155,6 +155,9 @@ if [[ "${1:-}" == --lost-commit ]]; then
   for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$LH_ARM.port")"
 fi
+if [[ "${1:-}" == --3i && -n "$project" ]]; then
+  export SHIROKUMA_TRACE_REWRITES=1
+fi
 start engine "$engine" run_engine
 secret=$(openssl rand -hex 32)
 run_edge() {
@@ -180,6 +183,11 @@ if [[ "${1:-}" == --type-contract ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3f_types.py "$edge" "$work"
   exit 0
+fi
+if [[ "${1:-}" == --3i ]]; then
+  [[ -n "$project" ]] || exit 2
+  export LH_EVENT_FLOW=compact LH_MAINT_LOG="$work/engine.log"
+  set -- --dbt-flow "$work/compact"
 fi
 if [[ "${1:-}" == --3h || "${1:-}" == --3h-scale ]]; then
   [[ -n "$project" ]] || exit 2
