@@ -534,7 +534,8 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 - 構文: `AT(TIMESTAMP => t)`、`AT(OFFSET => -秒)`、`AT(STATEMENT => 'query_id')`、`BEFORE(STATEMENT => 'query_id')`。テーブル名の直後に書く。
 - Icebergのスナップショットを選んで読む。`TIMESTAMP` と `OFFSET` は、その時刻以前で最新のスナップショット。`STATEMENT` は、そのクエリがコミットしたスナップショット（`AT` はコミット後、`BEFORE` はコミット直前）。クエリIDとスナップショットIDの対応は、コミット時に制御プレーンへ記録する。
-- 列定義は、時刻または相対秒で指定した時点で公開済みのものを使う。空表やデータ更新を伴わない列変更も対象とする。DMLのクエリIDで指定した場合は、直前・直後ともそのDMLで使った列定義を使う。テーブルの過去時点のCLONEにも同じ規則を適用する。
+- SQLの過去照会は文の束縛時に公開された列定義で、選択した時点の行を返す。[Snowflake AT / BEFORE](https://docs.snowflake.com/en/sql-reference/constructs/at-before) の現在定義の規則を採用。改名された列は新しい名前で読み、削除列は表示しない。同じ名前を再利用してもIcebergの列IDが違えば値を継承しない。過去に存在しなかった列は対応する型のNULL。DEFAULTを履歴へ補完する動作は未対応。型は対応する拡大の範囲で現在の型に合わせる。過去にNULLを含み得る列では現在のNOT NULLを根拠に過去の行を除外しない。
+- 過去のテーブル単体の[CLONE](https://docs.snowflake.com/en/sql-reference/sql/create-clone)では、時刻指定ならその時点で公開済みの列定義を使う。空表やデータ更新を伴わない列変更も対象。DMLのクエリID指定なら直前・直後ともそのDMLで使った定義で、BEFOREの行は親版から読む。SQLの現在列への投影は複製に適用しない。これは本製品の復元規則で、Snowflake実機との完全一致は未確認。
 - 保持期間（`DATA_RETENTION_TIME_IN_DAYS`）より古い時点を指定すると `TIME_TRAVEL_DATA_NOT_AVAILABLE`。
 - Time Travelで読む場合も、ポリシーは現在の定義で評価する（過去の時点のポリシーではない）。ポリシーのマッピングテーブルは、文の開始時点のものを読む（§4.3の13）。
 - 過去の時点のテーブルに、現在のポリシーが入力に使う列がない場合（列を後から追加した場合など）は、照会を `POLICY_VIOLATION` で拒否する。ポリシーを適用できないデータを返さない。
@@ -828,6 +829,8 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 - **手動のテーブル保守（2-09）**。いずれも現在の管理テーブルが対象。管理スコープとウェアハウスの利用権限が必要。成功時は status を返す。操作 ID と書き込みの借用を使い、同じ ID の再送で重複して公開しない。物理スキーマが確定していない表は §3 の制約に従う。
   - `CLUSTER BY` は指定順に、現行スキーマの列を Iceberg の field ID に解決する。重複、空リスト、式、方向指定、隠し列、半構造化型は対象外。直接または型の合うタグ由来のマスキングポリシーが実効的に掛かる列は `POLICY_VIOLATION` で拒否する（§8.1）。Identity 変換、昇順、NULL 先頭の既定ソート順を記録し、既存データの並べ替えも同じコミットで行う。以後の書き込みも新規データファイル内で既定順に整列する。問い合わせ結果の順序を保証するには `ORDER BY` が必要。作成時の指定、自動再配置は対象外。キー列の削除前に `DROP CLUSTERING KEY` で既定順を解除するか、別のキーを指定する。
   - `COMPACT` は現在有効な行を読み、既定順があればそれに従って小さなファイルをまとめ直す。行の増減を伴わない。削除済みの行を復活させず、行識別子を保持し、Stream に論理変更を生じさせない。行アクセス・マスキングによって格納値を変更せず、利用者へ行の内容を返さない。保護された表でも `COMPACT` と `DROP CLUSTERING KEY` は実行できる。
+  - 段階3I-01の手動再編成は全表が対象。入力がすべて4 MiB以下・10万行以下と確認でき削除ファイルを伴わないときは最大4件の先頭バッチを先読みし、それ以外は逐次処理する。先読み分のメモリは別途必要。既存のグループ予算（64 MiB、単一バッチの超過あり）で出力をまとめる。これは圧縮後のサイズ保証ではない。Icebergの `replace` として確定し、旧ファイルは直接削除しない。Snowflakeの[自動ファイル最適化](https://docs.snowflake.com/en/user-guide/tables-iceberg-manage)に相当する定期実行・目標サイズ指定は未対応。
+  - Streamは履歴の連続性とスキーマを確認後、ポリシーなしで区間全体が管理下の `compact` による `replace`、追加・除去レコード数が一致し、削除ファイル追加なしの場合に空の差分を返せる。標準・APPEND_ONLYのどちらでも消費時の区間確定は維持する。混在履歴や条件不成立時は通常の比較を行う。外部書込み元が独自証跡を付ける運用は保証しない。
   - 保守時は Arrow のバッチを推定 64 MiB を目安にまとめて順次書き出す。単一のバッチだけで目安を超える場合は単独で処理する。複数ファイルにまたがる全行の整列や、常に 1 ファイルへの集約を保証しない。ソートや圧縮に使う作業領域は別途必要になる。
   - ソート順の変更とファイルの置換は、元の UUID・スキーマ・main を条件に原子的に公開する。空表も含め、保守の成功ごとに `replace` スナップショットを 1 件記録する。キー解除では既存のデータファイルをそのまま引き継ぐ。失敗時に途中の版を見せない。過去のスナップショット・CLONE・WAP の参照先を移動せず、古いファイルの削除は §7.4 の回収処理だけが行う。
   - main が進むので、以前の結果キャッシュを再利用せず、保守前を基点とする WAP 候補の公開は競合する。Stream の差分が空でも `SYSTEM$STREAM_HAS_DATA` が真を返す場合がある（§9.13.1）。過去版の CLONE で現在のソートキー列が存在しない場合、複製先の既定順は未指定とする。
@@ -1439,6 +1442,10 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | ビュー | Icebergカタログには現れない | 同じく、Icebergカタログを直接読む外部エンジンからは見えない | definer/invokerとSecureの意味（§3.2） |
 | 監査のデータベース | `SNOWFLAKE.ACCOUNT_USAGE` | `SHIROKUMA.ACCOUNT_USAGE` | 他社の製品名を使わない |
 | 外部エンジンからの直接読み取り | Iceberg・カタログ連携で外部エンジンから読める | 初版では管理テーブルのデータファイルを読む資格情報を発行しない | マスク前の値と見えない行がファイルに含まれるため（§1の7） |
+| スキーマ変更をまたぐ過去照会 | 現在の表定義 | 管理表の公開済み列を列IDで解決。過去にないポリシー入力は拒否 | DEFAULTの補完は未対応。§7.1 |
+| 英語名の照合と末尾空白 | [SOUNDEX](https://docs.snowflake.com/en/sql-reference/functions/soundex)、[SOUNDEX_P123](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123)、[RTRIMMED_LENGTH](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | 第十五次で先頭文字と同じ符号を抑制する方式と保持する方式を区別。末尾の空白類を除く文字数も検査 | 発音符号はASCII英字に限定。多言語の音写は対象外。[検証と制約](../measurements/stage-3i-05.md) |
+| Unicode文字の相互変換 | [CHR / CHAR](https://docs.snowflake.com/en/sql-reference/functions/chr)、[UNICODE](https://docs.snowflake.com/en/sql-reference/functions/unicode) | 第十四次でCHARをCHRの別名として登録。整数・NUMBER(p,0)はコードポイントからVARCHARへ変換。NULLを保持し、サロゲートや範囲外は拒否 | 小数スケールの暗黙変換は対象外。[外部読取り試験と19式](../measurements/stage-3i-04.md) |
+| 数値のビット論理演算 | [BITAND](https://docs.snowflake.com/en/sql-reference/functions/bitand)、[BITOR](https://docs.snowflake.com/en/sql-reference/functions/bitor)、[BITXOR](https://docs.snowflake.com/en/sql-reference/functions/bitxor)、[BITNOT](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | 第十三次でスカラー4関数の出力をBIGINTからNUMBER(38,0)に変更。PythonはDecimal、Arrowはdecimal128(38,0)。不正文字列はNULL、有効な数値の入力・結果が38桁を超えるとNUMERIC_VALUE_OUT_OF_RANGE | BINARYと左右のパディングは未対応。ビット集計の整数範囲は従来どおり |
 | 過去の時点のCLONE | データベース・スキーマも可 | 段階1Bではテーブル単体だけ | 名前と定義の履歴が要る（§7.2） |
 | ポリシー付きテーブルの全体置き換え | `TRUNCATE`・`INSERT OVERWRITE` が使える | 行アクセスポリシーのあるテーブルでは拒否 | 見えない行まで消えるため（§8.4） |
 | CLONEとポリシー | テーブル単体のCLONEは元のポリシーを参照する。スキーマ・データベースのCLONEでは、中のポリシーも複製され、複製先を指す | どのCLONEでも、ポリシーとマッピングテーブルは複製せず、複製先は元のポリシーを参照し続ける。継承した割り当ての解除には§4.3の14の権限が要り、参照されている元のポリシーは削除できない | 複製した人が保護を緩められないようにするため（§7.2） |

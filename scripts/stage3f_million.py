@@ -8,9 +8,9 @@ from decimal import Decimal
 
 import bi_e2e as bi
 from stage3f_mart import read_token, saved_chart
+from stage3i import CATEGORIES
 
 N = 1_000_000
-CATEGORIES = ("Books", "Food", "日用品", "Home", "Tools")
 KEYS = (520101, 520107, 520139)
 GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""

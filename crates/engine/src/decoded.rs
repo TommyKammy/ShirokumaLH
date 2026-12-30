@@ -12,11 +12,44 @@ use iceberg::scan::FileScanTask;
 use uuid::Uuid;
 
 type Batches = BoxStream<'static, Result<RecordBatch>>;
-const MAX_FILE: usize = 8 << 20;
+// Keep incomplete projections bounded across simultaneous queries. A permit
+// is released on clean EOF, rejection, error or stream cancellation.
+struct Filling {
+    cache: Arc<Cache>,
+    bytes: usize,
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        self.cache
+            .filling
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Filling {
+    fn reserve(&mut self, size: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = self.cache.limit.min(512 << 20);
+        if self
+            .cache
+            .filling
+            .try_update(Relaxed, Relaxed, |n| {
+                n.checked_add(size).filter(|x| *x <= budget)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.bytes += size;
+        true
+    }
+}
 
 pub(crate) struct Cache {
     limit: usize,
     entries: Mutex<VecDeque<Entry>>,
+    filling: std::sync::atomic::AtomicUsize,
 }
 impl std::fmt::Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,16 +124,17 @@ impl Cache {
             Arc::new(Self {
                 limit: limit << 20,
                 entries: Default::default(),
+                filling: Default::default(),
             })
         })
     }
     pub(crate) fn eligible(f: &FileScanTask) -> bool {
         f.deletes().is_empty()
             && f.key_metadata().is_none()
-            && f.file_size_in_bytes() <= 4 << 20
+            && f.file_size_in_bytes() <= 64 << 20
             && f.start() == 0
             && f.length() == f.file_size_in_bytes()
-            && matches!(f.record_count(), Some(1..=100_000))
+            && matches!(f.record_count(), Some(1..=1_000_000))
             && managed(f.data_file_path())
     }
     fn put(&self, item: Entry) {
@@ -140,35 +174,38 @@ impl Cache {
             rows: 0,
             data: vec![],
         };
-        let cache = self.clone();
-        Ok(
-            stream::unfold((source, Some(entry)), move |(mut source, mut saving)| {
-                let cache = cache.clone();
-                async move {
-                    let Some(batch) = source.next().await else {
-                        if let Some(e) = saving
-                            && Some(e.rows) == e.file.record_count()
-                        {
-                            cache.put(e)
-                        }
-                        return None;
-                    };
-                    if let (Ok(b), Some(e)) = (&batch, &mut saving) {
-                        e.size += b.get_array_memory_size();
-                        if e.size <= MAX_FILE.min(cache.limit) {
-                            e.rows += b.num_rows() as u64;
-                            e.data.push(b.clone());
-                        } else {
-                            saving = None
-                        }
+        let max_file = (self.limit / 16).clamp(8 << 20, 64 << 20).min(self.limit);
+        let guard = Filling {
+            cache: self.clone(),
+            bytes: 0,
+        };
+        Ok(stream::unfold(
+            (source, Some((entry, guard))),
+            move |(mut source, mut saving)| async move {
+                let Some(batch) = source.next().await else {
+                    if let Some((e, guard)) = saving
+                        && Some(e.rows) == e.file.record_count()
+                    {
+                        guard.cache.put(e)
+                    }
+                    return None;
+                };
+                if let (Ok(b), Some((e, guard))) = (&batch, &mut saving) {
+                    let bytes = b.get_array_memory_size();
+                    e.size = e.size.saturating_add(bytes);
+                    if e.size <= max_file && guard.reserve(bytes) {
+                        e.rows += b.num_rows() as u64;
+                        e.data.push(b.clone());
                     } else {
                         saving = None
                     }
-                    Some((batch, (source, saving)))
+                } else {
+                    saving = None
                 }
-            })
-            .boxed(),
+                Some((batch, (source, saving)))
+            },
         )
+        .boxed())
     }
 }
 
@@ -184,6 +221,7 @@ mod tests {
         let cache = Arc::new(Cache {
             limit: 1 << 20,
             entries: Default::default(),
+            filling: Default::default(),
         });
         let uuid = Uuid::now_v7();
         let path = format!("data/{:032x}-{uuid}-00000.parquet", 42);
@@ -210,7 +248,23 @@ mod tests {
         let load = |n| move |_| Ok(stream::iter([Ok(batch(n))]).boxed());
         let mut cancelled = cache.read(uuid, task(1), load(2)).unwrap();
         cancelled.try_next().await.unwrap().unwrap();
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(cache.filling.load(Relaxed) > 0);
         drop(cancelled);
+        assert_eq!(cache.filling.load(Relaxed), 0);
+        let mut a = Filling {
+            cache: cache.clone(),
+            bytes: 0,
+        };
+        let mut b = Filling {
+            cache: cache.clone(),
+            bytes: 0,
+        };
+        assert!(a.reserve(cache.limit));
+        assert!(!b.reserve(1));
+        drop(a);
+        assert!(b.reserve(1));
+        drop(b);
         let partial = cache
             .read(uuid, task(1), load(1))
             .unwrap()

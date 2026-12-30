@@ -888,17 +888,61 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
     )
     .await;
     check("SELECT BITAND(-1,7),BITOR(4,3),BITXOR(5,3),BITNOT(0),BITNOT(NULL),BITAND('9007199254740993',1)",&[Some("7"),Some("7"),Some("6"),Some("-1"),None,Some("1")]).await;
-    assert_eq!(
-        query("SELECT BITAND('-9223372036854775809',1)")
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::NumericValueOutOfRange
-    );
+    check("SELECT BITAND('-9223372036854775809',1),BITAND(CAST('9223372036854775808' AS NUMBER(38,0)),1),BITOR('bad',1)",
+        &[Some("1"), Some("0"), None]).await;
     assert!(query("SELECT BITNOT(1,2)").await.is_err());
-    assert!(
-        query("SELECT BITAND(CAST('9223372036854775808' AS NUMBER(38,0)),1)")
-            .await
-            .is_err()
-    );
+    for sql in [
+        "SELECT BITAND('1e38',1)",
+        "SELECT BITXOR('99999999999999999999999999999999999999.5',1)",
+        "SELECT SPACE(BITSHIFTLEFT(1,80))",
+        "SELECT UNIFORM(1,9,BITSHIFTLEFT(1,80))",
+        "SELECT REGEXP_SUBSTR('ab','a',BITSHIFTLEFT(1,80))",
+        "SELECT SPLIT_PART('a,b',',',BITSHIFTLEFT(1,80))",
+        "SELECT BITNOT('99999999999999999999999999999999999999')",
+        "SELECT BITOR(BITSHIFTLEFT(1,126),BITSHIFTLEFT(1,125))",
+    ] {
+        assert_eq!(
+            query(sql).await.unwrap_err().code,
+            ErrorCode::NumericValueOutOfRange
+        );
+    }
+}
+
+#[tokio::test]
+async fn scalar_bits_can_feed_integer_arguments() {
+    check("SELECT BITNOT('1e-2147483649'),BITNOT('0e2147483648'),UNIFORM(1,9,BITAND(3,1))=UNIFORM(1,9,1),REGEXP_SUBSTR('abc','b',BITOR(1,0))",
+        &[Some("-1"),Some("-1"),Some("true"),Some("b")]).await;
+    check("SELECT SPLIT_PART('a,b',',',BITAND(3,1)),STRTOK('a b',' ',BITOR(2,0)),SPACE(BITXOR(3,1)),BITNOT('oops')",
+          &[Some("a"),Some("b"),Some("  "),None]).await;
+}
+
+#[tokio::test]
+async fn unicode_character_alias_checks_decimal_bounds() {
+    check(
+        "SELECT CHR(CAST(n AS BIGINT)) FROM (VALUES (1,26085),(2,NULL),(3,129482)) t(i,n) ORDER BY i",
+        &[Some("日"), None, Some("🧊")],
+    ).await;
+    check(
+        "SELECT CHAR(26085),CHR(CAST(129482 AS DECIMAL(38,0))),CHAR(NULL),CHAR(UNICODE('本'))",
+        &[Some("日"), Some("🧊"), None, Some("本")],
+    )
+    .await;
+    for code in [
+        "-1",
+        "55296",
+        "1114112",
+        "4294967361",
+        "CAST('9223372036854775808' AS DECIMAL(38,0))",
+    ] {
+        assert!(
+            query(&format!("SELECT CHAR({code})")).await.is_err(),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn customer_matching_and_padded_names() {
+    check("SELECT SOUNDEX(name), SOUNDEX_P123(name), RTRIMMED_LENGTH(name) FROM (VALUES (1,'Pfister '),(2,'Ashcraft'),(3,'A'),(4,NULL)) t(id,name) ORDER BY id",
+        &[Some("P236"),Some("P123"),Some("7"), Some("A261"),Some("A261"),Some("8"),Some("A000"),Some("A000"),Some("1"),None,None,None]).await;
 }

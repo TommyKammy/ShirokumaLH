@@ -92,6 +92,16 @@ def readers(origin, pat, parts, users, cid, profile, versions, timings, *, barri
         if not all(overlap.values()):
             raise RuntimeError(f"Reader missed MERGE call: {overlap}")
         timings["overlap"] = overlap
+        if (barrier / "swap").exists():
+            start, end = [int((barrier / x).read_text()) for x in ("swap","after")]
+            timings["swap_ms"] = (end-start)/1e6
+            for label, spans in intervals.items():
+                if any(v and b < start for (_, b), (v, _) in zip(spans, samples[label], strict=True)):
+                    raise RuntimeError(f"{label}: premature publication")
+                count = sum(a < end and b > start for a,b in spans)
+                if not count:
+                    raise RuntimeError(f"{label}: missed publication")
+                timings.setdefault("swap_overlap", {})[label] = count
     for label, values in samples.items():
         old = sum(v == 0 for v, _ in values)
         if not old or old == len(values):

@@ -148,7 +148,7 @@ impl ExecutionPlan for ParallelScan {
             Ok::<_, DataFusionError>(batches.boxed())
         };
         let batches = if let Some(cache) = self.cache.clone()
-            && narrow
+            && self.schema().fields().len() <= 8
             && files.iter().all(crate::decoded::Cache::eligible)
         {
             let id = self.uuid;

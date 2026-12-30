@@ -84,7 +84,9 @@ fn visibility_sets(read: &HistoricalRead) -> Result<(BTreeMap<i64, i64>, BTreeSe
     Ok((visibility, pending))
 }
 
-pub(crate) fn pin(table: Table, read: &HistoricalRead) -> Result<PinnedTable> {
+/// Preserve the definition at the requested point for CLONE and policy
+/// validation, independently of the SELECT projection.
+pub(crate) fn historical_version(table: &Table, read: &HistoricalRead) -> Result<PinnedVersion> {
     let metadata = table.metadata();
     let table_uuid = metadata.uuid().to_string();
     let (snapshot_id, published_schema) = match &read.point {
@@ -152,18 +154,18 @@ pub(crate) fn pin(table: Table, read: &HistoricalRead) -> Result<PinnedTable> {
         (None, None) => 0,
     };
     metadata.schema_by_id(schema_id).ok_or_else(unavailable)?;
-    PinnedTable::reopen(
-        table,
-        &PinnedVersion {
-            table_uuid,
-            snapshot_id,
-            schema_id,
-        },
-    )
+    if snapshot_id.is_some_and(|id| metadata.snapshot_by_id(id).is_none()) {
+        return Err(unavailable());
+    }
+    Ok(PinnedVersion {
+        table_uuid,
+        snapshot_id,
+        schema_id,
+    })
 }
 
-/// The catalog binds policy parameters to today's column names. Follow the
-/// Iceberg field ID back to the selected schema, including after a rename.
+/// Check policy inputs against the historical definition before resolving
+/// their names in the published SQL projection.
 /// Never authorize a different field just because its name was reused.
 pub(crate) fn bind_policies(
     pinned: &PinnedTable,
@@ -174,9 +176,19 @@ pub(crate) fn bind_policies(
         .schema_id
         .and_then(|s| pinned.table().metadata().schema_by_id(s))
         .ok_or_else(unavailable)?;
-    let old_name = |name: &str| {
+    let version = historical_version(
+        pinned.table(),
+        binding.history.as_ref().ok_or_else(unavailable)?,
+    )?;
+    let historical = pinned
+        .table()
+        .metadata()
+        .schema_by_id(version.schema_id)
+        .ok_or_else(unavailable)?;
+    let projected_name = |name: &str| {
         current
             .field_by_name(name)
+            .filter(|f| historical.field_by_id(f.id).is_some())
             .and_then(|f| pinned.iceberg_schema().field_by_id(f.id))
             .map(|f| f.name.clone())
             .ok_or_else(|| {
@@ -192,10 +204,10 @@ pub(crate) fn bind_policies(
         .flat_map(|p| &mut p.args)
         .chain(policies.masks.iter_mut().flat_map(|p| &mut p.args))
     {
-        arg.column = old_name(&arg.column)?;
+        arg.column = projected_name(&arg.column)?;
     }
     for mask in &mut policies.masks {
-        mask.column = old_name(&mask.column)?;
+        mask.column = projected_name(&mask.column)?;
     }
     Ok(())
 }

@@ -289,6 +289,39 @@ impl PinnedTable {
         Ok(())
     }
 
+    /// A later SET NOT NULL cannot justify simplifying IS NULL on old data.
+    /// Missing fields are projected as NULL even if required today.
+    pub(crate) fn allow_historical_nulls(&mut self) -> Result<()> {
+        let metadata = self.table.metadata();
+        let Some(snapshot) = self.snapshot_id.and_then(|id| metadata.snapshot_by_id(id)) else {
+            return Ok(());
+        };
+        let source = snapshot.schema(metadata)?;
+        if source.schema_id() == self.schema.schema_id() {
+            return Ok(());
+        }
+        let fields = self
+            .arrow_schema
+            .fields()
+            .iter()
+            .zip(self.schema.as_struct().fields())
+            .map(|(field, logical)| {
+                if !field.is_nullable()
+                    && !source.field_by_id(logical.id).is_some_and(|f| f.required)
+                {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        self.arrow_schema = Arc::new(datafusion::arrow::datatypes::Schema::new_with_metadata(
+            fields,
+            self.arrow_schema.metadata().clone(),
+        ));
+        Ok(())
+    }
+
     pub(crate) fn vectors(&self) -> &[VectorColumn] {
         &self.vectors
     }

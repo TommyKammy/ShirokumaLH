@@ -76,6 +76,8 @@ fi
 if [[ "${1:-}" == --3g-writers && -n "$project" ]]; then
   export LH_TX_TIMING=1
 fi
+profile=debug
+if [[ -n "$project" && "${LH_RELEASE:-}" == 1 ]]; then profile=release; fi
 run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
@@ -83,7 +85,7 @@ run_engine() {
   if [[ -n "$project" ]]; then
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
-  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
+  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/$profile/shirokuma-server"
 }
 if [[ "${1:-}" == --atomic-tests ]]; then
   [[ -n "$project" ]] || exit 2
@@ -107,7 +109,12 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL
+unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+if [[ "${1:-}" == --3i-crash ]]; then
+  unset LH_EDGE_PAIR LH_ATOMIC_ARM LH_TRACE_FILES
+  export LH_COMPACT_CRASH=1
+  set -- --merge-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
@@ -155,6 +162,22 @@ if [[ "${1:-}" == --lost-commit ]]; then
   for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$LH_ARM.port")"
 fi
+if [[ "${1:-}" == --3i && -n "$project" ]]; then
+  export SHIROKUMA_TRACE_REWRITES=1
+fi
+if [[ "${1:-}" == --3i-gc ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  export SHIROKUMA_GC_COMMAND="$work/ticker" SHIROKUMA_GC_BUCKET=warehouse
+  cp scripts/stage3i_tick.py "$work/ticker"
+  chmod 700 "$work/ticker"
+  ln -s "$(cd "${CARGO_TARGET_DIR:-target}/$profile" && pwd)/shirokuma-server" "$work/server"
+  LH_GC_HOLD=1 python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$work/read" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$work/read.port")"
+fi
 start engine "$engine" run_engine
 secret=$(openssl rand -hex 32)
 run_edge() {
@@ -166,6 +189,30 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --3i-gc ]]; then
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_gc.py "$edge" "$work" || {
+    tail -15 "$work/edge.log" >&2
+    exit 1
+  }
+  exit 0
+fi
+if [[ "${1:-}" == --3i-external ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  PYTHONPATH=clients/python python3 -B scripts/stage3i_external.py "$edge"
+  exit 0
+fi
+if [[ "${1:-}" == --3i-publication ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_publication.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3i-history ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage3i_history.py "$edge"
+  exit 0
+fi
 if [[ "${1:-}" == --snapshot-readers ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_snapshot.py "$edge"
@@ -180,6 +227,11 @@ if [[ "${1:-}" == --type-contract ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3f_types.py "$edge" "$work"
   exit 0
+fi
+if [[ "${1:-}" == --3i ]]; then
+  [[ -n "$project" ]] || exit 2
+  export LH_EVENT_FLOW=compact LH_MAINT_LOG="$work/engine.log"
+  set -- --dbt-flow "$work/compact"
 fi
 if [[ "${1:-}" == --3h || "${1:-}" == --3h-scale ]]; then
   [[ -n "$project" ]] || exit 2
@@ -240,6 +292,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
   probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   python3 -B "$probe_script" "$edge" start "$work/op" &
   worker=$!

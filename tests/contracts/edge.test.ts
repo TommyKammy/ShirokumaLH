@@ -665,7 +665,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       expect((await user("history mask removed", select(at))).rows).toEqual([[3, "raw-C"]]);
       await change("rename", `ALTER TABLE ${fact} RENAME COLUMN secret TO renamed`);
       await change("mask renamed", `ALTER TABLE ${fact} MODIFY COLUMN renamed SET MASKING POLICY ${s5}.hide`);
-      expect((await user("history renamed field", select(at))).rows).toEqual([[3, "***"]]);
+      expect((await user("history renamed field", `SELECT id, renamed FROM ${at} ORDER BY id`)).rows).toEqual([[3, "***"]]);
       await change("unset renamed", `ALTER TABLE ${fact} MODIFY COLUMN renamed UNSET MASKING POLICY`);
       await change("reuse name", `ALTER TABLE ${fact} ADD COLUMN secret VARCHAR`);
       await change("mask reused", `ALTER TABLE ${fact} MODIFY COLUMN secret SET MASKING POLICY ${s5}.hide`);
