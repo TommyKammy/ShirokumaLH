@@ -151,6 +151,7 @@ class DialectTests(unittest.TestCase):
             with self.assertRaises(NoSuchTableError):
                 inspector.get_columns("MISSING_TABLE", schema=SCHEMA)
             columns = inspector.get_columns("SALES", schema=SCHEMA)
+            self.assertEqual(columns[0]["info"]["shirokumalh_type"], "BIGINT")
             self.assertEqual([col["name"] for col in columns], ["ID", "REGION", "AMOUNT"])
             self.assertFalse(columns[0]["nullable"])
             self.assertTrue(columns[1]["nullable"])
@@ -206,6 +207,11 @@ class DialectTests(unittest.TestCase):
         self.assertEqual(getattr(orig, "status", None), 401)
         self.assertEqual(getattr(orig, "code", None), "OBJECT_NOT_FOUND")
         self.assertNotIn(self.pat, str(caught.exception))
+
+    def test_decimal_metadata(self) -> None:
+        schema = pa.schema([pa.field("N", pa.decimal128(38, 7), nullable=False)])
+        column = dbapi._description_from_table(pa.Table.from_batches([], schema))[0]
+        self.assertEqual(column[4:], (38, 7, False))
 
     def test_arrow_types_description_and_cursor_contract(self) -> None:
         captured: dict[str, object] = {}

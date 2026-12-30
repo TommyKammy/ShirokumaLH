@@ -49,7 +49,7 @@ def type_code_for(data_type: pa.DataType) -> DBAPITypeObject | str:
     """Map an Arrow data type to a DB-API type object."""
     if pa.types.is_string(data_type) or pa.types.is_large_string(data_type) or pa.types.is_string_view(data_type):
         return STRING
-    if pa.types.is_binary(data_type) or pa.types.is_large_binary(data_type) or pa.types.is_fixed_size_binary(data_type):
+    if getattr(pa.types, "is_binary_view", lambda _: False)(data_type) or pa.types.is_binary(data_type) or pa.types.is_large_binary(data_type) or pa.types.is_fixed_size_binary(data_type):
         return BINARY
     if (
         pa.types.is_integer(data_type)
@@ -77,6 +77,8 @@ def type_code_for(data_type: pa.DataType) -> DBAPITypeObject | str:
 
 def precision_scale(data_type: pa.DataType) -> Tuple[int | None, int | None]:
     """Return (precision, scale) for decimal types, otherwise (None, None)."""
+    if pa.types.is_dictionary(data_type):
+        return precision_scale(data_type.value_type)
     if pa.types.is_decimal(data_type):
         return int(data_type.precision), int(data_type.scale)
     return None, None

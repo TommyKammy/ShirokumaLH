@@ -343,6 +343,8 @@ class ShirokumaDialect(DefaultDialect):
                 "default": row.get("default"),
                 "autoincrement": False,
             }
+            if type_name:
+                column["info"] = {"shirokumalh_type": str(type_name)}
             comment = row.get("comment")
             if comment is not None:
                 column["comment"] = comment

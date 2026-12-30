@@ -349,7 +349,12 @@ def _description_from_table(table: _pa.Table) -> tuple[tuple[Any, ...], ...] | N
     if len(fields) == 0:
         return None
     return tuple(
-        (field.name, _arrow_type_name(field.type), None, None, None, None, True)
+        (
+            field.name, _arrow_type_name(field.type), None, None,
+            field.type.precision if _pa.types.is_decimal(field.type) else None,
+            field.type.scale if _pa.types.is_decimal(field.type) else None,
+            field.nullable,
+        )
         for field in fields
     )
 
