@@ -793,3 +793,48 @@ async fn stored_timestamp_interval_preserves_offset_and_nulls() {
         assert_eq!(&offsets.values()[..2], &[330, -210]);
     }
 }
+
+#[tokio::test]
+async fn extrema_null_policy_is_per_row() {
+    let b=run("SELECT greatest(a,b), least(a,b), greatest_ignore_nulls(a,b),least_ignore_nulls(a,b),greatest(a,NULL) FROM (VALUES (1,NULL),(NULL,2),(NULL,NULL),(5,3)) AS x(a,b)").await.unwrap();
+    for (i, expected) in [
+        [None, None, None, Some(5)],
+        [None, None, None, Some(3)],
+        [Some(1), Some(2), None, Some(5)],
+        [Some(1), Some(2), None, Some(3)],
+        [None; 4],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = b[0]
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(a.iter().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[tokio::test]
+async fn decimal_text_and_date_keep_fraction_and_calendar_type() {
+    let b = run(
+        "SELECT coalesce('12.375',cast(2 as decimal(8,2))),date_trunc('month',date '2024-02-29')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b[0].column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        1237500
+    );
+    assert_eq!(b[0].column(1).data_type(), &DataType::Date32);
+    assert!(
+        run("SELECT coalesce('bad',cast(2 as decimal(8,2)))")
+            .await
+            .is_err()
+    );
+}

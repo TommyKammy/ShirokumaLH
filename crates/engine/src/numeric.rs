@@ -366,14 +366,16 @@ fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct OffsetAware {
+    ignore_nulls: bool,
     native: Arc<ScalarUDF>,
     signature: Signature,
 }
 
 impl OffsetAware {
-    pub(crate) fn wrap(native: Arc<ScalarUDF>) -> ScalarUDF {
+    pub(crate) fn wrap(native: Arc<ScalarUDF>, ignore_nulls: bool) -> ScalarUDF {
         ScalarUDF::new_from_impl(Self {
             native,
+            ignore_nulls,
             signature: Signature::user_defined(Volatility::Immutable),
         })
     }
@@ -415,7 +417,11 @@ fn timestamp_nullif(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     }
 }
 
-fn timestamp_extreme(args: &[ColumnarValue], greatest: bool) -> Result<ColumnarValue> {
+fn timestamp_extreme(
+    args: &[ColumnarValue],
+    greatest: bool,
+    ignore_nulls: bool,
+) -> Result<ColumnarValue> {
     use datafusion::arrow::array::{Array, StructArray, TimestampMicrosecondArray};
     let arrays = ColumnarValue::values_to_arrays(args)?;
     let instants = arrays
@@ -433,23 +439,30 @@ fn timestamp_extreme(args: &[ColumnarValue], greatest: bool) -> Result<ColumnarV
         .collect::<Result<Vec<_>>>()?;
     let mut indices = Vec::with_capacity(arrays[0].len());
     for row in 0..arrays[0].len() {
-        let mut best = 0;
+        let mut best: Option<usize> = None;
         for (i, array) in arrays.iter().enumerate() {
             // Snowflake GREATEST/LEAST propagate NULL and retain the winning offset.
             if array.is_null(row) {
-                best = i;
+                if ignore_nulls {
+                    continue;
+                }
+                best = Some(i);
                 break;
             }
-            let order = instants[i].value(row).cmp(&instants[best].value(row));
+            let Some(prev) = best else {
+                best = Some(i);
+                continue;
+            };
+            let order = instants[i].value(row).cmp(&instants[prev].value(row));
             if if greatest {
                 order.is_gt()
             } else {
                 order.is_lt()
             } {
-                best = i;
+                best = Some(i);
             }
         }
-        indices.push((best, row));
+        indices.push((best.unwrap_or(0), row));
     }
     let inputs = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
     let out = datafusion::arrow::compute::interleave(&inputs, &indices)?;
@@ -552,13 +565,74 @@ impl ScalarUDFImpl for OffsetAware {
     }
 
     fn name(&self) -> &str {
-        self.native.name()
+        match (self.native.name(), self.ignore_nulls) {
+            ("greatest", true) => "greatest_ignore_nulls",
+            ("least", true) => "least_ignore_nulls",
+            (name, _) => name,
+        }
     }
     fn signature(&self) -> &Signature {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        if matches!(self.name(), "coalesce" | "greatest" | "least") {
+        if self.name() == "date_trunc"
+            && matches!(
+                types,
+                [
+                    DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+                    DataType::Date32
+                ]
+            )
+        {
+            return Ok(vec![DataType::Utf8, DataType::Date32]);
+        }
+        if self.name() == "coalesce"
+            && types
+                .iter()
+                .any(|t| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8))
+            && types.iter().any(|t| matches!(t, DataType::Decimal128(..)))
+        {
+            // Reserve NUMBER(18,5) for text, keeping the other operands' integral digits.
+            let mut whole = 13i16;
+            let mut scale = 5i8;
+            let mut exact = true;
+            for t in types {
+                match t {
+                    DataType::Decimal128(p, s) => {
+                        whole = whole.max(i16::from(*p) - i16::from(*s));
+                        scale = scale.max(*s);
+                    }
+                    DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {}
+                    _ => exact = false,
+                }
+            }
+            let precision = whole + i16::from(scale);
+            if exact && precision <= 38 {
+                return Ok(vec![
+                    DataType::Decimal128(precision as u8, scale);
+                    types.len()
+                ]);
+            }
+        }
+        if matches!(self.native.name(), "coalesce" | "greatest" | "least") {
+            if self.native.name() != "coalesce"
+                && matches!(
+                    types.first(),
+                    Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+                )
+                && types.iter().all(|t| {
+                    t.is_numeric()
+                        || matches!(
+                            t,
+                            DataType::Null
+                                | DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                        )
+                })
+            {
+                return Ok(vec![DataType::Utf8; types.len()]);
+            }
             // Defer heterogeneous timestamp branches until the analyzer can insert PairCast.
             if types.iter().any(crate::formats::stored_tz)
                 && types.iter().all(|t| {
@@ -628,13 +702,66 @@ impl ScalarUDFImpl for OffsetAware {
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, StructArray};
         use datafusion::arrow::datatypes::TimeUnit;
-        if matches!(self.name(), "greatest" | "least") {
+        if self.name() == "date_trunc" && args.args[1].data_type() == DataType::Date32 {
+            let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+            args.args[1] = args.args[1].cast_to(&ts, None)?;
+            args.return_field = Arc::new(datafusion::arrow::datatypes::Field::new(
+                "midnight", ts, true,
+            ));
+            args.arg_fields[1] = args.return_field.clone();
+            return self
+                .native
+                .invoke_with_args(args)?
+                .cast_to(&DataType::Date32, None);
+        }
+        if matches!(self.native.name(), "greatest" | "least") {
             if args
                 .args
                 .iter()
                 .any(|a| crate::formats::stored_tz(&a.data_type()))
             {
-                return timestamp_extreme(&args.args, self.name() == "greatest");
+                return timestamp_extreme(
+                    &args.args,
+                    self.native.name() == "greatest",
+                    self.ignore_nulls,
+                );
+            }
+            if !self.ignore_nulls {
+                use datafusion::arrow::compute::{is_null, kernels::nullif::nullif, or};
+                let mut mask = None;
+                for v in &args.args {
+                    match v {
+                        ColumnarValue::Scalar(s) if s.is_null() => {
+                            let null = ColumnarValue::Scalar(ScalarValue::try_from(
+                                args.return_field.data_type(),
+                            )?);
+                            return Ok(
+                                if args
+                                    .args
+                                    .iter()
+                                    .any(|a| matches!(a, ColumnarValue::Array(_)))
+                                {
+                                    ColumnarValue::Array(null.into_array(args.number_rows)?)
+                                } else {
+                                    null
+                                },
+                            );
+                        }
+                        ColumnarValue::Array(a) if a.null_count() > 0 => {
+                            let m = is_null(a.as_ref())?;
+                            mask = Some(if let Some(prev) = mask {
+                                or(&prev, &m)?
+                            } else {
+                                m
+                            });
+                        }
+                        _ => (),
+                    }
+                }
+                if let Some(mask) = mask {
+                    let a = self.native.invoke_with_args(args)?.into_array(mask.len())?;
+                    return Ok(ColumnarValue::Array(nullif(&a, &mask)?));
+                }
             }
             return self.native.invoke_with_args(args);
         }
@@ -717,16 +844,68 @@ impl ScalarUDFImpl for PairCast {
     }
 }
 
-fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
+fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) -> Result<bool> {
     let types = branches
         .iter()
         .map(|e| e.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    let Some(target) = types.iter().find(|t| crate::formats::stored_tz(t)).cloned() else {
+    let text_conversion = |branch: &Expr| -> Result<Option<ScalarUDF>> {
+        if extreme
+            && let Expr::ScalarFunction(f) = branch
+            && f.name() == "to_timestamp_tz"
+            && let Some(arg) = f.args.first()
+            && !matches!(arg, Expr::Literal(..))
+            && matches!(
+                arg.get_type(schema)?,
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+            )
+        {
+            return Ok(crate::formats::paired_conversion(&f.func));
+        }
+        Ok(None)
+    };
+    let conversions = branches
+        .iter()
+        .map(|b| text_conversion(b))
+        .collect::<Result<Vec<_>>>()?;
+    // A single Arrow timezone cannot represent winners from different offsets.
+    let Some(target) = types
+        .iter()
+        .find(|t| crate::formats::stored_tz(t))
+        .cloned()
+        .or_else(|| {
+            if !extreme
+                || !types
+                    .iter()
+                    .all(|t| matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null))
+            {
+                return None;
+            }
+            if conversions.iter().any(Option::is_some) {
+                return Some(crate::formats::pair_type(DataType::Int32));
+            }
+            let mut zones = types.iter().filter_map(|t| {
+                if let DataType::Timestamp(_, Some(zone)) = t {
+                    Some(zone)
+                } else {
+                    None
+                }
+            });
+            let first = zones.next()?;
+            zones
+                .any(|z| z != first)
+                .then(|| crate::formats::pair_type(DataType::Int32))
+        })
+    else {
         return Ok(false);
     };
     let mut changed = false;
-    for (branch, t) in branches.into_iter().zip(types) {
+    for ((branch, t), conversion) in branches.into_iter().zip(types).zip(conversions) {
+        if let Some(udf) = conversion
+            && let Expr::ScalarFunction(f) = branch
+        {
+            *branch = udf.call(f.args.clone());
+        }
         if matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
             || (t != target && crate::formats::stored_tz(&t))
         {
@@ -802,12 +981,43 @@ fn rewrite_with_formats(
                     .chain(c.else_expr.as_deref_mut())
                     .collect(),
                 schema,
+                false,
             )?,
-            Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "greatest" | "least") => {
-                align_branches(f.args.iter_mut().collect(), schema)?
+            Expr::ScalarFunction(f)
+                if matches!(
+                    f.name(),
+                    "coalesce"
+                        | "greatest"
+                        | "least"
+                        | "greatest_ignore_nulls"
+                        | "least_ignore_nulls"
+                ) =>
+            {
+                let extreme = f.name() != "coalesce";
+                align_branches(f.args.iter_mut().collect(), schema, extreme)?
             }
             _ => false,
         };
+        // Child alignment can introduce an offset pair after SQL expression planning.
+        if let Expr::BinaryExpr(b) = &e
+            && matches!(b.op, Operator::Plus | Operator::Minus)
+            && (crate::formats::stored_tz(&b.left.get_type(schema)?)
+                || crate::formats::stored_tz(&b.right.get_type(schema)?))
+        {
+            use datafusion::sql::sqlparser::ast::BinaryOperator;
+            let raw = RawBinaryExpr {
+                op: if b.op == Operator::Plus {
+                    BinaryOperator::Plus
+                } else {
+                    BinaryOperator::Minus
+                },
+                left: *b.left.clone(),
+                right: *b.right.clone(),
+            };
+            if let PlannerResult::Planned(planned) = WideProduct.plan_binary_op(raw, schema)? {
+                return Ok(Transformed::yes(planned));
+            }
+        }
         if changed || comparison_changed {
             return Ok(Transformed::yes(e));
         }
@@ -857,7 +1067,7 @@ fn rewrite_with_formats(
             if matches!(w.fun.name(), "lag" | "lead")
                 && let [value, _, fallback] = w.params.args.as_mut_slice()
             {
-                changed |= align_branches(vec![value, fallback], schema)?;
+                changed |= align_branches(vec![value, fallback], schema, false)?;
             }
             for key in w
                 .params
