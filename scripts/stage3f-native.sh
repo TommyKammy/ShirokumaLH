@@ -178,7 +178,18 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
+if [[ "${1:-}" == --3j-scan ]]; then
+  [[ -n "$project" ]] || exit 2
+  if [[ "${LH_METER:-1}" == 1 ]]; then
+    go build -o "$work/meter" scripts/stage3j_io.go
+    "$work/meter" "$store" "$work/io.port" >"$work/io" &
+    pids+=("$!")
+    for _ in {1..100}; do [[ -s "$work/io.port" ]] && break; sleep 0.1; done
+    store=$(cat "$work/io.port")
+  fi
+fi
 start engine "$engine" run_engine
+engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
 run_edge() {
   cd apps/edge
@@ -189,6 +200,10 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --3j-scan ]]; then
+  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
 if [[ "${1:-}" == --3i-gc ]]; then
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_gc.py "$edge" "$work" || {
     tail -15 "$work/edge.log" >&2
