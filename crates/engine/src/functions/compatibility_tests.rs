@@ -49,6 +49,7 @@ async fn count_if_aggregate_and_window() {
 
 #[tokio::test]
 async fn decimal_conversion() {
+    check("SELECT TRY_TO_NUMBER('0.12', 2, 2)", &[Some("0.12")]).await;
     check("SELECT TRY_TO_NUMBER('12.6', 5)", &[Some("13")]).await;
     check("SELECT TRY_TO_NUMBER('12.6'), TRY_TO_DECIMAL(' -1.235 ', 5, 2), TRY_TO_NUMBER('99.995', 4, 2),
                   TRY_TO_NUMBER(NULL), TRY_TO_NUMBER('bad'), TRY_TO_NUMBER('99999999999999999999999999999999999999')",
@@ -123,7 +124,7 @@ async fn invalid_forms_are_not_successes() {
     for sql in [
         "SELECT TRY_TO_NUMBER('12', 0)",
         "SELECT TRY_TO_NUMBER('12', 39)",
-        "SELECT TRY_TO_NUMBER('0.12', 2, 2)",
+        "SELECT TRY_TO_NUMBER('0.12', 38, 38)",
         "SELECT TRY_TO_NUMBER('12', 3, 4)",
         "SELECT TRY_TO_NUMBER('12', p) FROM (VALUES (2),(3)) t(p)",
         "SELECT TRY_TO_NUMBER(123)",

@@ -554,9 +554,9 @@ impl ScalarUDFImpl for Compatible {
         if self.op == Operation::Number {
             let p = decimal_arg(&args, 1, 38)?;
             let s = decimal_arg(&args, 2, 0)?;
-            if p == 0 || s >= p {
+            if p == 0 || s > p || s > 37 {
                 return Err(engine_error(syntax(
-                    "TRY_TO_NUMBER requires 1 <= precision <= 38 and 0 <= scale < precision",
+                    "TRY_TO_NUMBER requires 1 <= precision <= 38 and 0 <= scale <= min(precision, 37)",
                 )));
             }
             ty = DataType::Decimal128(p, s as i8);
