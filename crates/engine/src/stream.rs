@@ -290,6 +290,19 @@ struct OutputRow {
     row_id: String,
 }
 
+// Only a managed, row-preserving COMPACT can bypass the physical diff.
+// Unknown writers, mixed histories and delete-count mismatches fall back.
+fn managed_compaction(summary: &iceberg::spec::Summary) -> bool {
+    let props = &summary.additional_properties;
+    let count = |key: &str| props.get(key).and_then(|v| v.parse::<u64>().ok());
+    summary.operation == iceberg::spec::Operation::Replace
+        && count("added-records").is_some_and(|n| Some(n) == count("deleted-records"))
+        && !props.contains_key("added-delete-files")
+        && props
+            .iter()
+            .any(|(k, v)| v == "compact" && crate::physical::Evidence::parse_key(k).is_some())
+}
+
 pub(crate) async fn evaluate(
     table: Table,
     source: &Binding,
@@ -364,7 +377,16 @@ pub(crate) async fn evaluate(
     };
 
     let mut out = Vec::new();
-    if stream.append_only {
+    if policies.is_empty()
+        && !chain.is_empty()
+        && chain.iter().all(|id| {
+            metadata
+                .snapshot_by_id(*id)
+                .is_some_and(|s| managed_compaction(s.summary()))
+        })
+    {
+        // Keep the original interval for offset publication, including empty writes.
+    } else if stream.append_only {
         let initial = reader.read(start).await?;
         let initial_ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
         let mut emitted = BTreeSet::new();
@@ -555,6 +577,35 @@ pub(crate) fn rewrite_has_data(
 mod tests {
     use super::*;
     use iceberg::spec::{DataFileFormat, Schema};
+
+    #[test]
+    fn compact_requires_managed_replace_and_matching_counts() {
+        use iceberg::spec::{Operation, Summary};
+        let mut s = Summary {
+            operation: Operation::Replace,
+            additional_properties: [
+                ("added-records".to_string(), "15".to_string()),
+                ("deleted-records".to_string(), "15".to_string()),
+            ]
+            .into(),
+        };
+        assert!(!managed_compaction(&s));
+        let key = format!("shirokuma.op.{:032x}.0", 4);
+        s.additional_properties.insert(key, "compact".into());
+        assert!(managed_compaction(&s));
+        s.operation = Operation::Overwrite;
+        assert!(!managed_compaction(&s));
+        s.operation = Operation::Replace;
+        s.additional_properties
+            .insert("added-delete-files".into(), "1".into());
+        assert!(!managed_compaction(&s));
+        s.additional_properties.remove("added-delete-files");
+        s.additional_properties
+            .insert("deleted-records".into(), "16".into());
+        assert!(!managed_compaction(&s));
+        s.additional_properties.clear();
+        assert!(!managed_compaction(&s));
+    }
 
     #[test]
     fn common_files_require_matching_projections() {
