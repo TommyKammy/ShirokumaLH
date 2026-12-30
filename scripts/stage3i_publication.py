@@ -73,8 +73,12 @@ def monthly(c, version, orders):
     )
 
 
-def release(c, version, fail=None):
+def release(c, version, fail=None, barrier=None):
+    def mark(name):
+        (barrier / name).write_text(str(time.monotonic_ns()))
+
     def crash():
+        mark(fail)
         os.kill(os.getpid(), signal.SIGKILL)
 
     publish(
@@ -84,7 +88,9 @@ def release(c, version, fail=None):
         OPENING,
         version,
         monthly=monthly,
-        before_commit=crash if fail == "before" else None,
+        before_commit=(crash if fail == "before" else lambda: mark("swap"))
+        if fail
+        else None,
         after_commit=crash if fail == "after" else None,
     )
 
@@ -102,6 +108,58 @@ def snapshots(c):
     return c.execute(
         "SELECT count(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_RELEASE'))"
     ).fetchone()[0]
+
+
+def probe(c, versions, customers):
+    rows = c.execute("""SELECT batch,kind,oid,sku,remaining,net,refund,segment,valid_from,valid_to,receipt,
+        lo,hi,total,tagged FROM (
+            SELECT *,MIN(batch) OVER() AS lo,MAX(batch) OVER() AS hi,
+                   COUNT(*) OVER() AS total,COUNT(batch) OVER() AS tagged
+            FROM commerce_release
+        ) snapshot_rows WHERE kind <> 'HISTORY' OR oid IN (1,2)""").fetchall()
+    v = rows[0][0]
+    assert v in (1, 2) and len(rows) == 130 and all(r[0] == v for r in rows)
+    total = 2 * customers + 126
+    assert all(r[-4:] == (v, v, total, total) for r in rows)
+    changed = v == 2
+    months = {
+        (r[8], r[7]): (r[4], Decimal(r[5]) / 100) for r in rows if r[1] == "MONTH"
+    }
+    assert months == versions[v - 1][0]
+    assert sorted((r[3], r[4]) for r in rows if r[1] == "STOCK") == [
+        (1, 10 if changed else 8),
+        (23, 8 if changed else 7),
+        (24, 6),
+    ]
+    orders = sorted(
+        (r[3], r[5], r[6], json.loads(r[10])["events"]) for r in rows if r[1] == "ORDER"
+    )
+    assert orders == (
+        [
+            (1, 0, 2, {"72": ["CANCEL", 2, 2]}),
+            (23, 16, 8, {"71": ["RETURN", 1, 8]}),
+            (24, 25, 0, {}),
+        ]
+        if changed
+        else [(1, 2, 0, {}), (23, 24, 0, {}), (24, 25, 0, {})]
+    )
+    base, late, gold = date(2023, 1, 1), date(2024, 3, 1), date(2025, 1, 1)
+    history = sorted((r[2], r[8], r[9], r[7]) for r in rows if r[1] == "HISTORY")
+    assert history == (
+        [
+            (1, base, late, "base"),
+            (1, late, gold, "silver"),
+            (1, gold, None, "gold"),
+            (2, base, None, "base"),
+        ]
+        if changed
+        else [
+            (i, start, end, tier)
+            for i in (1, 2)
+            for start, end, tier in [(base, gold, "base"), (gold, None, "gold")]
+        ]
+    ), history
+    return v
 
 
 def check(c, version, customers, monthly_rows):
@@ -231,6 +289,15 @@ def run(port, work):
             (barrier / "ready").unlink()
             with ThreadPoolExecutor(8) as pool:
                 spans = list(pool.map(commit, writers))
+            ids = ",".join(map(str, keys))
+            assert sorted(
+                c.execute(
+                    f"SELECT id,net_sales FROM mart_sales WHERE id IN ({ids})"
+                ).fetchall()
+            ) == [
+                (key, Decimal(key % 997 + 1) / 100 + i + 1)
+                for i, key in enumerate(keys)
+            ]
             begins, ends = zip(*spans)
             assert max(begins) < min(ends), spans
             (barrier / "merge").write_text(f"{min(begins)} {max(ends)}")
@@ -244,15 +311,40 @@ def run(port, work):
                     == expected_count
                 )
             for phase in ("before", "after"):
-                child = subprocess.run(
-                    [sys.executable, __file__, str(port), phase],
-                    input=json.dumps(token),
-                    text=True,
-                    timeout=300,
-                    check=False,
+                spans = []
+                with ThreadPoolExecutor(1) as pool:
+                    future = pool.submit(
+                        subprocess.run,
+                        [sys.executable, __file__, str(port), phase, str(barrier)],
+                        input=json.dumps(admin_token(port)),
+                        text=True,
+                        timeout=300,
+                        check=False,
+                    )
+                    previous = 1
+                    while not future.done():
+                        start = time.monotonic_ns()
+                        current = probe(c, (old, new), customers)
+                        spans.append((start, time.monotonic_ns()))
+                        assert current >= previous
+                        if current == 2:
+                            assert (barrier / "swap").exists()
+                        previous = current
+                        time.sleep(0.01)
+                    child = future.result()
+                assert (
+                    child.returncode == -signal.SIGKILL and (barrier / phase).exists()
                 )
-                assert child.returncode == -signal.SIGKILL, child.returncode
+                if phase == "after":
+                    start, end = [
+                        int((barrier / x).read_text()) for x in ("swap", "after")
+                    ]
+                    timing["domain_overlap"] = sum(
+                        a < end and b > start for a, b in spans
+                    )
+                    assert timing["domain_overlap"]
                 v = 1 if phase == "before" else 2
+                assert probe(c, (old, new), customers) == v
                 check(c, v, customers, (old, new)[v - 1][0])
                 print("OK crash", phase, flush=True)
             seen()
@@ -265,6 +357,20 @@ def run(port, work):
             assert str(exc) == "conflicting release"
         else:
             raise AssertionError("accepted conflicting replay")
+        try:
+            publish(
+                c,
+                ORDERS,
+                [(73, *REFUNDS[0][1:]), REFUNDS[1]],
+                OPENING,
+                3,
+                monthly=monthly,
+            )
+        except ValueError as exc:
+            assert str(exc) == "conflicting release"
+        else:
+            raise AssertionError("replaced receipt accepted")
+        assert probe(c, (old, new), customers) == 2
         assert snapshots(c) == 2
         timing["commit_window_ms"] = timing.pop("merge_ms")
         print("OK replay", timing, flush=True)
@@ -274,6 +380,8 @@ if __name__ == "__main__":
     port = int(sys.argv[1])
     if sys.argv[2] in ("before", "after"):
         with lh.connect(f"http://localhost:{port}", token=json.load(sys.stdin)) as con:
-            release(con.cursor(), 2, sys.argv[2])
+            con.execute("USE WAREHOUSE WH")
+            con.execute("USE SCHEMA GD.S")
+            release(con.cursor(), 2, sys.argv[2], Path(sys.argv[3]))
     else:
         run(port, Path(sys.argv[2]))
