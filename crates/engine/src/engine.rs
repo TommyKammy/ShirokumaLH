@@ -4686,6 +4686,20 @@ fn prepare_rewrite<'a>(
         let projection = physical_projection(target)?;
         let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
         let mut change = SnapshotChange::default();
+        // rewrite_file preserves order on UPDATE. Never extrapolate across
+        // deleted positions, file boundaries or disjoint predicates.
+        if is_update
+            && hits.rows.len() == 1
+            && let Some((&file, positions)) = hits.rows.iter().next()
+            && tasks
+                .get(file as usize)
+                .is_some_and(|t| t.deletes().is_empty())
+            && let (Some(&lo), Some(&last)) =
+                (positions.keys().next(), positions.keys().next_back())
+            && last - lo + 1 == positions.len() as u64
+        {
+            change.update_range = Some((lo, last + 1));
+        }
         let mut updated: Vec<RecordBatch> = Vec::new();
         // Overlap at most two independent file operations. Poll them inside
         // the statement (no detached writers) and consume in original order.

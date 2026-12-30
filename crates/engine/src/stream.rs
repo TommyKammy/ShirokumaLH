@@ -413,6 +413,41 @@ struct OutputRow {
     row_id: String,
 }
 
+// Summary hints are local to one snapshot edge. A missing or malformed
+// hint, a delete file or a different projection requires full comparison.
+fn update_range(summary: &iceberg::spec::Summary) -> Option<(usize, usize, usize)> {
+    let props = &summary.additional_properties;
+    if !props
+        .iter()
+        .any(|(k, v)| v == "update" && crate::physical::Evidence::parse_key(k).is_some())
+    {
+        return None;
+    }
+    let mut parts = props.get("shirokuma.update-range.v1")?.split(':');
+    let lo = parts.next()?.parse().ok()?;
+    let hi = parts.next()?.parse().ok()?;
+    let n = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && lo < hi && hi <= n).then_some((lo, hi, n))
+}
+
+fn interval(
+    batches: &[RecordBatch],
+    (lo, hi, n): (usize, usize, usize),
+) -> Option<Vec<RecordBatch>> {
+    let mut start = 0;
+    let mut result = vec![];
+    for b in batches {
+        let end = start + b.num_rows();
+        let from = start.max(lo);
+        let to = end.min(hi);
+        if from < to {
+            result.push(b.slice(from - start, to - from));
+        }
+        start = end;
+    }
+    (start == n).then_some(result)
+}
+
 // Only a managed, row-preserving COMPACT can bypass the physical diff.
 // Unknown writers, mixed histories and delete-count mismatches fall back.
 fn managed_compaction(summary: &iceberg::spec::Summary) -> bool {
@@ -536,8 +571,34 @@ pub(crate) async fn evaluate(
         if policies.is_empty() {
             prune_shared(&mut old, &mut new);
         }
-        let initial = reader.read_tasks(old).await?;
-        let end_rows = reader.read_tasks(new).await?;
+        let hint = match (chain.as_slice(), old.as_slice(), new.as_slice()) {
+            ([id], [a], [b])
+                if policies.is_empty()
+                    && source.timestamp_zones.is_empty()
+                    && a.deletes().is_empty()
+                    && b.deletes().is_empty()
+                    && a.key_metadata().is_none()
+                    && b.key_metadata().is_none()
+                    && crate::decoded::same_projection(a, b) =>
+            {
+                metadata
+                    .snapshot_by_id(*id)
+                    .and_then(|s| update_range(s.summary()))
+            }
+            _ => None,
+        };
+        let mut initial = reader.read_tasks(old).await?;
+        let mut end_rows = reader.read_tasks(new).await?;
+        if let Some(range) = hint
+            && let (Some(left), Some(right)) =
+                (interval(&initial, range), interval(&end_rows, range))
+        {
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!("stream rows=indexed positions={}", range.1 - range.0);
+            }
+            initial = left;
+            end_rows = right;
+        }
         if policies.is_empty() && source.timestamp_zones.is_empty() {
             reader.indexed_diff(&initial, &end_rows, &mut out)?;
         } else {
