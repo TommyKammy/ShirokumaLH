@@ -15,14 +15,35 @@ import (
 
 type counter struct {
 	http.ResponseWriter
-	n int64
+	n      int64
+	status int
+	failed bool
+}
+
+func (c *counter) WriteHeader(code int) {
+	if code >= 200 && c.status == 0 {
+		c.status = code
+	}
+	c.ResponseWriter.WriteHeader(code)
 }
 
 func (c *counter) Write(b []byte) (int, error) {
 	n, e := c.ResponseWriter.Write(b)
 	c.n += int64(n)
+	c.failed = c.failed || e != nil || n != len(b)
 	return n, e
 }
+
+func (c *counter) outcome(complete, canceled bool) string {
+	if !complete || c.failed || canceled {
+		return "_aborted"
+	}
+	if c.status >= 400 {
+		return "_error"
+	}
+	return ""
+}
+
 func main() {
 	addr, err := net.ResolveTCPAddr("tcp4", os.Args[1])
 	if err != nil || !addr.IP.IsLoopback() {
@@ -50,18 +71,20 @@ func main() {
 		c := &counter{ResponseWriter: w}
 		t := time.Now()
 		complete := false
-		if r.Method == "GET" {
-			defer func() {
-				kind := "metadata"
-				if strings.HasSuffix(r.URL.Path, ".parquet") {
-					kind = "data"
-				}
-				if !complete {
-					kind += "_aborted"
-				}
-				fmt.Println(kind, c.n, time.Since(t).Microseconds())
-			}()
-		}
+		defer func() {
+			kind := "metadata"
+			if strings.HasSuffix(r.URL.Path, ".parquet") {
+				kind = "data"
+			}
+			suffix := c.outcome(complete, r.Context().Err() != nil)
+			if suffix != "" {
+				fmt.Fprintf(os.Stderr, "IO_ERROR method=%s kind=%s status=%d canceled=%t write_failed=%t complete=%t elapsed_ms=%d\n", r.Method, kind, c.status, r.Context().Err() != nil, c.failed, complete, time.Since(t).Milliseconds())
+			}
+			if r.Method != "GET" {
+				return
+			}
+			fmt.Println(kind+suffix, c.n, time.Since(t).Microseconds())
+		}()
 		p.ServeHTTP(c, r)
 		complete = true
 	})); e != nil {
