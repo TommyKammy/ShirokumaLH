@@ -172,7 +172,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
     let mut j = j;
     let count_only = matches!(a.aggr_expr.as_slice(), [e] if matches!(
         e.clone().unalias(), Expr::AggregateFunction(f) if Arc::ptr_eq(&f.func, &count_udaf())
-        && matches!(f.params.args.as_slice(), [Expr::Literal(_, _)])
+        && matches!(f.params.args.as_slice(), [Expr::Literal(v, _)] if !v.is_null())
     ));
     let groups_on = |side: &LogicalPlan| {
         a.group_expr
@@ -306,10 +306,22 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         });
     }
     let first = Aggregate::try_new(j.left.clone(), keys, partial).ok()?;
+    // A mixed batch can retain every fact row. Keep the dimension on
+    // DataFusion's build side for the weighted inner join.
+    let fact = Arc::new(crate::hot_count::weighted(first, hidden));
+    let (left, right, on) = if hidden && matches!(fact.as_ref(), LogicalPlan::Extension(_)) {
+        (
+            j.right.clone(),
+            fact,
+            j.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect(),
+        )
+    } else {
+        (fact, j.right.clone(), j.on.clone())
+    };
     let joined = Join::try_new(
-        Arc::new(LogicalPlan::Aggregate(first)),
-        j.right.clone(),
-        j.on.clone(),
+        left,
+        right,
+        on,
         None,
         j.join_type,
         j.join_constraint,
@@ -408,17 +420,14 @@ mod tests {
                     .unwrap()
                     .display_indent()
                     .to_string()
-                    .contains("__lh_partial_")
+                    .contains("HotCount")
             );
         }
         let df = ctx.sql(sql).await.unwrap();
         let plan = df.clone().into_optimized_plan().unwrap();
         let optimized = optimize(plan.clone()).unwrap();
         assert!(
-            optimized
-                .display_indent()
-                .to_string()
-                .contains("__lh_partial_"),
+            optimized.display_indent().to_string().contains("HotCount"),
             "{}",
             plan.display_indent()
         );

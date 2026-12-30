@@ -26,6 +26,7 @@ pub(crate) mod csv;
 mod decoded;
 pub mod dml;
 mod early_aggregate;
+mod hot_count;
 pub mod engine;
 pub mod error;
 pub mod explain;

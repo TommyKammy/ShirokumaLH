@@ -48,6 +48,7 @@ pub(crate) fn operator(name: &str) -> &str {
         | "FilterExec"
         | "GlobalLimitExec"
         | "HashJoinExec"
+        | "HotCountExec"
         | "IcebergCommitExec"
         | "IcebergMetadataScan"
         | "IcebergTableScan"
