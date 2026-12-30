@@ -739,6 +739,9 @@ def measure(port, dest):
         cur.execute("INSERT INTO k17 VALUES ('12.375',NULL)")
         cur.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
         compare_gap(cur, dest, "", seventeenth_cases(), 17, same_result)
+        from stage3k_json import cases as eighteenth_cases, commerce
+        compare_gap(cur, dest, "", eighteenth_cases(), 18, same_result)
+        commerce(cur)
         cur.execute("ALTER SESSION SET TIMEZONE='UTC'")
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
