@@ -558,6 +558,14 @@ impl ScalarUDFImpl for Compatible {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        // Keep BIGINT columns on the native vector path. Scale-zero decimals
+        // still go through integer_arg for checked narrowing.
+        if self.op == Operation::IntegerArg
+            && let [input] = args.args.as_slice()
+            && input.data_type() == DataType::Int64
+        {
+            return Ok(input.clone());
+        }
         let scalar = all_scalar(&args.args);
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let ty = args.return_field.data_type();

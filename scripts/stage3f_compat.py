@@ -546,6 +546,9 @@ def fourteenth_gap(cur, dest):
         "CHR(CAST(26085 AS NUMBER(38,0)))": "日",
     }
     compare_gap(cur, dest, "", {k: ("SELECT "+k, [(v,)]) for k,v in expressions.items()}, 14)
+    cur.execute("CREATE TABLE unicode_text AS SELECT CHAR(CAST(26085 AS NUMBER(38,0))) AS glyph")
+    cur.execute("CREATE VIEW unicode_alias AS SELECT CHR(UNICODE(glyph)) AS glyph FROM unicode_text")
+    assert cur.execute("SELECT glyph FROM unicode_alias").fetchall() == [("日",)]
 
 
 def compare_gap(cur, dest, base, cases, number):

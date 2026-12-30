@@ -919,6 +919,10 @@ async fn scalar_bits_can_feed_integer_arguments() {
 #[tokio::test]
 async fn unicode_character_alias_checks_decimal_bounds() {
     check(
+        "SELECT CHR(CAST(n AS BIGINT)) FROM (VALUES (1,26085),(2,NULL),(3,129482)) t(i,n) ORDER BY i",
+        &[Some("日"), None, Some("🧊")],
+    ).await;
+    check(
         "SELECT CHAR(26085),CHR(CAST(129482 AS DECIMAL(38,0))),CHAR(NULL),CHAR(UNICODE('本'))",
         &[Some("日"), Some("🧊"), None, Some("本")],
     )
