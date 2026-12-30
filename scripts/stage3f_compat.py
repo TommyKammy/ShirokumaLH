@@ -734,6 +734,12 @@ def measure(port, dest):
         fifteenth_gap(cur, dest)
         from stage3j_gap import cases as sixteenth_cases, same_result
         compare_gap(cur, dest, "", sixteenth_cases(), 16, same_result)
+        from stage3k_gap import cases as seventeenth_cases
+        cur.execute("CREATE TABLE k17(s VARCHAR,z TIMESTAMP_TZ)")
+        cur.execute("INSERT INTO k17 VALUES ('12.375',NULL)")
+        cur.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
+        compare_gap(cur, dest, "", seventeenth_cases(), 17, same_result)
+        cur.execute("ALTER SESSION SET TIMEZONE='UTC'")
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
         assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
