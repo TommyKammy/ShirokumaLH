@@ -888,17 +888,16 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
     )
     .await;
     check("SELECT BITAND(-1,7),BITOR(4,3),BITXOR(5,3),BITNOT(0),BITNOT(NULL),BITAND('9007199254740993',1)",&[Some("7"),Some("7"),Some("6"),Some("-1"),None,Some("1")]).await;
-    assert_eq!(
-        query("SELECT BITAND('-9223372036854775809',1)")
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::NumericValueOutOfRange
-    );
+    check("SELECT BITAND('-9223372036854775809',1),BITAND(CAST('9223372036854775808' AS NUMBER(38,0)),1),BITOR('bad',1)",
+        &[Some("1"), Some("0"), None]).await;
     assert!(query("SELECT BITNOT(1,2)").await.is_err());
-    assert!(
-        query("SELECT BITAND(CAST('9223372036854775808' AS NUMBER(38,0)),1)")
-            .await
-            .is_err()
-    );
+    for sql in [
+        "SELECT BITNOT('99999999999999999999999999999999999999')",
+        "SELECT BITOR(BITSHIFTLEFT(1,126),BITSHIFTLEFT(1,125))",
+    ] {
+        assert_eq!(
+            query(sql).await.unwrap_err().code,
+            ErrorCode::NumericValueOutOfRange
+        );
+    }
 }

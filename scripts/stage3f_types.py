@@ -98,7 +98,7 @@ def unique(row):
         Decimal,
         Decimal,
         int,
-        int,
+        Decimal,
         int,
         int,
         Decimal,
@@ -389,7 +389,7 @@ def run(port, work):
         unique(cur.execute(UNIQUE).fetchone())
         assert cur.execute(UNIQUE).fetch_arrow_table().schema.types == [
             pa.decimal128(38, 8)
-        ] * 2 + [pa.int64()] * 4 + [pa.decimal128(38, 6), pa.decimal128(22, 2)]
+        ] * 2 + [pa.int64(), pa.decimal128(38, 0)] + [pa.int64()] * 2 + [pa.decimal128(38, 6), pa.decimal128(22, 2)]
         assert cur.execute(
             "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(NULL AS NUMBER(38,4)) x) t"
         ).fetchone() == (None, None)

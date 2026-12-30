@@ -429,7 +429,7 @@ impl ScalarUDFImpl for Compatible {
                 .iter()
                 .all(|ty| is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null) =>
             {
-                if matches!(self.op, Operation::ShiftLeft | Operation::ShiftRight) {
+                if !matches!(self.op, Operation::GetBit | Operation::BitInteger) {
                     return Ok(DataType::Decimal128(38, 0));
                 }
                 Ok(DataType::Int64)
@@ -861,24 +861,18 @@ impl ScalarUDFImpl for Compatible {
                     if matches!(self.op, Operation::GetBit) {
                         ScalarValue::Int64(result.map(|v| v as i64))
                     } else {
-                        if result.is_some_and(|v| v.unsigned_abs() >= 10u128.pow(38)) {
-                            return Err(engine_error(EngineError::new(
-                                ErrorCode::NumericValueOutOfRange,
-                                "Bit shift exceeds NUMBER(38,0)",
-                            )));
-                        }
-                        ScalarValue::Decimal128(result, 38, 0)
+                        bit_result(result)?
                     }
                 }
-                Operation::BitNot => ScalarValue::Int64(bit_integer(input)?.map(|v| !v)),
+                Operation::BitNot => bit_result(wide_integer(input)?.map(|v| !v))?,
                 Operation::BitAnd | Operation::BitOr | Operation::BitXor => {
-                    let left = bit_integer(input)?;
-                    let right = bit_integer(ScalarValue::try_from_array(&arrays[1], i)?)?;
-                    ScalarValue::Int64(left.zip(right).map(|(a, b)| match self.op {
+                    let left = wide_integer(input)?;
+                    let right = wide_integer(ScalarValue::try_from_array(&arrays[1], i)?)?;
+                    bit_result(left.zip(right).map(|(a, b)| match self.op {
                         Operation::BitAnd => a & b,
                         Operation::BitOr => a | b,
                         _ => a ^ b,
-                    }))
+                    }))?
                 }
                 Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
                 Operation::Logical => {
@@ -1445,6 +1439,16 @@ fn rounded_flag(v: ScalarValue) -> DFResult<Option<bool>> {
     }))
 }
 
+fn bit_result(value: Option<i128>) -> DFResult<ScalarValue> {
+    if value.is_some_and(|v| v.unsigned_abs() >= 10u128.pow(38)) {
+        return Err(engine_error(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "Bit result exceeds NUMBER(38,0)",
+        )));
+    }
+    Ok(ScalarValue::Decimal128(value, 38, 0))
+}
+
 fn wide_integer(v: ScalarValue) -> DFResult<Option<i128>> {
     if v.is_null() {
         return Ok(None);
@@ -1463,7 +1467,20 @@ fn wide_integer(v: ScalarValue) -> DFResult<Option<i128>> {
                 },
         ));
     }
-    Ok(bit_integer(v)?.map(i128::from))
+    match v {
+        ScalarValue::UInt64(x) => Ok(x.map(i128::from)),
+        ScalarValue::Float32(_) | ScalarValue::Float64(_) => {
+            let n = f64::try_from(v.cast_to(&DataType::Float64)?)?.round();
+            if !n.is_finite() || (n as i128).unsigned_abs() >= 10u128.pow(38) {
+                return Err(engine_error(EngineError::new(
+                    ErrorCode::NumericValueOutOfRange,
+                    "Bit input exceeds NUMBER(38,0)",
+                )));
+            }
+            Ok(Some(n as i128))
+        }
+        other => Ok(bit_integer(other)?.map(i128::from)),
+    }
 }
 
 fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {

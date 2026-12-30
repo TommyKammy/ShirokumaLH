@@ -501,6 +501,37 @@ def twelfth_gap(cur, dest):
     compare_gap(cur,dest,"",{expr:("SELECT "+expr,[(v,)]) for expr,v in expressions},12)
 
 
+def thirteenth_gap(cur, dest):
+    from decimal import Decimal
+
+    hi = 2**80
+    n = f"CAST('{hi}' AS NUMBER(38,0))"
+    expressions = [
+        (f"BITAND({n},-1)",hi),(f"BITAND({n},7)",0),
+        (f"BITOR({n},7)",hi+7),(f"BITXOR({n},{n})",0),
+        (f"BITNOT({n})",-hi-1),(f"BITNOT(-{n})",hi-1),
+        (f"BITXOR({n},-1)",-hi-1),("BITOR('9223372036854775808',1)",2**63+1),
+        ("BITAND('12.5',7)",5),("BITOR('-12.5',2)",-13 | 2),
+        ("BITNOT('bad')",None),("BITAND(NULL,3)",None),
+        ("BITOR(NULL,1)",None),("BITXOR(1,NULL)",None),
+        ("BITAND(BITSHIFTLEFT(1,96),-1)",2**96),
+        ("BITNOT('99999999999999999999999999999999999998')",-(10**38-1)),
+    ]
+    compare_gap(cur,dest,"",{expr:("SELECT "+expr,[(v,)]) for expr,v in expressions},13)
+    cur.execute(f"CREATE TABLE wide_flags AS SELECT BITOR({n},7) AS flags, BITNOT({n}) AS inverted")
+    row = cur.execute("SELECT flags, inverted FROM wide_flags").fetchone()
+    assert row == (hi+7, -hi-1) and all(isinstance(v,Decimal) for v in row), row
+    assert all(col[1].name == "NUMBER" for col in cur.description)
+    for expr in ("BITNOT('99999999999999999999999999999999999999')",
+                 "BITOR(BITSHIFTLEFT(1,126),BITSHIFTLEFT(1,125))"):
+        try:
+            cur.execute("SELECT "+expr).fetchall()
+        except lh.Error as exc:
+            assert exc.code == "NUMERIC_VALUE_OUT_OF_RANGE", exc
+        else:
+            raise AssertionError("accepted 39-digit bit result")
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -663,6 +694,7 @@ def measure(port, dest):
         tenth_gap(cur, dest)
         eleventh_gap(cur, dest)
         twelfth_gap(cur, dest)
+        thirteenth_gap(cur, dest)
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
         assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
