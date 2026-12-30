@@ -567,13 +567,13 @@ def fifteenth_gap(cur, dest):
     compare_gap(cur, dest, "", {k: ("SELECT "+k, [(v,)]) for k,v in expressions.items()}, 15)
 
 
-def compare_gap(cur, dest, base, cases, number):
+def compare_gap(cur, dest, base, cases, number, compare=None):
     results = {}
     for name, (sql, expected) in cases.items():
         row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
         try:
             actual = cur.execute(row["sql"]).fetchall()
-            row.update(actual=actual, match=actual == expected)
+            row.update(actual=actual, match=compare(actual, expected) if compare else actual == expected)
         except lh.Error as exc:
             row.update(error=exc.code, detail=str(exc)[:180])
     dest.with_suffix(f".gap{number}.json").write_text(
@@ -732,6 +732,8 @@ def measure(port, dest):
         thirteenth_gap(cur, dest)
         fourteenth_gap(cur, dest)
         fifteenth_gap(cur, dest)
+        from stage3j_gap import cases as sixteenth_cases, same_result
+        compare_gap(cur, dest, "", sixteenth_cases(), 16, same_result)
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
         assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
