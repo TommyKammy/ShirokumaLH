@@ -78,7 +78,7 @@ func main() {
 			}
 			suffix := c.outcome(complete, r.Context().Err() != nil)
 			if suffix != "" {
-				fmt.Fprintf(os.Stderr, "IO_ERROR method=%s kind=%s status=%d canceled=%t write_failed=%t complete=%t elapsed_ms=%d\n", r.Method, kind, c.status, r.Context().Err() != nil, c.failed, complete, time.Since(t).Milliseconds())
+				fmt.Fprintf(os.Stderr, "IO_ERROR epoch_ms=%d method=%s kind=%s status=%d canceled=%t write_failed=%t complete=%t elapsed_ms=%d\n", time.Now().UnixMilli(), r.Method, kind, c.status, r.Context().Err() != nil, c.failed, complete, time.Since(t).Milliseconds())
 			}
 			if r.Method != "GET" {
 				return
