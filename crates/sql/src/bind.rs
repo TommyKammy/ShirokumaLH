@@ -2037,7 +2037,8 @@ impl VisitorMut for Rewriter<'_, '_> {
                     return ControlFlow::Break(e);
                 }
                 if name == "SHIROKUMA$STREAM_IS_RESERVED" {
-                    if f.over.is_some()
+                    if !matches!(f.parameters, sqlparser::ast::FunctionArguments::None)
+                        || f.over.is_some()
                         || f.filter.is_some()
                         || !f.within_group.is_empty()
                         || f.null_treatment.is_some()

@@ -131,3 +131,65 @@ def test_compact_keeps_pending_and_identity(tmp_path):
         with pytest.raises(ValueError):
             q.add(key, (9,))
     q.close()
+
+
+def test_repair_after_restart_preserves_fifo(tmp_path):
+    c = Cursor("INVALID_PARAMETER_VALUE")
+    path = tmp_path / "events"
+    q = queue(path, c)
+    q.add("a", (1,))
+    with pytest.raises(Error):
+        q.add("b", ("bad",))
+    q.close()
+    q = queue(path, c)
+    with pytest.raises(ValueError):
+        q.flush()
+    with pytest.raises(ValueError):
+        q.add("c", (3,))
+    q.correct_rejected("b", (2,))
+    assert q.flush() == 2
+    assert c.calls[1][0].endswith("(1),(2)")
+    assert c.calls[0][1] != c.calls[1][1]
+    with pytest.raises(ValueError):
+        q.correct_rejected("b", (3,))
+    q.close()
+
+
+@pytest.mark.parametrize("code", ["OPERATION_OUTCOME_UNKNOWN", "OPERATION_ID_EXPIRED"])
+def test_replay_cannot_be_rewritten(tmp_path, code):
+    c = Cursor(code, "INVALID_PARAMETER_VALUE")
+    q = queue(tmp_path / "events", c, 1)
+    with pytest.raises(Error):
+        q.add("a", (1,))
+    with pytest.raises(Error):
+        q.flush()
+    with pytest.raises(ValueError):
+        q.correct_rejected("a", (2,))
+    assert q.flush() == 1
+    assert len(set(c.calls)) == 1
+    q.close()
+
+
+def test_discard_only_selected_rejected_event(tmp_path):
+    c = Cursor("INVALID_PARAMETER_VALUE")
+    q = queue(tmp_path / "file", c)
+    q.add("a", (1,))
+    with pytest.raises(Error):
+        q.add("b", ("bad",))
+    q.discard_rejected("b")
+    with pytest.raises(ValueError):
+        q.discard_rejected("a")
+    assert q.flush() == 1
+    assert c.calls[-1][0].endswith("VALUES (1)")
+    q.close()
+
+
+def test_repair_after_confirmed_conflict(tmp_path):
+    c = Cursor("COMMIT_CONFLICT", "INVALID_PARAMETER_VALUE")
+    q = queue(tmp_path / "queue", c, 1)
+    with pytest.raises(Error):
+        q.add("a", ("bad",))
+    q.correct_rejected("a", (1,))
+    assert q.flush() == 1
+    assert len({op for _, op in c.calls}) == 3
+    q.close()

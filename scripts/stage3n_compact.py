@@ -90,6 +90,14 @@ def run(port, phase, path):
         current = cat.load_table(tuple(ident))
         snap = current.current_snapshot()
         props = snap.summary.additional_properties
+        cursor = snap
+        tail = []
+        while cursor is not None:
+            tail.append((cursor.snapshot_id, str(cursor.summary.operation)))
+            if cursor.parent_snapshot_id is None or len(tail) >= count + 4:
+                break
+            cursor = current.snapshot_by_id(cursor.parent_snapshot_id)
+        print("SNAPSHOT HISTORY newest first", tail, flush=True)
         print(
             "REWRITE",
             snap.summary.operation,
@@ -147,9 +155,44 @@ def run(port, phase, path):
         ]
         assert c.execute("SELECT COUNT(*) FROM updates").fetchone() == (0,)
         print("OFFSET OK", flush=True)
-        for line in (path.parent / "engine.log").read_text().splitlines():
-            if line.startswith("stream snapshots="):
-                print(line, flush=True)
+        log = (path.parent / "engine.log").read_text().splitlines()
+        trace = [
+            line
+            for line in log
+            if line.startswith(
+                ("stream snapshots=", "stream indexed ", "stream rows=indexed ")
+            )
+        ]
+        for line in trace:
+            print(line, flush=True)
+        # A pre-commit crash can add a no-data recovery fence before REPLACE.
+        parent = current.snapshot_by_id(snap.parent_snapshot_id)
+        fence = any(
+            k.startswith("shirokuma.fence.") and v == "true"
+            for k, v in parent.summary.additional_properties.items()
+        )
+        if fence:
+            assert (
+                before
+                and parent.manifest_list
+                == current.snapshot_by_id(parent.parent_snapshot_id).manifest_list
+            )
+        extra = 1 + int(fence)
+        assert trace.count(f"stream snapshots={count + extra} compact_tail=1") >= 2, (
+            trace
+        )
+        assert f"stream snapshots={extra} compact_tail=1" in trace, trace
+        indexed = [
+            line
+            for line in trace
+            for tokens in [set(line.split())]
+            if "positions=1" in tokens
+            and (
+                {f"snapshots={count}", "ranges=1"} <= tokens
+                or (count == 1 and "rows=indexed" in tokens)
+            )
+        ]
+        assert len(indexed) >= 2, trace
         print("HISTORY OK", len(expected), flush=True)
         db.execute("SET threads=4;SET memory_limit='2GB'")
         db.execute(
@@ -161,6 +204,20 @@ def run(port, phase, path):
             [current.metadata_location],
         ).fetchone()
         assert mismatch == (n, 0), mismatch
+        # Exercise actual APPEND_ONLY evaluation on a tiny mixed history.
+        c.execute("CREATE TABLE audit_rows (id BIGINT)")
+        c.execute("INSERT INTO audit_rows VALUES(1)")
+        c.execute("CREATE STREAM audit_stream ON TABLE audit_rows APPEND_ONLY = TRUE")
+        c.execute("INSERT INTO audit_rows VALUES(2)")
+        c.execute("ALTER TABLE audit_rows COMPACT", operation_id=operation())
+        logfile = path.parent / "engine.log"
+        offset = logfile.stat().st_size
+        assert c.execute("SELECT id FROM audit_stream").fetchall() == [(2,)]
+        assert (
+            b"stream snapshots=2 compact_tail=0"
+            in logfile.read_bytes()[offset:].splitlines()
+        )
+        print("APPEND_ONLY OK", flush=True)
         print("COMPACT MATCH", n, "before" if before else "after", flush=True)
 
 

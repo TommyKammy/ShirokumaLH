@@ -47,6 +47,7 @@ class InsertQueue:
                     "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,k TEXT UNIQUE, body TEXT, created INTEGER, op TEXT, done INTEGER DEFAULT 0)"
                 )
                 d.execute("CREATE INDEX IF NOT EXISTS waiting ON events(done,seq)")
+                d.execute("CREATE TABLE IF NOT EXISTS rejected(op TEXT PRIMARY KEY)")
                 identity = (cursor.connection.origin, scope, table)
                 old = d.execute("SELECT * FROM destination").fetchall()
                 if not old:
@@ -78,6 +79,9 @@ class InsertQueue:
             raise ValueError("Expected event key and nonempty row")
         body = bind_parameters("(" + ",".join("?" for _ in row) + ")", row)
         with self.db as d:
+            d.execute("BEGIN IMMEDIATE")
+            if d.execute("SELECT 1 FROM rejected LIMIT 1").fetchone():
+                raise ValueError("Correct the rejected batch first")
             d.execute(
                 "INSERT INTO events(k,body,created) VALUES(?,?,?) ON CONFLICT(k) DO NOTHING",
                 (key, body, time.time_ns() // 1000000),
@@ -91,12 +95,43 @@ class InsertQueue:
                 raise ValueError("Event key reused with different values")
         return self.poll()
 
+    def correct_rejected(self, key, row):
+        """Replace one event in a definitively rejected batch. Call flush to retry."""
+        self._check_session()
+        if not isinstance(row, (list, tuple)) or not row:
+            raise ValueError("Expected nonempty row")
+        body = bind_parameters("(" + ",".join("?" for _ in row) + ")", row)
+        self._repair(key, body)
+
+    def discard_rejected(self, key):
+        """Explicitly drop just this event from a rejected batch."""
+        self._check_session()
+        self._repair(key, None)
+
+    def _repair(self, key, body):
+        with self.db as d:
+            d.execute("BEGIN IMMEDIATE")
+            rejected = d.execute(
+                "SELECT op FROM events JOIN rejected USING(op) WHERE k=? AND done=0",
+                (key,),
+            ).fetchone()
+            if not rejected:
+                raise ValueError("Expected a rejected event")
+            if body is None:
+                d.execute("DELETE FROM events WHERE k=?", (key,))
+            else:
+                d.execute("UPDATE events SET body=? WHERE k=?", (body, key))
+            d.execute("UPDATE events SET op=NULL WHERE op=? AND done=0", rejected)
+            d.execute("DELETE FROM rejected WHERE op=?", rejected)
+
     def poll(self, *, force=False):
         """Drain complete, expired or interrupted batches in FIFO order."""
         self._check_session()
         sent = 0
         conflicts = 0
+        fresh = None
         while True:
+            failure = None
             with self.db as d:
                 d.execute("BEGIN IMMEDIATE")
                 rows = d.execute(
@@ -106,11 +141,13 @@ class InsertQueue:
                 if not rows:
                     return sent
                 _, start, op = rows[0]
+                if d.execute("SELECT 1 FROM rejected WHERE op=?", (op,)).fetchone():
+                    raise ValueError("Correct the rejected batch first")
                 if op is None:
                     age = time.time_ns() // 1000000 - start
                     if not force and len(rows) < self.size and 0 <= age < self.wait:
                         return sent
-                    op = _operation()
+                    op = fresh = _operation()
                     d.execute(
                         "UPDATE events SET op=? WHERE done=0 AND seq<=?",
                         (op, rows[-1][0]),
@@ -129,17 +166,28 @@ class InsertQueue:
                         self.prefix + ",".join(v[0] for v in values), operation_id=op
                     )
                 except Error as exc:
-                    if exc.code != "COMMIT_CONFLICT" or conflicts:
+                    if op == fresh and exc.code in {
+                        "OBJECT_NOT_FOUND",
+                        "INVALID_PARAMETER_VALUE",
+                        "SYNTAX_ERROR",
+                    }:
+                        d.execute("INSERT INTO rejected VALUES(?)", (op,))
+                        failure = exc
+                    elif exc.code == "COMMIT_CONFLICT" and not conflicts:
+                        conflicts += 1
+                        fresh = _operation()
+                        d.execute(
+                            "UPDATE events SET op=? WHERE done=0 AND op=?", (fresh, op)
+                        )
+                    else:
                         raise
-                    conflicts += 1
-                    d.execute(
-                        "UPDATE events SET op=? WHERE done=0 AND op=?",
-                        (_operation(), op),
-                    )
                 else:
                     d.execute("UPDATE events SET done=1 WHERE done=0 AND op=?", (op,))
                     sent += len(values)
                     conflicts = 0
+
+            if failure is not None:
+                raise failure
 
     def flush(self):
         return self.poll(force=True)

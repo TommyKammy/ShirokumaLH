@@ -48,7 +48,8 @@ class DuckDBAdapter(BaseAdapter):
                 from merge_journal import apply_merge
                 if os.getenv("LH_DBT_OPERATION") or fetch or not statement.lower().startswith("merge into "):
                     raise ValueError("Journal requires non-fetch MERGE without explicit operation ID")
-                if not apply_merge(cursor, statement, journal, os.environ["LH_DBT_JOB"], os.environ["LH_DBT_SCOPE"]):
+                if not apply_merge(cursor, statement, journal, os.environ["LH_DBT_JOB"], os.environ["LH_DBT_SCOPE"],
+                                   replace_rejected=os.getenv("LH_DBT_REPLACE_REJECTED")):
                     return AdapterResponse(_message="LH already applied", rows_affected=0), empty_table()
             else:
                 cursor.execute(statement, operation_id=op)

@@ -78,3 +78,17 @@ source, rows = monthly.read(cur, start=2, stop=9, by_sku=True, counts=True)
 - `LH_DBT_JOB` は増分実行ごとの一意なキー。中断後の再実行では同じキーを使う。
 
 対象は既存ブリッジの `/*lh*/` に続く単一の `MERGE INTO ` 文。fetch と LH_DBT_OPERATION の指定は併用不可。実行中は他のモデルや別のStream消費者を動かさない。同一ジョブのSQL変更と未完了ジョブの追越しを拒否する。確定済みの再実行は影響行数0で終了。結果不明の場合は次回同じ操作IDで再開し、確定競合の場合のみ新IDで1回再試行する。dbtプロセス自体の再起動は呼出し側で行う。複数モデルの一括再開、入力のスナップショット固定、任意のdbtマクロには対応しない。
+
+### Recovering a rejected local MERGE
+
+Keep one private SQLite journal per model and execution context. A first-send
+`OBJECT_NOT_FOUND`, `INVALID_PARAMETER_VALUE` or `SYNTAX_ERROR` stops later jobs.
+To correct it, run the same job with the corrected model and set
+`LH_DBT_REPLACE_REJECTED` to the **exact previous compiled statement** for
+that invocation only. Unset it before normal replay. The Python equivalent is
+`apply_merge(cursor, new_sql, path, job, scope, replace_rejected=old_sql)`.
+To abandon that rejected job explicitly, use
+`discard_rejected(cursor, path, job, scope, old_sql)` from `merge_journal`.
+Discard removes its local identity. Avoid reusing the job ID.
+Neither operation clears ambiguous or expired results, including old journals
+without a rejection record. Preserve these for reconciliation.
