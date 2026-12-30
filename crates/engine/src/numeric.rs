@@ -590,7 +590,9 @@ impl ScalarUDFImpl for OffsetAware {
             && types
                 .iter()
                 .any(|t| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8))
-            && types.iter().any(|t| matches!(t, DataType::Decimal128(..)))
+            && types
+                .iter()
+                .any(|t| matches!(t, DataType::Decimal128(..)) || t.is_integer())
         {
             // Reserve NUMBER(18,5) for text, keeping the other operands' integral digits.
             let mut whole = 13i16;
@@ -603,13 +605,17 @@ impl ScalarUDFImpl for OffsetAware {
                         scale = scale.max(*s);
                     }
                     DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {}
+                    DataType::UInt64 => whole = whole.max(20),
+                    t if t.is_integer() => whole = whole.max(19),
                     _ => exact = false,
                 }
             }
             let precision = whole + i16::from(scale);
-            if exact && precision <= 38 {
+            // Keep fractional digits even when the theoretical common range
+            // exceeds 38 digits. Out-of-range values must fail the decimal cast.
+            if exact {
                 return Ok(vec![
-                    DataType::Decimal128(precision as u8, scale);
+                    DataType::Decimal128(precision.min(38) as u8, scale);
                     types.len()
                 ]);
             }
@@ -976,6 +982,48 @@ fn rewrite_with_formats(
                         )?,
                     ));
                     comparison_changed = true;
+                }
+            }
+        }
+        // Preserve BIGINT for integral text constants with integer alternatives.
+        if let Expr::ScalarFunction(f) = &mut e
+            && f.name() == "coalesce"
+        {
+            let types = f
+                .args
+                .iter()
+                .map(|a| a.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            if types.contains(&DataType::Int64)
+                && types.iter().all(|t| {
+                    matches!(
+                        t,
+                        DataType::Int64
+                            | DataType::Null
+                            | DataType::Utf8
+                            | DataType::Utf8View
+                            | DataType::LargeUtf8
+                    )
+                })
+            {
+                // NULLIF can only return its first argument or NULL. Keep
+                // the comparison in its original type and cast its output.
+                for arg in &mut f.args {
+                    let value = match &*arg {
+                        Expr::ScalarFunction(g) if g.name() == "nullif" => g.args.first(),
+                        e => Some(e),
+                    };
+                    if let Some(Expr::Literal(v, _)) = value
+                        && v.try_as_str()
+                            .flatten()
+                            .is_some_and(|s| s.parse::<i64>().is_ok())
+                    {
+                        *arg = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
+                            Box::new(arg.clone()),
+                            DataType::Int64,
+                        ));
+                        comparison_changed = true;
+                    }
                 }
             }
         }

@@ -654,6 +654,12 @@ fn week_extractor(unit: &str) -> Option<&'static str> {
 }
 
 fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()> {
+    if let Expr::Function(f) = expr
+        && matches!(single_name(&f.name).as_deref(), Some("NVL" | "IFNULL"))
+        && simple_list(f).is_some_and(|l| l.args.len() == 2)
+    {
+        set_name(f, "COALESCE")?;
+    }
     if let Expr::Extract {
         field, expr: value, ..
     } = expr

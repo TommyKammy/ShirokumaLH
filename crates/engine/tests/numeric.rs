@@ -870,3 +870,18 @@ async fn dynamic_interval_preserves_time_in_both_orders() {
     }
     assert_eq!(batches[0].column(3).data_type(), &DataType::Date32);
 }
+
+#[tokio::test]
+async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
+    let b=run("SELECT coalesce(s,1) AS simple,coalesce(s,cast(1 as decimal(38,0))) FROM (VALUES ('12.375'),('-0.0625'),(NULL)) AS x(s)").await.unwrap();
+    for a in b[0].columns() {
+        let a = a.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(a.scale(), 5);
+        assert_eq!(
+            a.iter().collect::<Vec<_>>(),
+            [Some(1237500), Some(-6250), Some(100000)]
+        );
+    }
+    assert!(run("SELECT coalesce(cast(NULL as varchar),cast('99999999999999999999999999999999999999' as decimal(38,0)))").await.is_err());
+    assert!(run("SELECT coalesce('invalid',1)").await.is_err());
+}
