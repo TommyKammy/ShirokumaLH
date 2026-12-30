@@ -501,6 +501,8 @@ jobs:
           "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: uv==0.9.28
           uv run --with fastavro==1.14.0 python -B -c 'import fastavro'
           uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'
+      - name: QuickstartのPython依存を事前取得
+        run: bash scripts/quickstart.sh ci-prepare
       - name: 隔離スタック起動・Node統合試験・撤去
         run: bash scripts/ci-stage3-isolated.sh
       - name: Native Quickstart（合成売上・通信断再送）

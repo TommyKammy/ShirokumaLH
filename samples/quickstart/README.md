@@ -4,7 +4,7 @@ Docker上にPostgreSQL、Lakekeeper、SeaweedFSを起動し、ホスト上のRus
 
 ## 初回の準備
 
-macOSまたはLinuxのローカルDocker環境で、Git、make、Bash、curl、OpenSSL、Docker Compose v2.24.4以上（!override対応）、rustup、Node.js 24、pnpm 12.23.0、uvを用意します。RustのリンクにはmacOSのCommand Line ToolsまたはLinuxのビルドツールが必要です。Dockerを起動してください。初回は依存パッケージ、Python 3.11、コンテナイメージの取得とRustビルドがあるため、ネットワークと十分な空き容量が必要です。
+macOSまたはLinuxのローカルDocker環境で、Git、make、Bash、curl、OpenSSL、Docker Compose v2.24.4以上（!override対応）、rustup、Node.js 24、pnpm 12.23.0、uvを用意します。RustのリンクにはmacOSのCommand Line ToolsまたはLinuxのビルドツールが必要です。Dockerを起動し、コンテナから共有可能なホームディレクトリ配下にcloneしてください。起動前に設定ファイルの読取りを検査します。初回は依存パッケージ、Python 3.11、コンテナイメージの取得とRustビルドがあるため、ネットワークと十分な空き容量が必要です。
 
 ```sh
 git clone https://github.com/TommyKammy/ShirokumaLH.git

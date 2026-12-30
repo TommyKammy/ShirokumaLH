@@ -2,13 +2,31 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=target/lh-quickstart
+runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0)
+check_mount() {
+  local src
+  src="$(pwd -P)/deploy/native"
+  docker run --rm --network none --entrypoint sh \
+    --mount "type=bind,src=$src,dst=/check,readonly" \
+    chrislusf/seaweedfs:4.55 -c 'test -s /check/s3.json && test -f /check/s3.json && test -f /check/setup-lakekeeper.sh' || {
+      echo "Docker cannot read $src. Share the checkout directory with your local Docker VM, or clone under your home directory." >&2
+      exit 1
+    }
+}
+if [[ "${1:-}" == clean || "${1:-}" == demo-tlc ]]; then
+  for entry in target "$cache" "$cache/01.parquet"; do
+    [[ ! -L "$entry" ]] || { echo "Refusing symbolic link: $entry" >&2; exit 1; }
+  done
+  read -r expected name <scripts/stage3n_tlc.sha256
+  [[ "$name" == 01.parquet ]] || { echo "Unexpected TLC manifest filename" >&2; exit 1; }
+fi
 case "${1:-}" in
+  ci-prepare)
+    exec "${runner[@]}" python -B -c 'import duckdb, pyarrow' ;;
   clean)
     # No shared project, images, volumes or build artifacts are removed.
-    if [[ -d "$cache" && ! -L "$cache" && ! -L target ]]; then
+    if [[ -d "$cache" ]]; then
       if [[ -f "$cache/01.parquet" ]]; then
-        [[ ! -L "$cache/01.parquet" ]]
-        expected=$(awk 'NR==1 {print $1}' scripts/stage3n_tlc.sha256)
         actual=$(openssl dgst -sha256 "$cache/01.parquet" | awk '{print $NF}')
         [[ "$actual" == "$expected" ]] || { echo "Unrecognized cache file; preserved" >&2; exit 1; }
         rm "$cache/01.parquet"
@@ -22,32 +40,35 @@ case "${1:-}" in
     done
     docker info >/dev/null
     docker compose version
+    if docker compose pull --help | grep -q -- '--policy'; then
+      docker compose -f deploy/native/compose.yaml pull --policy missing
+    else
+      docker compose -f deploy/native/compose.yaml pull
+    fi
+    check_mount
     rustup target add wasm32-unknown-unknown
     pnpm install --frozen-lockfile
     unset CARGO_TARGET_DIR
     cargo build --locked --release -p shirokuma-server
     bash apps/edge/scripts/build-core.sh
     pnpm --dir apps/edge build:node
-    docker compose -f deploy/native/compose.yaml pull --policy missing
     exit 0 ;;
   demo|demo-test|demo-tlc|ci-test) ;;
   *) exit 2 ;;
 esac
 # Do not inherit benchmark modes from a previous development shell.
 for key in ${!LH_@} ${!SHIROKUMA_@}; do unset "$key"; done
-unset CARGO_TARGET_DIR
 if [[ "$1" == ci-test ]]; then
+  runner+=(--offline)
   set -- demo-test  # use the existing debug build on Ubuntu CI
 else
+  unset CARGO_TARGET_DIR
   export LH_RELEASE=1
 fi
 args=(--isolated)
 if [[ "$1" == demo-test ]]; then
   export LH_MERGE_HOLD=1
   args+=(--lost-commit)
-fi
-runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0)
-if [[ "$1" == demo-test ]]; then
   PYTHONPATH=clients/python "${runner[@]}" python -B scripts/test_quickstart.py
 fi
 exec "${runner[@]}" bash scripts/stage3f-native.sh "${args[@]}" --quickstart "$1"

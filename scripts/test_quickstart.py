@@ -39,6 +39,11 @@ class DemoTest(unittest.TestCase):
             other = cache / "keep"
             other.write_text("user")
             cmd = ["bash", str(script), "clean"]
+            sample.symlink_to(other)
+            result = subprocess.run(cmd, capture_output=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"symbolic link", result.stderr)
+            sample.unlink()
             sample.write_text("unrelated")
             self.assertNotEqual(
                 subprocess.run(cmd, capture_output=True, check=False).returncode, 0
