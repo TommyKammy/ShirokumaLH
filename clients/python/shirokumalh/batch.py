@@ -1,5 +1,6 @@
 """Local single-consumer outbox for bounded, independently committed INSERTs."""
 
+import queue
 import re
 import sqlite3
 import time
@@ -127,7 +128,10 @@ class InsertQueue:
                     if exc.code != "COMMIT_CONFLICT" or conflicts:
                         raise
                     conflicts += 1
-                    d.execute("UPDATE events SET op=? WHERE done=0 AND op=?", (_operation(), op))
+                    d.execute(
+                        "UPDATE events SET op=? WHERE done=0 AND op=?",
+                        (_operation(), op),
+                    )
                 else:
                     d.execute("UPDATE events SET done=1 WHERE done=0 AND op=?", (op,))
                     sent += len(values)
@@ -135,3 +139,27 @@ class InsertQueue:
 
     def flush(self):
         return self.poll(force=True)
+
+    def consume(self, source):
+        """Drain queue.Queue of (key, row) until None, including idle deadlines.
+
+        Run on the cursor's owning thread. Input must be replayable until add
+        has persisted it. Exceptions leave the durable batch for the next call.
+        """
+        total = self.poll()
+        while True:
+            oldest = self.db.execute(
+                "SELECT created FROM events WHERE done=0 ORDER BY seq LIMIT 1"
+            ).fetchone()
+            timeout = None
+            if oldest:
+                age = time.time_ns() // 1_000_000 - oldest[0]
+                timeout = max(0, self.wait - age) / 1000 if age >= 0 else 0
+            try:
+                item = source.get(timeout=timeout)
+            except queue.Empty:
+                total += self.poll()
+                continue
+            if item is None:
+                return total + self.flush()
+            total += self.add(*item)

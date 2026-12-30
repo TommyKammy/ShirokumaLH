@@ -78,3 +78,32 @@ def test_transaction_rejected_before_enqueue(tmp_path):
     assert q.flush() == 0
     assert not c.calls
     q.close()
+
+
+def test_idle_consumer(tmp_path, monkeypatch):
+    import queue
+
+    now = 0
+    monkeypatch.setattr("shirokumalh.batch.time.time_ns", lambda: now)
+    c = Cursor()
+    q = InsertQueue(tmp_path / "idle", c, "d.s.t", scope="idle", size=3, wait_ms=100)
+    q.add("a", (1,))
+    now = 40_000_000
+    calls = []
+
+    class Source:
+        def get(self, *, timeout):
+            nonlocal now
+            calls.append(timeout)
+            if len(calls) == 1:
+                now += 60_000_000
+                raise queue.Empty
+            assert len(c.calls) == 1
+            if len(calls) == 2:
+                return "b", (2,)
+            return None
+
+    assert q.consume(Source()) == 2
+    assert calls == [0.06, None, 0.1]
+    assert len(c.calls) == 2
+    q.close()
