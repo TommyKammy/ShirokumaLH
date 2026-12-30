@@ -1063,6 +1063,13 @@ impl ScalarUDFImpl for VariantFn {
                             .map_err(|e| udf_error(&e.message))?
                     };
                     if rows.is_empty() && self.name == "__lh_flatten_outer_rows" {
+                        if !inputs.is_null(i)
+                            && flags.is_valid(i)
+                            && flags.value(i)
+                            && inputs.value(i).len().saturating_add(64) > FLATTEN_MAX_BYTES
+                        {
+                            return Err(udf_error("FLATTEN result exceeds the safe memory limit."));
+                        }
                         // Encoded null denotes SQL NULL, unlike the string "null" for JSON null.
                         builder.values().append_value(
                             serde_json::json!([seq, null, "", null, null]).to_string(),

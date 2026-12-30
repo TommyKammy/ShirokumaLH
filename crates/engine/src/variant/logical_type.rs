@@ -758,7 +758,14 @@ impl<'a> ScopeCastPass<'a> {
                         let semi = is_semi_structured_type(&ty);
                         let scalar = name == "ARRAY_CONSTRUCT_COMPACT"
                             || (name.starts_with("OBJECT_CONSTRUCT") && i % 2 == 1);
-                        if scalar && !semi {
+                        let key = (name.starts_with("OBJECT_CONSTRUCT") && i % 2 == 0)
+                            || (name == "OBJECT_DELETE" && i > 0);
+                        if key && semi {
+                            args.push(make_call(
+                                "__lh_variant_cast_varchar",
+                                std::slice::from_ref(v),
+                            )?);
+                        } else if scalar && !semi {
                             args.push(make_call("TO_JSON", std::slice::from_ref(v))?);
                         } else {
                             if (name == "ARRAY_CAT"
@@ -1107,7 +1114,7 @@ impl<'a> ScopeCastPass<'a> {
                         }
                         return ("UNKNOWN".into(), true);
                     }
-                    if name.as_str() == "IFF" {
+                    if matches!(name.as_str(), "IFF" | "NVL2") {
                         if let FunctionArguments::List(list) = &f.args
                             && let [_, when_true, when_false] = list.args.as_slice()
                             && let Some(when_true) = unnamed_function_arg(when_true)
