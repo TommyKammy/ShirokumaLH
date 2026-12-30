@@ -859,3 +859,19 @@ async fn internal_mask_aliases_do_not_collide_with_real_columns() {
     assert_eq!(strings(&b, 0), vec![Some("***".into())]);
     assert_eq!(strings(&b, 1), vec![Some("real".into())]);
 }
+
+#[tokio::test]
+async fn analyze_reports_compute_for_visible_operators() {
+    let ctx = ctx_for(owner(), true, vec![]).await;
+    let text = explain_lines(
+        &ctx,
+        "SELECT ID, COUNT(*) FROM SALES.CORE.ORDERS GROUP BY ID",
+        true,
+    )
+    .await
+    .join("\n");
+    assert!(
+        text.contains("output_rows=") && text.contains("elapsed_compute_ns="),
+        "{text}"
+    );
+}
