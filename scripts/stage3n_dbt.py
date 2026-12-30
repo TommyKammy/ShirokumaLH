@@ -116,6 +116,13 @@ def run(port, phase, path):
             r.execute("USE WAREHOUSE cw")
             r.execute("USE SCHEMA cd.s")
 
+            def reserved(expected):
+                state = r.execute(
+                    "SELECT SHIROKUMA$STREAM_IS_RESERVED('cd.s.changes') AS busy"
+                ).fetchone()
+                assert state == (expected,), state
+                print("RESERVED", expected, flush=True)
+
             def check(value, pending):
                 assert r.execute("SELECT id,amount FROM monthly").fetchall() == [
                     (1, value)
@@ -141,6 +148,7 @@ def run(port, phase, path):
                 print("PRE-REPLAY PENDING", pending, flush=True)
                 assert pending == 1, "expected a visible reserved interval"
                 check(10 if before else 12, pending)
+                reserved(True)
                 for stmt in (
                     "INSERT INTO competing SELECT id,amount FROM changes",
                     SQL.replace("monthly", "competing"),
@@ -156,6 +164,8 @@ def run(port, phase, path):
                 check(10 if before else 12, pending)
             merge(port, project, op)
             check(12, 0)
+            if os.getenv("LH_N4_JOB"):
+                reserved(False)
             r.execute("INSERT INTO items VALUES(1,3)")
             merge(port, project, op)
             check(12, 1)

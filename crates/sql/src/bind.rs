@@ -1964,12 +1964,18 @@ impl VisitorMut for Rewriter<'_, '_> {
                 };
                 return ControlFlow::Continue(());
             }
-            if normalize_name(&f.name).is_some_and(|p| p == ["SYSTEM$STREAM_HAS_DATA"]) {
+            if let Some(parts) = normalize_name(&f.name)
+                && let [name] = parts.as_slice()
+                && matches!(
+                    name.as_str(),
+                    "SYSTEM$STREAM_HAS_DATA" | "SHIROKUMA$STREAM_IS_RESERVED"
+                )
+            {
                 self.binder.cache_unsupported.set(true);
                 if self.policy_body || self.depth > 0 {
                     return ControlFlow::Break(Error::new(
                         ErrorCode::FeatureNotSupported,
-                        "SYSTEM$STREAM_HAS_DATA is only supported directly in queries.",
+                        "Stream inspection is only supported directly in queries.",
                     ));
                 }
                 let raw = match &f.args {
@@ -1982,14 +1988,14 @@ impl VisitorMut for Rewriter<'_, '_> {
                                 _ => {
                                     return ControlFlow::Break(Error::new(
                                         ErrorCode::InvalidParameterValue,
-                                        "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                                        "Stream inspection expects a stream name string.",
                                     ));
                                 }
                             },
                             _ => {
                                 return ControlFlow::Break(Error::new(
                                     ErrorCode::InvalidParameterValue,
-                                    "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                                    "Stream inspection expects a stream name string.",
                                 ));
                             }
                         }
@@ -1997,7 +2003,7 @@ impl VisitorMut for Rewriter<'_, '_> {
                     _ => {
                         return ControlFlow::Break(Error::new(
                             ErrorCode::InvalidParameterValue,
-                            "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                            "Stream inspection expects a stream name string.",
                         ));
                     }
                 };
@@ -2029,6 +2035,24 @@ impl VisitorMut for Rewriter<'_, '_> {
                     )
                 {
                     return ControlFlow::Break(e);
+                }
+                if name == "SHIROKUMA$STREAM_IS_RESERVED" {
+                    if f.over.is_some()
+                        || f.filter.is_some()
+                        || !f.within_group.is_empty()
+                        || f.null_treatment.is_some()
+                        || !matches!(&f.args, sqlparser::ast::FunctionArguments::List(args)
+                            if args.duplicate_treatment.is_none() && args.clauses.is_empty())
+                    {
+                        return ControlFlow::Break(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "Stream reservation inspection expects one unmodified argument.",
+                        ));
+                    }
+                    // Bound at statement start. Never register a consuming stream input.
+                    let reserved = self.binder.catalog.stream_reservation(id).is_some();
+                    *e = Expr::value(sqlparser::ast::Value::Boolean(reserved));
+                    return ControlFlow::Continue(());
                 }
                 let canonical = match self.binder.canonical(id) {
                     Ok((name, _)) => name,
