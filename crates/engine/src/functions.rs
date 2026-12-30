@@ -39,6 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use crate::error::{EngineError, ErrorCode, Result};
 
 mod compatibility;
+pub(crate) use compatibility::decimal as parse_fixed_text;
 
 mod discrete;
 

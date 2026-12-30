@@ -882,6 +882,52 @@ async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
             [Some(1237500), Some(-6250), Some(100000)]
         );
     }
-    assert!(run("SELECT coalesce(cast(NULL as varchar),cast('99999999999999999999999999999999999999' as decimal(38,0)))").await.is_err());
-    assert!(run("SELECT coalesce('invalid',1)").await.is_err());
+    assert_eq!(b[0].column(0).data_type(), &DataType::Decimal128(24, 5));
+    assert_eq!(b[0].column(1).data_type(), &DataType::Decimal128(38, 5));
+    for text in ["invalid", "", "-", "+", " . "] {
+        let err = run(&format!("SELECT coalesce('{text}',1)"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValueForType, "{err}");
+    }
+    for text in [
+        "1000000000000000000000000000000000.0",
+        "3618502788666131106986593281521497120414687020801267626233049500247285301248.000000",
+    ] {
+        let err = run(&format!(
+            "SELECT coalesce('{text}',cast(1 as decimal(38,0)))"
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    }
+    let max =
+        run("SELECT coalesce('999999999999999999999999999999999.99999',cast(1 as decimal(38,0)))")
+            .await
+            .unwrap();
+    assert_eq!(
+        max[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        10i128.pow(38) - 1
+    );
+    for text in ["9223372036854775808", "-9223372036854775809"] {
+        assert!(run(&format!("SELECT coalesce('{text}',1)")).await.is_err());
+    }
+    for n in [i64::MAX, i64::MIN] {
+        let b = run(&format!("SELECT coalesce('{n}',1)")).await.unwrap();
+        assert_eq!(
+            b[0].column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            n
+        );
+    }
+    let err=run("SELECT coalesce(cast(NULL as varchar),cast('99999999999999999999999999999999999999' as decimal(38,0)))").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
 }

@@ -159,7 +159,7 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
 
 // Convert the significand directly into a scaled integer. No floating-point
 // intermediate, including when rounding carries into a new integer digit.
-fn decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
+pub(crate) fn decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
     let text = text.trim();
     let negative = text.starts_with('-');
     let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);

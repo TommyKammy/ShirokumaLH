@@ -938,8 +938,54 @@ fn align_branches(
     Ok(changed)
 }
 
-fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    rewrite_with_formats(expr, schema, &Default::default())
+// Use the same checked significand parser as TO_DECIMAL. Arrow string
+// casts can accept an empty mantissa or wrap before the precision check.
+fn checked_text(expr: Expr, source: DataType, p: u8, s: i8) -> Expr {
+    let udf = datafusion::logical_expr::create_udf(
+        &format!("__lh_numeric_text_{p}_{s}"),
+        vec![source],
+        DataType::Decimal128(p, s),
+        Volatility::Immutable,
+        Arc::new(move |args| {
+            use datafusion::arrow::array::{Array, Decimal128Array};
+            let scalar = matches!(args[0], ColumnarValue::Scalar(_));
+            let input = args[0].cast_to(&DataType::Utf8, None)?;
+            let arrays = ColumnarValue::values_to_arrays(&[input])?;
+            let mut out = Decimal128Array::builder(arrays[0].len());
+            use datafusion::arrow::array::AsArray;
+            for text in arrays[0].as_string::<i32>().iter() {
+                let Some(text) = text else {
+                    out.append_null();
+                    continue;
+                };
+                let value = crate::functions::parse_fixed_text(text, p, s).ok_or_else(|| {
+                    let t = text.trim();
+                    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
+                    let (mantissa, exponent) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
+                    let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+                    if (!a.is_empty() || !b.is_empty())
+                        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                        && exponent.parse::<i32>().is_ok()
+                    {
+                        DataFusionError::Execution("Decimal overflow".into())
+                    } else {
+                        datafusion::arrow::error::ArrowError::CastError(
+                            "Invalid numeric text".into(),
+                        )
+                        .into()
+                    }
+                })?;
+                out.append_value(value);
+            }
+            let a = out.finish().with_precision_and_scale(p, s)?;
+            if scalar {
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&a, 0)?))
+            } else {
+                Ok(ColumnarValue::Array(Arc::new(a)))
+            }
+        }),
+    );
+    udf.call(vec![expr])
 }
 
 fn rewrite_with_formats(
@@ -1021,9 +1067,10 @@ fn rewrite_with_formats(
                         e => Some(e),
                     };
                     if let Some(Expr::Literal(v, _)) = value
-                        && v.try_as_str()
-                            .flatten()
-                            .is_some_and(|s| s.parse::<i64>().is_ok())
+                        && v.try_as_str().flatten().is_some_and(|s| {
+                            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                        })
                     {
                         *arg = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
                             Box::new(arg.clone()),
@@ -1032,6 +1079,31 @@ fn rewrite_with_formats(
                         comparison_changed = true;
                     }
                 }
+            }
+        }
+        // MERGE lowers COALESCE to CASE before the normal plan coercion pass.
+        if let Expr::ScalarFunction(f) = &mut e
+            && f.name() == "coalesce"
+        {
+            let types = f
+                .args
+                .iter()
+                .map(|a| a.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            if types
+                .iter()
+                .any(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View))
+                && let Some(DataType::Decimal128(p, s)) =
+                    f.func.inner().coerce_types(&types)?.first().cloned()
+            {
+                for (arg, t) in f.args.iter_mut().zip(types) {
+                    if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+                        *arg = checked_text(arg.clone(), t, p, s);
+                    } else if t != DataType::Decimal128(p, s) {
+                        *arg = cast(arg.clone(), DataType::Decimal128(p, s));
+                    }
+                }
+                comparison_changed = true;
             }
         }
         let changed = match &mut e {
@@ -1325,8 +1397,12 @@ fn rewrite_with_formats(
 /// Apply the integer overflow and division rules to a standalone expression
 /// that is not part of a full LogicalPlan (MERGE evaluates assignments as
 /// physical expressions directly).
-pub(crate) fn rewrite_expr(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    Ok(rewrite_division(expr, schema)?.data)
+pub(crate) fn rewrite_expr(
+    expr: Expr,
+    schema: &DFSchema,
+    formats: &std::collections::BTreeMap<String, String>,
+) -> Result<Expr> {
+    Ok(rewrite_with_formats(expr, schema, formats)?.data)
 }
 
 // DataFusion accepts one DISTINCT key. Make a typed tuple, with a null
@@ -2255,7 +2331,7 @@ impl ExprPlanner for WideProduct {
                 Box::new(expr.right),
             ));
             return Ok(PlannerResult::Planned(
-                rewrite_division(binary, schema)?.data,
+                rewrite_with_formats(binary, schema, &Default::default())?.data,
             ));
         }
         Ok(PlannerResult::Original(expr))

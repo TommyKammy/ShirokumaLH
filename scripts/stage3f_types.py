@@ -430,6 +430,19 @@ def run(port, work):
         assert [r[0].isoformat() for r in wall] == [
             "2024-01-15T12:00:00-05:00", "2024-07-15T12:00:00-04:00"
         ], wall
+        cur.execute("CREATE TABLE k17_target(id BIGINT, amount NUMBER(26,5), z TIMESTAMP_TZ)")
+        cur.execute("CREATE TABLE k17_source(id BIGINT, raw_amount VARCHAR, wall TIMESTAMP_NTZ)")
+        cur.execute("INSERT INTO k17_target VALUES (1,NULL,NULL),(2,NULL,NULL)")
+        cur.execute("""INSERT INTO k17_source VALUES
+            (1,'12.375','2024-01-15 12:00:00'),(2,NULL,'2024-07-15 12:00:00')""")
+        cur.execute("""MERGE INTO k17_target t USING k17_source s ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET amount=COALESCE(s.raw_amount,1)+1,
+            z=COALESCE(t.z,s.wall)""")
+        merged = cur.execute("SELECT amount,z FROM k17_target ORDER BY id").fetchall()
+        assert [(n,z.isoformat()) for n,z in merged] == [
+            (Decimal("13.375"),"2024-01-15T12:00:00-05:00"),
+            (Decimal(2),"2024-07-15T12:00:00-04:00"),
+        ], merged
         zones(cur.execute(ZONES).fetchone())
         cur.execute(
             "MERGE INTO saved_times t USING raw_times s ON t.id=s.id WHEN MATCHED THEN UPDATE SET event_at=TO_TIMESTAMP_TZ(s.raw_ts)"

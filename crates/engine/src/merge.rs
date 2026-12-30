@@ -71,6 +71,7 @@ fn arm(
     base: &SchemaRef,
     alias: &str,
     action: &MergeAction,
+    formats: &std::collections::BTreeMap<String, String>,
 ) -> Result<Arm> {
     let mut columns = vec![];
     let mut values: Vec<&Expr> = vec![];
@@ -130,7 +131,7 @@ fn arm(
                 crate::functions::preserve_offset(&mut value)?;
             }
             let expr = df.parse_sql_expr(&value.to_string())?;
-            let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
+            let expr = crate::numeric::rewrite_expr(expr, df.schema(), formats)?;
             // Standalone physical expressions skip the SELECT optimizer.
             // DataFusion's COALESCE requires lowering to CASE. Do only this
             // rewrite, without evaluating constants in unreachable arms.
@@ -308,7 +309,16 @@ pub(super) fn prepare<'a>(
         let mut arms = m
             .clauses
             .iter()
-            .map(|c| arm(&ctx, &df, &base, &alias, &c.action))
+            .map(|c| {
+                arm(
+                    &ctx,
+                    &df,
+                    &base,
+                    &alias,
+                    &c.action,
+                    &resolved.security.formats,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut modified = std::collections::BTreeSet::new();
         for arm in &arms {
@@ -554,7 +564,7 @@ mod tests {
         .unwrap();
         let df = ctx.sql("SELECT N FROM T").await.unwrap();
         let expr = df.parse_sql_expr("N + 1").unwrap();
-        let expr = crate::numeric::rewrite_expr(expr, df.schema()).unwrap();
+        let expr = crate::numeric::rewrite_expr(expr, df.schema(), &Default::default()).unwrap();
         let text = expr.to_string();
         assert!(text.contains("shirokuma_checked_add"), "{text}");
         let physical = ctx.state().create_physical_expr(expr, df.schema()).unwrap();
