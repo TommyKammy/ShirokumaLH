@@ -91,13 +91,17 @@ def run(port, token, cur, db, wh, local_api, directory):
         (12,1,2,DATE '2024-02-01','Food','CANCEL',0.02),
         (13,2,2,DATE '2024-01-01','Books','SALE',3.45)""")
     invoke("preflight", "test", 0, 3)
+
     def drain(expected):
         start = time.perf_counter()
         cur.execute("""INSERT INTO event_files SELECT event_id,customer_id,seq,sold_month,
             category,kind,amount FROM event_delta""")
-        timings[f"drain_{expected}"] = round(time.perf_counter()-start,3)
+        timings.setdefault(f"drain_{expected}", []).append(
+            round(time.perf_counter() - start, 3)
+        )
         assert cur.execute("SELECT COUNT(*) FROM event_delta").fetchone() == (0,)
         assert cur.execute("SELECT COUNT(*) FROM event_files").fetchone() == (expected,)
+
     drain(3)
     from stage3f_mart import read_token, saved_chart
     from stage3f_readers import readers
@@ -130,13 +134,21 @@ def run(port, token, cur, db, wh, local_api, directory):
     history("silver")
     incremental = verify(new)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (3,)
+    buffered = cur.execute("SELECT * FROM event_files ORDER BY event_id").fetchall()
+    drain(3)
+    assert (
+        cur.execute("SELECT * FROM event_files ORDER BY event_id").fetchall()
+        == buffered
+    )
     invoke("retry", "run", 1, 2, files=True)
     assert cur.execute("SELECT COUNT(*) FROM event_delta").fetchone() == (0,)
     verify(new)
     invoke("uncached_retry", "run", 1, 2)
     verify(new)
-    cur.execute("INSERT INTO sale_events VALUES (11,1,3,DATE '2025-12-01','Home','RETURN',0.10)")
-    invoke("preflight_retry","test",0,3)
+    cur.execute(
+        "INSERT INTO sale_events VALUES (11,1,3,DATE '2025-12-01','Home','RETURN',0.10)"
+    )
+    invoke("preflight_retry", "test", 0, 3)
     drain(4)
     invoke("duplicate", "run", 2, 3, files=True)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (0,)

@@ -120,8 +120,11 @@ with (
             assert a.execute("SELECT v FROM aa WHERE id=1").fetchone() == (expected,)
             op = a.transaction_id
             a.commit()
-            a.execute("COMMIT", operation_id=op)
             assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (expected,)
+            b.execute(f"UPDATE aa SET v={guard} WHERE id=1")
+            a.execute("COMMIT", operation_id=op)
+            assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (guard,)
+            b.execute("UPDATE aa SET v=10 WHERE id=1")
         a.execute("UPDATE aa SET v=10 WHERE id=1")
         a.execute("CREATE TABLE orders (code VARCHAR, placed DATE, v BIGINT)")
         a.execute("INSERT INTO orders VALUES ('A',DATE '2025-01-01',10),('B',DATE '2024-12-01',20),(NULL,NULL,30)")
