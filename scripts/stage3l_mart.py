@@ -12,12 +12,13 @@ from stage3f_restart import admin_token
 
 MODEL = """{{ config(materialized='stream_month') }}
 {% if var('delta') %}
-SELECT k.period,k.sku,COUNT(o.id) AS lines,SUM(o.cents) AS net
-FROM (SELECT DISTINCT period,sku FROM GD.S.changes) k
-LEFT JOIN GD.S.raw_orders o ON (k.period=o.period OR (k.period IS NULL AND o.period IS NULL)) AND k.sku=o.sku
-GROUP BY k.period,k.sku
+SELECT period,sku, CAST(SUM(signum) AS BIGINT) AS lines,
+ CAST(SUM(CASE WHEN cents IS NULL THEN 0 ELSE signum END) AS BIGINT) AS priced,
+ SUM(CASE WHEN signum=1 THEN CAST(cents AS NUMBER(38,0)) ELSE -CAST(cents AS NUMBER(38,0)) END) AS net
+FROM (SELECT period,sku,cents,CASE WHEN METADATA$ACTION='INSERT' THEN 1 ELSE -1 END AS signum FROM GD.S.changes) d
+GROUP BY period,sku
 {% else %}
-SELECT period,sku,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.raw_orders GROUP BY period,sku
+SELECT period,sku,COUNT(*) AS lines,COUNT(cents) AS priced,SUM(cents) AS net FROM GD.S.raw_orders GROUP BY period,sku
 {% endif %}"""
 
 MACRO = """{% materialization stream_month, adapter='duckdb' %}
@@ -25,9 +26,10 @@ MACRO = """{% materialization stream_month, adapter='duckdb' %}
 {% if var('delta') %}
 MERGE INTO GD.S.ledger t USING ({{ sql }}) s
 ON (t.period=s.period OR (t.period IS NULL AND s.period IS NULL)) AND t.sku=s.sku
-WHEN MATCHED AND s.lines=0 THEN DELETE
-WHEN MATCHED THEN UPDATE SET lines=s.lines, net=s.net
-WHEN NOT MATCHED AND s.lines>0 THEN INSERT (period,sku,lines,net) VALUES(s.period,s.sku,s.lines,s.net)
+WHEN MATCHED AND t.lines+s.lines=0 THEN DELETE
+WHEN MATCHED THEN UPDATE SET lines=t.lines+s.lines,priced=t.priced+s.priced,
+ net=CASE WHEN t.priced+s.priced=0 THEN NULL ELSE COALESCE(t.net,0)+COALESCE(s.net,0) END
+WHEN NOT MATCHED AND s.lines>0 THEN INSERT (period,sku,lines,priced,net) VALUES(s.period,s.sku,s.lines,s.priced,s.net)
 {% else %}
 CREATE TABLE GD.S.{{ var('dest') }} AS {{ sql }}
 {% endif %}
@@ -129,11 +131,11 @@ def run(port, work):
             )
             assert result.success and len(result.result.results) == 1, result.exception
             rows = c.execute(
-                f"SELECT period,sku,lines,net FROM {dest} ORDER BY period,sku"
+                f"SELECT period,sku,lines,net,priced FROM {dest} ORDER BY period,sku"
             ).fetchall()
             assert (
                 len(rows) == len(expected)
-                and {(a, b): (q, v) for a, b, q, v in rows} == expected
+                and {(a, b): (q, v) for a, b, q, v, _ in rows} == expected
             ), rows[:3]
             print(
                 "CHECK",
@@ -184,6 +186,20 @@ def run(port, work):
         c.execute("UPDATE raw_orders SET cents=-100 WHERE id=0")
         expected[0, 0] = (size // 5, -200)
         verify("rebuilt2")
+        if os.getenv("LH_DELTA_COST"):
+            for count in dict.fromkeys((1, size // 10, size)):
+                c.execute(
+                    f"UPDATE raw_orders SET cents=cents+1 WHERE id>={4 * size} AND id<{4 * size + count}"
+                )
+                for sku in range(10):
+                    q, v = expected[4, sku]
+                    expected[4, sku] = (q, v + (count + 9 - sku) // 10)
+                start = time.monotonic()
+                assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (
+                    2 * count,
+                )
+                print("DIFF", count, time.monotonic() - start, flush=True)
+                verify(f"full_{count}")
         task(c)
         print("MATCH", n, flush=True)
 

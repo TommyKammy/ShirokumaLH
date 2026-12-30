@@ -301,8 +301,10 @@ if [[ "${1:-}" == --3k-json ]]; then
 fi
 if [[ "${1:-}" == --3l-mart ]]; then
   [[ -n "$project" ]] || exit 2
-  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work"
-  exit 0
+  result=0
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work" || result=$?
+  grep -E '^(stream rows=|merge_join us=)' "$work/engine.log" || true
+  exit "$result"
 fi
 if [[ "${1:-}" == --type-contract ]]; then
   [[ -n "$project" ]] || exit 2
