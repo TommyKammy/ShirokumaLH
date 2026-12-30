@@ -20,13 +20,56 @@ pub(crate) fn optimize(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan
         .transform_up(|node| {
             if let LogicalPlan::Aggregate(a) = &node
-                && let Some(replacement) = split(a)
+                && let Some(replacement) = split(a).or_else(|| compact_group(a))
             {
                 return Ok(Transformed::yes(replacement));
             }
             Ok(Transformed::no(node))
         })?
         .data)
+}
+
+// A signed remainder has magnitude strictly smaller than its divisor.
+// Narrow only the hash key, then restore the original group field before
+// parent expressions see it. Keep aggregate arguments untouched.
+fn compact_group(a: &Aggregate) -> Option<LogicalPlan> {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    let [e] = a.group_expr.as_slice() else {
+        return None;
+    };
+    let Expr::BinaryExpr(b) = e else {
+        return None;
+    };
+    if b.op != Operator::Modulo || a.schema.field(0).data_type() != &DataType::Int64 {
+        return None;
+    }
+    let Expr::Literal(ScalarValue::Int64(Some(divisor)), _) = b.right.as_ref() else {
+        return None;
+    };
+    if !(1..=i32::MAX as u64 + 1).contains(&divisor.unsigned_abs()) {
+        return None;
+    }
+    let key = cast(e.clone(), DataType::Int32).alias("__lh_compact_key");
+    let inner = Aggregate::try_new(a.input.clone(), vec![key], a.aggr_expr.clone()).ok()?;
+    if inner.schema.fields().len() != a.schema.fields().len() {
+        return None;
+    }
+    let mut fields = inner
+        .schema
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect::<Vec<_>>();
+    fields[0] = cast(fields[0].clone(), DataType::Int64).alias(a.schema.field(0).name());
+    Some(LogicalPlan::Projection(
+        Projection::try_new_with_schema(
+            fields,
+            Arc::new(LogicalPlan::Aggregate(inner)),
+            a.schema.clone(),
+        )
+        .ok()?,
+    ))
 }
 
 // A literal arm alone does not imply skew (e.g. WHEN id<0 THEN 0 ELSE id).
@@ -289,6 +332,33 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
 mod tests {
     use super::*;
     use datafusion::arrow::util::display::array_value_to_string;
+    #[tokio::test]
+    async fn bounded_remainder_group_preserves_signed_values() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for (divisor, compact) in [(2147483648_i64, true), (2147483649, false)] {
+            let df=ctx.sql(&format!("SELECT v%{divisor} AS k,COUNT(*) FROM (VALUES (-2147483647),(2147483647),(NULL),(-2147483647)) t(v) GROUP BY v%{divisor} ORDER BY k NULLS LAST")).await.unwrap();
+            let plan = df.clone().into_optimized_plan().unwrap();
+            let optimized = optimize(plan.clone()).unwrap();
+            assert_eq!(
+                optimized
+                    .display_indent()
+                    .to_string()
+                    .contains("__lh_compact_key"),
+                compact,
+                "{}",
+                plan.display_indent()
+            );
+            let batches = df.collect().await.unwrap();
+            assert_eq!(batches[0].schema().fields(), plan.schema().fields());
+            let values: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    (0..b.num_rows()).map(|i| array_value_to_string(b.column(0), i).unwrap())
+                })
+                .collect();
+            assert_eq!(values, ["-2147483647", "2147483647", ""]);
+        }
+    }
     #[tokio::test]
     async fn skew_count() {
         let ctx = crate::engine::session(&[]).unwrap();
