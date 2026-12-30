@@ -3618,6 +3618,10 @@ fn stream_binding_permissions_and_reads() {
     assert!(req.sql.contains("\"SALES\".\"RAW\".\"S_ORDERS\""));
 
     let sid = ObjectId(u128::from_str_radix(&stream.stream_id, 16).unwrap());
+    assert_eq!(
+        fx.err("SELECT SHIROKUMA$STREAM_IS_RESERVED(1)('s_orders')"),
+        ErrorCode::SyntaxError
+    );
     let op = OperationId(9123);
     for expected in ["FALSE", "TRUE", "FALSE"] {
         if expected == "TRUE" {
@@ -3626,7 +3630,15 @@ fn stream_binding_permissions_and_reads() {
         let state = fx.request("SELECT SHIROKUMA$STREAM_IS_RESERVED('s_orders') AS busy");
         assert!(state.streams.is_empty());
         assert!(!state.result_cache.unwrap().eligible);
-        assert!(state.sql.to_uppercase().contains(expected), "{}", state.sql);
+        assert!(
+            state
+                .sql
+                .to_uppercase()
+                .replace('"', "")
+                .contains(&format!("{expected} AS BUSY")),
+            "{}",
+            state.sql
+        );
         if expected == "TRUE" {
             fx.cat.release_stream_reservation(sid, op).unwrap();
         }
