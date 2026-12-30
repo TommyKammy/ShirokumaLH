@@ -529,7 +529,13 @@ impl Engine {
     pub(crate) fn pin_loaded(table: Table, binding: &Binding) -> Result<PinnedTable> {
         let current_schema = table.metadata().current_schema().clone();
         let mut pinned = if let Some(read) = &binding.history {
-            crate::time_travel::pin(table, read)?
+            // AT/BEFORE selects the data version. The SQL binding supplies
+            // the published projection, which may lag physical ALTERs.
+            let mut version = crate::time_travel::historical_version(&table, read)?;
+            if let Some(published) = binding.schema_id {
+                version.schema_id = published;
+            }
+            PinnedTable::reopen(table, &version)?
         } else if let Some(version) = &binding.frozen {
             PinnedTable::reopen(table, version)?
         } else {

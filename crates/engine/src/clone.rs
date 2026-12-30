@@ -1029,7 +1029,7 @@ impl Engine {
             return Err(stale_clone());
         }
         let version = match &table.history {
-            Some(read) => crate::time_travel::pin(source.clone(), read)?.version(),
+            Some(read) => crate::time_travel::historical_version(&source, read)?,
             None => crate::PinnedTable::pin(source.clone(), None, None)?.version(),
         };
         let plan = ClonePlan {
