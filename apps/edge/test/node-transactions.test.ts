@@ -249,7 +249,7 @@ it("allows a write-only destination to retain deferred execution", async () => {
     async sql => sql.includes("FROM T") ? denied : new Response(new Uint8Array(bytes)))).rejects.toBe(denied);
 });
 
-it.each([[1024, 1], [1025, 2]])("limits nearby guarded updates at ID %i", async (id, expected) => {
+it.each([[2, 2], [1024, 2], [1025, 2]])("defers guarded file overlap checks to the engine at ID %i", async (id, expected) => {
   const db = new DatabaseSync(":memory:");
   try {
     const dispatch = transactions(db);

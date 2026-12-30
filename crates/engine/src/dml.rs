@@ -412,10 +412,10 @@ impl TableProvider for RawFiles {
             return Err(DataFusionError::Plan("Skip speculative rewrite".into()));
         }
         if let Some(recent) = &self.recent
-            && selected.len() <= 2
             && !recent.admit(
                 &selected
                     .iter()
+                    .take(33)
                     .map(|p| p.task.data_file_path())
                     .collect::<Vec<_>>(),
                 self.preview,

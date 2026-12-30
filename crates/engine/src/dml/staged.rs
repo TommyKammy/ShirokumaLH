@@ -22,22 +22,43 @@ pub(crate) struct Cache(Mutex<VecDeque<Entry>>, pub(crate) Recent);
 // Bounded, advisory only. A recent rewrite of an immutable path makes
 // speculative encoding likely to be discarded at lease acquisition.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Recent(Arc<Mutex<VecDeque<(String, Instant)>>>);
+pub(crate) struct Recent(Arc<Mutex<Footprint>>);
+
+#[derive(Debug, Default)]
+struct Footprint {
+    files: VecDeque<(String, Instant)>,
+    broad: Option<Instant>,
+}
 
 impl Recent {
     pub(super) fn admit(&self, paths: &[&str], preview: bool) -> bool {
         let Ok(mut q) = self.0.lock() else {
             return !preview;
         };
-        q.retain(|(_, t)| t.elapsed() < Duration::from_secs(2));
-        if preview && q.iter().any(|(path, _)| paths.contains(&path.as_str())) {
-            return false;
+        let window = Duration::from_secs(2);
+        q.files.retain(|(_, t)| t.elapsed() < window);
+        if preview {
+            return !paths.is_empty()
+                && !q.broad.is_some_and(|t| t.elapsed() < window)
+                && !q
+                    .files
+                    .iter()
+                    .any(|(path, _)| paths.contains(&path.as_str()));
         }
-        for path in paths.iter().take(16) {
-            if q.len() >= 32 {
-                q.pop_front();
+        // Never use a truncated set as proof of disjointness. This only
+        // gates speculation; actual writes always revalidate their inputs.
+        let now = Instant::now();
+        if paths.len() > 32 {
+            q.broad = Some(now);
+            return true;
+        }
+        for path in paths {
+            q.files.retain(|(p, _)| p != path);
+            if q.files.len() >= 32 {
+                q.broad = Some(now);
+                q.files.pop_front();
             }
-            q.push_back((path.to_string(), Instant::now()));
+            q.files.push_back((path.to_string(), now));
         }
         true
     }
@@ -50,6 +71,12 @@ fn hot_file_suppresses_preview_only() {
     assert!(!recent.admit(&["file2", "file1"], true));
     assert!(recent.admit(&["file1"], false));
     assert!(recent.admit(&["file2"], true));
+    assert!(recent.admit(&["file2", "file3", "file4"], false));
+    assert!(!recent.admit(&["file4"], true));
+    assert!(recent.admit(&["file5"], true));
+    assert!(recent.admit(&["wide"; 33], false));
+    assert!(!recent.admit(&["file5"], true));
+    assert!(recent.admit(&["file5"], false));
 }
 
 struct Entry {
