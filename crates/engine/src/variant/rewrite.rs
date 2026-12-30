@@ -89,7 +89,19 @@ fn is_variant_function(name: &ObjectName) -> bool {
         };
         matches!(
             name.as_str(),
-            "PARSE_JSON"
+            "OBJECT_CONSTRUCT"
+                | "__LH_OBJECT_CONSTRUCT"
+                | "OBJECT_CONSTRUCT_KEEP_NULL"
+                | "__LH_OBJECT_CONSTRUCT_KEEP_NULL"
+                | "STRIP_NULL_VALUE"
+                | "__LH_STRIP_NULL_VALUE"
+                | "OBJECT_DELETE"
+                | "__LH_OBJECT_DELETE"
+                | "ARRAY_CONSTRUCT_COMPACT"
+                | "__LH_ARRAY_CONSTRUCT_COMPACT"
+                | "ARRAY_CAT"
+                | "__LH_ARRAY_CAT"
+                | "PARSE_JSON"
                 | "TRY_PARSE_JSON"
                 | "SPLIT"
                 | "__LH_SPLIT"

@@ -720,6 +720,75 @@ impl<'a> ScopeCastPass<'a> {
                     && let [name] = parts.as_slice()
                     && matches!(
                         name.as_str(),
+                        "OBJECT_CONSTRUCT"
+                            | "OBJECT_CONSTRUCT_KEEP_NULL"
+                            | "ARRAY_CONSTRUCT_COMPACT"
+                            | "OBJECT_DELETE"
+                            | "ARRAY_CAT"
+                            | "STRIP_NULL_VALUE"
+                    )
+                {
+                    let FunctionArguments::List(list) = &f.args else {
+                        return Err(EngineError::syntax("Expected function arguments"));
+                    };
+                    if list.duplicate_treatment.is_some()
+                        || !list.clauses.is_empty()
+                        || f.over.is_some()
+                        || f.filter.is_some()
+                    {
+                        return Err(EngineError::syntax("Unexpected function modifier"));
+                    }
+                    let n = list.args.len();
+                    let valid = match name.as_str() {
+                        "ARRAY_CAT" => n == 2,
+                        "OBJECT_DELETE" => n >= 2,
+                        "STRIP_NULL_VALUE" => n == 1,
+                        "ARRAY_CONSTRUCT_COMPACT" => true,
+                        _ => n.is_multiple_of(2),
+                    };
+                    if !valid {
+                        return Err(EngineError::syntax(format!("Invalid arguments for {name}")));
+                    }
+                    let mut args = vec![];
+                    for (i, a) in list.args.iter().enumerate() {
+                        let v = unnamed_function_arg(a).ok_or_else(|| {
+                            EngineError::unsupported("Expected positional expressions")
+                        })?;
+                        let ty = self.expr_type(v).0;
+                        let semi = is_semi_structured_type(&ty);
+                        let scalar = name == "ARRAY_CONSTRUCT_COMPACT"
+                            || (name.starts_with("OBJECT_CONSTRUCT") && i % 2 == 1);
+                        if scalar && !semi {
+                            args.push(make_call("TO_JSON", std::slice::from_ref(v))?);
+                        } else {
+                            if (name == "ARRAY_CAT"
+                                || name == "STRIP_NULL_VALUE"
+                                || (name == "OBJECT_DELETE" && i == 0))
+                                && !semi
+                                && ty != "NULL"
+                            {
+                                return Err(EngineError::new(
+                                    crate::error::ErrorCode::InvalidValueForType,
+                                    format!("{name} expects semi-structured input"),
+                                ));
+                            }
+                            args.push(v.clone());
+                        }
+                    }
+                    if args.is_empty() {
+                        let null = Expr::Value(ast::Value::Null.into());
+                        args.push(null.clone());
+                        if name.starts_with("OBJECT") {
+                            args.push(null);
+                        }
+                    }
+                    *expr = make_call(&format!("__lh_{}", name.to_ascii_lowercase()), &args)?;
+                    return Ok(());
+                }
+                if let Some(parts) = function_parts(&f.name)
+                    && let [name] = parts.as_slice()
+                    && matches!(
+                        name.as_str(),
                         "IS_ARRAY"
                             | "IS_OBJECT"
                             | "ARRAY_SIZE"
@@ -866,7 +935,16 @@ impl<'a> ScopeCastPass<'a> {
                     && let [name] = parts.as_slice()
                 {
                     let ty = match name.as_str() {
-                        "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
+                        "OBJECT_CONSTRUCT"
+                        | "__LH_OBJECT_CONSTRUCT"
+                        | "OBJECT_CONSTRUCT_KEEP_NULL"
+                        | "__LH_OBJECT_CONSTRUCT_KEEP_NULL"
+                        | "OBJECT_DELETE"
+                        | "__LH_OBJECT_DELETE" => Some("OBJECT"),
+                        "STRIP_NULL_VALUE"
+                        | "__LH_STRIP_NULL_VALUE"
+                        | "PARSE_JSON"
+                        | "TRY_PARSE_JSON" => Some("VARIANT"),
                         "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
                         n if crate::functions::is_calendar_extractor(
                             n.strip_prefix("__LH_").unwrap_or(n),
@@ -875,10 +953,16 @@ impl<'a> ScopeCastPass<'a> {
                             Some("BIGINT")
                         }
                         "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
-                        "ARRAY_COMPACT" | "__LH_ARRAY_COMPACT" | "ARRAY_REVERSE"
-                        | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS" | "__LH_OBJECT_KEYS" => {
-                            Some("ARRAY")
-                        }
+                        "ARRAY_CONSTRUCT_COMPACT"
+                        | "__LH_ARRAY_CONSTRUCT_COMPACT"
+                        | "ARRAY_CAT"
+                        | "__LH_ARRAY_CAT"
+                        | "ARRAY_COMPACT"
+                        | "__LH_ARRAY_COMPACT"
+                        | "ARRAY_REVERSE"
+                        | "__LH_ARRAY_REVERSE"
+                        | "OBJECT_KEYS"
+                        | "__LH_OBJECT_KEYS" => Some("ARRAY"),
                         "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOL_AND" | "BOOL_OR" | "IS_ARRAY"
                         | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => Some("BOOLEAN"),
                         "PREVIOUS_DAY"

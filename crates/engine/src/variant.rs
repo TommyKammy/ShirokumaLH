@@ -32,6 +32,7 @@ use logical_type::{
 };
 use rewrite::ExprRewriter;
 
+mod collections;
 mod flatten;
 mod logical_type;
 mod rewrite;
@@ -699,6 +700,12 @@ impl ScalarUDFImpl for VariantFn {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let scalar = all_scalar(&args.args);
         match self.name {
+            "__lh_object_construct"
+            | "__lh_object_construct_keep_null"
+            | "__lh_array_construct_compact"
+            | "__lh_object_delete"
+            | "__lh_array_cat"
+            | "__lh_strip_null_value" => collections::evaluate(self.name, &args),
             "__lh_array_size" | "__lh_array_reverse" | "__lh_array_compact" | "__lh_is_array"
             | "__lh_is_object" | "__lh_object_keys" => {
                 let cols = utf8_column(&args)?;
@@ -1130,6 +1137,16 @@ impl ScalarUDFImpl for VariantFn {
 }
 
 pub fn register(ctx: &SessionContext) {
+    for name in [
+        "__lh_object_construct",
+        "__lh_object_construct_keep_null",
+        "__lh_array_construct_compact",
+        "__lh_object_delete",
+        "__lh_array_cat",
+        "__lh_strip_null_value",
+    ] {
+        ctx.register_udf(udf(name, Signature::variadic_any(Volatility::Immutable)));
+    }
     let any = || Signature::one_of(vec![TypeSignature::Any(1)], Volatility::Immutable);
     for name in [
         "parse_json",
