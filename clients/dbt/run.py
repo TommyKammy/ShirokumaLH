@@ -10,6 +10,22 @@ from dbt.cli.main import dbtRunner
 from dbt_common.clients.agate_helper import empty_table, table_from_data_flat
 
 
+def result_table(description, rows):
+    """Preserve labels and give repeated names a stable unused suffix."""
+    labels = [col[0] for col in description]
+    reserved = set(labels)
+    names = []
+    counts = {}
+    for name in labels:
+        i = counts.get(name, 0) + 1
+        if i > 1:
+            while f"{name}__{i}" in reserved:
+                i += 1
+        counts[name] = i
+        names.append(name if i == 1 else f"{name}__{i}")
+    return table_from_data_flat([dict(zip(names, row, strict=True)) for row in rows], names)
+
+
 class DuckDBAdapter(BaseAdapter):
     def execute(self, sql, auto_begin=False, fetch=False, limit=None):
         marker = "/*lh*/"
@@ -58,8 +74,7 @@ class DuckDBAdapter(BaseAdapter):
                 affected = inserted + updated + deleted
             data = empty_table()
             if fetch:
-                names = [col[0].lower() for col in cursor.description]
-                data = table_from_data_flat([dict(zip(names, row)) for row in cursor.fetchall()], names)
+                data = result_table(cursor.description, cursor.fetchall())
             return AdapterResponse(_message="LH OK", query_id=cursor.query_id, rows_affected=affected), data
 
 
