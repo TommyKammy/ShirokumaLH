@@ -34,6 +34,8 @@ class DuckDBAdapter(BaseAdapter):
         with lh.connect("http://localhost:" + str(int(os.environ["LH_PORT"])),
                         token=os.environ["LH_TOKEN"]) as connection:
             cursor = connection.cursor()
+            if warehouse := os.getenv("LH_DBT_WAREHOUSE"):
+                cursor.execute('USE WAREHOUSE "' + warehouse.replace('"', '""') + '"')
             statement = sql.lstrip()[len(marker):].strip()
             op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
             observe = os.getenv("LH_READ_BARRIER") and statement.lower().startswith(("merge into monthly ", "merge into gd.s.ledger "))
@@ -41,7 +43,15 @@ class DuckDBAdapter(BaseAdapter):
                 import time
                 from pathlib import Path
                 started = time.monotonic_ns()
-            cursor.execute(statement, operation_id=op)
+            journal = os.getenv("LH_DBT_MERGE_JOURNAL")
+            if journal is not None:
+                from merge_journal import apply_merge
+                if os.getenv("LH_DBT_OPERATION") or fetch or not statement.lower().startswith("merge into "):
+                    raise ValueError("Journal requires non-fetch MERGE without explicit operation ID")
+                if not apply_merge(cursor, statement, journal, os.environ["LH_DBT_JOB"], os.environ["LH_DBT_SCOPE"]):
+                    return AdapterResponse(_message="LH already applied", rows_affected=0), empty_table()
+            else:
+                cursor.execute(statement, operation_id=op)
             if observe:
                 ended = time.monotonic_ns()
                 (Path(os.environ["LH_READ_BARRIER"]) / "merge").write_text(f"{started} {ended}")

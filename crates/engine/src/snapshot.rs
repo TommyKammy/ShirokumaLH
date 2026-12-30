@@ -61,11 +61,47 @@ impl CommitBody {
     }
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct UpdateSpans {
+    pub src: String,
+    pub dst: String,
+    pub rows: u64,
+    pub spans: Vec<(u64, u64)>,
+}
+
+impl UpdateSpans {
+    // Bound metadata for scattered points. Merge nearby hits to avoid
+    // decoding the same Parquet group for each updated row.
+    pub fn collect(
+        src: String,
+        dst: String,
+        rows: u64,
+        positions: impl Iterator<Item = u64>,
+    ) -> Self {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for pos in positions {
+            let full = spans.len() >= 256;
+            if let Some(last) = spans.last_mut()
+                && (pos.saturating_sub(last.1) < 8192 || full)
+            {
+                last.1 = pos + 1;
+            } else {
+                spans.push((pos, pos + 1));
+            }
+        }
+        Self {
+            src,
+            dst,
+            rows,
+            spans,
+        }
+    }
+}
+
 /// スナップショットで行う変更。
 #[derive(Debug, Default)]
 pub struct SnapshotChange {
-    /// One contiguous, order-preserving UPDATE interval [start,end).
-    pub file_ranges: Vec<(String, String, u64, u64, u64)>,
+    pub file_ranges: Vec<UpdateSpans>,
     pub update_range: Option<(u64, u64)>,
     pub added_data: Vec<DataFile>,
     pub added_deletes: Vec<DataFile>,
@@ -494,7 +530,7 @@ async fn build_commit_inner(
         );
     }
     if statement == "update"
-        && (2..=128).contains(&change.file_ranges.len())
+        && (1..=128).contains(&change.file_ranges.len())
         && deleted_files as usize == change.file_ranges.len()
         && change.added_data.len() == change.file_ranges.len()
         && change.added_deletes.is_empty()
@@ -503,7 +539,7 @@ async fn build_commit_inner(
         && json.len() <= 65536
     {
         props.insert("shirokuma.file-ranges.check".into(), range_checksum(&json));
-        props.insert("shirokuma.file-ranges.v1".into(), json);
+        props.insert("shirokuma.file-ranges.v2".into(), json);
     }
     if !change.added_deletes.is_empty() {
         props.insert(

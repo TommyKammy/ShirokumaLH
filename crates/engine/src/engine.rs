@@ -4737,24 +4737,21 @@ fn prepare_rewrite<'a>(
                     let (file, path, added, changed) = result?;
                     let task = &tasks[file as usize];
                     if is_update
-                        && (2..=128).contains(&hits.rows.len())
+                        && (1..=128).contains(&hits.rows.len())
                         && table.metadata().default_sort_order().fields.is_empty()
                         && table.metadata().default_partition_spec().is_unpartitioned()
                         && task.deletes().is_empty()
                         && let [dest] = added.as_slice()
                         && task.record_count() == Some(dest.record_count())
-                        && let (Some(&lo), Some(&last)) = (
-                            hits.rows[&file].keys().next(),
-                            hits.rows[&file].keys().next_back(),
-                        )
                     {
-                        change.file_ranges.push((
-                            path.clone(),
-                            dest.file_path().into(),
-                            lo,
-                            last + 1,
-                            dest.record_count(),
-                        ));
+                        change
+                            .file_ranges
+                            .push(crate::snapshot::UpdateSpans::collect(
+                                path.clone(),
+                                dest.file_path().into(),
+                                dest.record_count(),
+                                hits.rows[&file].keys().copied(),
+                            ));
                     }
                     for batch in changed {
                         updated.push(batch.project(&projection)?);

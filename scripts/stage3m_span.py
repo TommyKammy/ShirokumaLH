@@ -5,7 +5,7 @@ from pathlib import Path
 
 import shirokumalh as lh
 from stage3f_restart import admin_token
-from stage3m_profile import measure
+from stage3j_scan import measure
 
 
 def run(port, pid, work):
@@ -60,10 +60,11 @@ def run(port, pid, work):
         c.execute(
             "INSERT INTO events SELECT id+1000000 AS id,id+1000000 AS amount FROM events ORDER BY id"
         )
-        # A separate offset spans two snapshots, forcing full comparison
+        # A separate offset includes a temporary insert/delete, forcing full comparison
         # with the same logical changes and the same stable row identifiers.
         c.execute("CREATE STREAM baseline ON TABLE events")
-        c.execute("UPDATE events SET amount=amount WHERE id=999950")
+        c.execute("INSERT INTO events VALUES(-1,0)")
+        c.execute("DELETE FROM events WHERE id=-1")
         c.execute("CREATE STREAM multi ON TABLE events")
         c.execute(
             "UPDATE events SET amount=amount+1 WHERE id BETWEEN 999950 AND 1000049"
@@ -88,6 +89,18 @@ def run(port, pid, work):
             ).fetchall()
         assert reference == rows
         print("FULL MATCH", len(rows), flush=True)
+        c.execute("CREATE STREAM sparse ON TABLE events")
+        c.execute("UPDATE events SET amount=amount+1 WHERE id IN (1,850000,1100001)")
+        c.execute("UPDATE events SET amount=amount-1 WHERE id=1")
+        c.execute("UPDATE events SET amount=amount+1 WHERE id=850000")
+        got = c.execute("SELECT id,amount FROM sparse ORDER BY id,amount").fetchall()
+        assert got == [
+            (850000, 850000),
+            (850000, 850002),
+            (1100001, 1100001),
+            (1100001, 1100002),
+        ], got
+        assert "positions=3 snapshots=3 ranges=3" in (work / "engine.log").read_text()
 
 
 if __name__ == "__main__":

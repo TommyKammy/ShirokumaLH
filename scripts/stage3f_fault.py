@@ -45,6 +45,15 @@ class Proxy(BaseHTTPRequestHandler):
                 and "/tables/" in self.path
                 and b"add-snapshot" in data
             )
+            # Audit flushes also add snapshots during long preparations.
+            # The only user-table write while dbt is armed is the model MERGE.
+            if snapshot and os.getenv("LH_N3_DBT"):
+                snapshot = "/tables/t_" in self.path
+            target = arm.with_suffix(".table")
+            if snapshot and target.exists():
+                snapshot = self.path.split("?", 1)[0].endswith(
+                    "/tables/" + target.read_text()
+                )
             atomic = (
                 self.path.endswith("/transactions/commit")
                 and os.getenv("LH_ATOMIC_ARM")
@@ -52,7 +61,12 @@ class Proxy(BaseHTTPRequestHandler):
             )
             if atomic and arm.read_text() == "before" and self.consume_fault():
                 return
-            if snapshot and os.getenv("LH_BEFORE") and self.consume_fault():
+            if (
+                snapshot
+                and not os.getenv("LH_ATOMIC_ARM")
+                and os.getenv("LH_BEFORE")
+                and self.consume_fault()
+            ):
                 return
             conn.request(
                 self.command,

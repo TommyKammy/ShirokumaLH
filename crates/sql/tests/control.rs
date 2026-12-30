@@ -3617,6 +3617,13 @@ fn stream_binding_permissions_and_reads() {
     assert!(stream.source.table.starts_with("t_"));
     assert!(req.sql.contains("\"SALES\".\"RAW\".\"S_ORDERS\""));
 
+    let state = fx.request("SELECT SHIROKUMA$STREAM_IS_RESERVED('s_orders') AS busy");
+    assert!(state.streams.is_empty());
+    assert!(state.sql.to_uppercase().contains("FALSE"), "{}", state.sql);
+    assert_eq!(
+        fx.err("SELECT SHIROKUMA$STREAM_IS_RESERVED('s_orders') OVER ()"),
+        ErrorCode::InvalidParameterValue
+    );
     let has = fx.request("SELECT SYSTEM$STREAM_HAS_DATA('s_orders')");
     assert_eq!(has.streams.len(), 1);
     assert!(!has.streams[0].from);
@@ -3648,6 +3655,10 @@ fn stream_binding_permissions_and_reads() {
          USE ROLE analyst",
     );
     assert_eq!(fx.err("SELECT ID FROM s_orders"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("SELECT SHIROKUMA$STREAM_IS_RESERVED('s_orders')"),
+        ErrorCode::ObjectNotFound
+    );
     fx.all(
         "USE ROLE ACCOUNTADMIN;
          GRANT SELECT ON TABLE orders TO ROLE analyst;
@@ -3655,6 +3666,10 @@ fn stream_binding_permissions_and_reads() {
          USE ROLE analyst",
     );
     assert_eq!(fx.err("SELECT ID FROM s_orders"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("SELECT SHIROKUMA$STREAM_IS_RESERVED('s_orders')"),
+        ErrorCode::ObjectNotFound
+    );
     fx.all(
         "USE ROLE ACCOUNTADMIN;
          GRANT SELECT ON STREAM s_orders TO ROLE analyst;

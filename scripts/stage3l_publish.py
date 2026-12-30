@@ -88,6 +88,17 @@ def run(port, phase, path):
             a.execute("UPDATE adjustments SET refund=10 WHERE id=1")
             stage(a)
             assert snapshot() == 0
+            if os.getenv("LH_N3_OBSERVE"):
+                import time
+
+                work = Path(os.environ["LH_N3_OBSERVE"])
+                (work / "observe").touch()
+                for _ in range(600):
+                    if all((work / f"{label}.ready").exists() for label in ("python", "bi")):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise TimeoutError("readers not ready")
             path.write_text(a.transaction_id)
             Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
             a.commit()

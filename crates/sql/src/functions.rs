@@ -307,6 +307,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("SYSTEM$CANCEL_QUERY", A),
     // Stream（仕様書 §9.13.1）
     ("SYSTEM$STREAM_HAS_DATA", R),
+    ("SHIROKUMA$STREAM_IS_RESERVED", R),
     // 外部送信（AIの関数）
     ("AI_AGG", E),
     ("AI_CLASSIFY", E),

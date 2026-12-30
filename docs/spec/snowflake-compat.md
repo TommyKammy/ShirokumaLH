@@ -1103,7 +1103,7 @@ DROP TAG sensitivity;
 
 | 機能 | 主なコマンド | 実装の方針 |
 |---|---|---|
-| ストリーム | `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE]`、`SELECT ... FROM s`、`SYSTEM$STREAM_HAS_DATA` | Icebergのスナップショット間の差分を読む。`METADATA$ACTION`・`METADATA$ISUPDATE`・`METADATA$ROW_ID` 列。DMLで読むとオフセットを進める |
+| ストリーム | `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE]`、`SELECT ... FROM s`、`SYSTEM$STREAM_HAS_DATA`、`SHIROKUMA$STREAM_IS_RESERVED` | Icebergのスナップショット間の差分を読む。`METADATA$ACTION`・`METADATA$ISUPDATE`・`METADATA$ROW_ID` 列。DMLで読むとオフセットを進める |
 | タスク | `CREATE TASK t WAREHOUSE = w [SCHEDULE = '...' ｜ AFTER t0] [WHEN ...] AS INSERT ...`、`ALTER TASK t RESUME｜SUSPEND`、`EXECUTE TASK t`、`DROP TASK t`、`SHOW TASKS [IN ACCOUNT]`、`TASK_HISTORY()` | CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する |
 | Resource Monitor | `CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = n TRIGGERS ON p PERCENT DO NOTIFY｜SUSPEND｜SUSPEND_IMMEDIATE` | クレジットの代わりに§9.13.3 の換算で「ウェアハウスのサイズ×実行時間」を数える |
 | WAP | `WRITE WAP`、`AUDIT WAP`、`PUBLISH WAP`、`DISCARD WAP`、`SHOW WAPS ON` | Iceberg のブランチに追記し、検査後に単一コミットで main へ公開する |
@@ -1133,6 +1133,8 @@ DROP STREAM changes;
 
 - `SELECT ... FROM s` は未消費の起点を除き、読み取りごとに固定した終点を含む。通常は §7 の行識別子を使った両端の正味差分。元表の利用者列に `METADATA$ACTION`（文字列 INSERT / DELETE）、`METADATA$ISUPDATE`（真偽値）、`METADATA$ROW_ID`（同じ表の同じ行で不変の文字列）を追加する。更新は旧値 DELETE と新値 INSERT の対で両方を TRUE とし、単純な挿入・削除は FALSE。片側だけ見える行から不可視側の存在を知らせない。
 - 区間内の挿入後の削除は相殺し、挿入後の更新は最終値の挿入とする。同じ値の別の行は区別し、ファイルの再配置だけのコミットは差分を生じない。`APPEND_ONLY = TRUE` は区間内で新規に挿入された行を挿入時の値で一度ずつ返す。その後更新・削除された場合も含み、更新・削除自体は返さない。
+- `SELECT SHIROKUMA$STREAM_IS_RESERVED('s') AS busy` は文のバインド時点で消費予約の有無を返す独自の診断関数。Stream と元表の両方に SELECT が必要。結果キャッシュを使わず、オフセットも進めない。TRUE は処理中または結果未確定の予約を示す。確定前後の区別や障害の判定はできない。FALSE の後でも他の処理が予約できるため、消費の成否は DML の結果で判定する。
+- 通常の Stream ではポリシーがなく、管理下の COMPACT が履歴の末尾に連続する場合、その直前までを差分比較に使う。消費時は実際に固定した終点を出力証跡とオフセットに使う。外部の一般的な replace には適用しない。
 - `SELECT SYSTEM$STREAM_HAS_DATA('s')` は認可後に未消費の変更の可能性を真偽値で返す。差分があるときは必ず TRUE、同じ版なら FALSE。版だけが進んだ場合の偽陽性を許す。判定と通常の SELECT はオフセットを進めない。
 
 **消費・復旧・回収**
@@ -1458,6 +1460,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 
 | 項目 | Snowflake | ShirokumaLH | 理由 |
 |---|---|---|---|
+| Streamの消費予約 | 互換対象外 | `SHIROKUMA$STREAM_IS_RESERVED` は独自拡張 | 再送前に SELECT で見える区間が予約中か判別するため |
 | テナント | 組織の中に複数のアカウント | 1デプロイ＝1アカウント。ORGADMINはない | シングルテナント（ADR-0001 §1） |
 | 認証 | `PASSWORD`、キーペア、SSOをSQLで設定 | ログインはBetter Authが扱う。SQLではユーザーとログインIDの対応と属性だけを扱う | 認証はIdentity層に任せる |
 | トランザクション | 複数の文にまたがるトランザクション | 既定は自動コミット。Nativeのセッション機能有効時はBEGIN・COMMIT・ROLLBACK、整数ID指定・条件更新、2表JOIN、2〜16表の原子的バッチに対応 | 単一Edgeと共有エンジンに限定 |

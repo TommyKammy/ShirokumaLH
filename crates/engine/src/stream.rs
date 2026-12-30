@@ -214,8 +214,7 @@ impl SnapshotRead<'_> {
     async fn projected_span(
         &self,
         task: &FileScanTask,
-        lo: usize,
-        hi: usize,
+        spans: &[(usize, usize)],
     ) -> Result<Option<Vec<RecordBatch>>> {
         use datafusion::parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
         use futures::TryStreamExt;
@@ -253,18 +252,31 @@ impl SnapshotRead<'_> {
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
         let mut start = 0;
-        let mut skip = 0;
+        use datafusion::parquet::arrow::arrow_reader::RowSelection;
+        // RowSelection offsets are relative to the retained row groups.
+        let mut retained = 0;
+        let mut selected = Vec::new();
         let mut groups = vec![];
         for (i, group) in builder.metadata().row_groups().iter().enumerate() {
             let end = start + group.num_rows() as usize;
-            if end > lo && start < hi {
-                if groups.is_empty() {
-                    skip = lo - start;
+            let before = selected.len();
+            for &(lo, hi) in spans {
+                if lo >= end {
+                    break;
                 }
+                if hi > start {
+                    selected.push(
+                        (retained + (lo.max(start) - start))..(retained + (hi.min(end) - start)),
+                    );
+                }
+            }
+            if selected.len() != before {
                 groups.push(i);
+                retained += end - start;
             }
             start = end;
         }
+        let selection = RowSelection::from_consecutive_ranges(selected.into_iter(), retained);
         if std::env::var_os("LH_DELTA_COST").is_some() {
             eprintln!(
                 "stream span groups={}/{} columns={}/{}",
@@ -277,15 +289,16 @@ impl SnapshotRead<'_> {
         let mut batches = builder
             .with_projection(mask)
             .with_row_groups(groups)
-            .with_offset(skip)
-            .with_limit(hi - lo)
+            .with_row_selection(selection)
             .build()
             .map_err(err)?;
         let mut out = vec![];
         while let Some(batch) = batches.try_next().await.map_err(err)? {
             out.push(dml::align(&batch, self.physical_schema)?);
         }
-        if out.iter().map(RecordBatch::num_rows).sum::<usize>() != hi - lo {
+        if out.iter().map(RecordBatch::num_rows).sum::<usize>()
+            != spans.iter().map(|(lo, hi)| hi - lo).sum::<usize>()
+        {
             return Err(EngineError::internal("Incomplete projected Stream span"));
         }
         Ok(Some(out))
@@ -294,11 +307,10 @@ impl SnapshotRead<'_> {
     async fn read_interval(
         &self,
         task: FileScanTask,
-        lo: usize,
-        hi: usize,
+        spans: &[(usize, usize)],
     ) -> Result<Vec<RecordBatch>> {
         use futures::StreamExt;
-        if let Some(rows) = self.projected_span(&task, lo, hi).await? {
+        if let Some(rows) = self.projected_span(&task, spans).await? {
             return Ok(rows);
         }
         let mut stream = dml::read_task(task, self.table.file_io().clone())?;
@@ -307,15 +319,17 @@ impl SnapshotRead<'_> {
         while let Some(batch) = stream.next().await {
             let batch = batch?;
             let end = start + batch.num_rows();
-            let from = start.max(lo);
-            let to = end.min(hi);
-            if from < to {
-                result.push(dml::align(
-                    &batch.slice(from - start, to - from),
-                    self.physical_schema,
-                )?);
+            for &(lo, hi) in spans {
+                let from = start.max(lo);
+                let to = end.min(hi);
+                if from < to {
+                    result.push(dml::align(
+                        &batch.slice(from - start, to - from),
+                        self.physical_schema,
+                    )?);
+                }
             }
-            if end >= hi {
+            if end >= spans.last().unwrap().1 {
                 return Ok(result);
             }
             start = end;
@@ -561,6 +575,82 @@ fn compatible_pair(a: &FileScanTask, b: &FileScanTask) -> bool {
         && a.record_count() == b.record_count()
 }
 
+// Track immutable file identities across managed order-preserving rewrites.
+// Compare only the two endpoints, so reversals and repeated hits net out.
+fn combined_ranges<'a>(
+    summaries: impl Iterator<Item = &'a iceberg::spec::Summary>,
+    old: &[FileScanTask],
+    new: &[FileScanTask],
+) -> Option<Vec<(usize, usize, usize, usize)>> {
+    if old.len() != new.len() || !(1..=128).contains(&old.len()) {
+        return None;
+    }
+    let mut live = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut runs = vec![Vec::new(); old.len()];
+    for (i, t) in old.iter().enumerate() {
+        let path = t.data_file_path().to_string();
+        if !seen.insert(path.clone()) {
+            return None;
+        }
+        live.insert(path, i);
+    }
+    for summary in summaries {
+        let props = &summary.additional_properties;
+        let json = props.get("shirokuma.file-ranges.v2")?;
+        if json.len() > 65536
+            || props.get("shirokuma.file-ranges.check")? != &crate::snapshot::range_checksum(json)
+            || !props
+                .iter()
+                .any(|(k, v)| v == "update" && crate::physical::Evidence::parse_key(k).is_some())
+        {
+            return None;
+        }
+        let edges: Vec<crate::snapshot::UpdateSpans> = serde_json::from_str(json).ok()?;
+        if edges.is_empty() || edges.len() > old.len() {
+            return None;
+        }
+        let mut touched = BTreeSet::new();
+        for edge in edges {
+            let i = live.remove(&edge.src)?;
+            if !touched.insert(i)
+                || !seen.insert(edge.dst.clone())
+                || old[i].record_count() != Some(edge.rows)
+                || edge.spans.is_empty()
+                || edge.spans.len() > 256
+            {
+                return None;
+            }
+            for (lo, hi) in edge.spans {
+                if lo >= hi || hi > edge.rows {
+                    return None;
+                }
+                runs[i].push((usize::try_from(lo).ok()?, usize::try_from(hi).ok()?));
+            }
+            live.insert(edge.dst, i);
+        }
+    }
+    let mut result = Vec::new();
+    for (j, t) in new.iter().enumerate() {
+        let i = live.remove(t.data_file_path())?;
+        if runs[i].is_empty() || !compatible_pair(&old[i], t) {
+            return None;
+        }
+        runs[i].sort_unstable();
+        let (mut start, mut end) = runs[i][0];
+        for &(lo, hi) in &runs[i][1..] {
+            if lo.saturating_sub(end) < 8192 {
+                end = end.max(hi)
+            } else {
+                result.push((i, j, start, end));
+                (start, end) = (lo, hi);
+            }
+        }
+        result.push((i, j, start, end));
+    }
+    (result.len() <= 512).then_some(result)
+}
+
 // Require a bijection over the complete physical diff. Never apply a
 // partial mapping, even if only one of the two file lists has changed.
 fn file_ranges(
@@ -693,15 +783,29 @@ pub(crate) async fn evaluate(
     };
 
     let mut out = Vec::new();
-    if policies.is_empty()
-        && !chain.is_empty()
-        && chain.iter().all(|id| {
-            metadata
-                .snapshot_by_id(*id)
-                .is_some_and(|s| managed_compaction(s.summary()))
-        })
-    {
-        // Keep the original interval for offset publication, including empty writes.
+    // A managed replace preserves logical rows. Compare through the last
+    // logical change, but always publish the actual pinned end below.
+    let compared = if policies.is_empty() {
+        chain
+            .iter()
+            .rposition(|id| {
+                !metadata
+                    .snapshot_by_id(*id)
+                    .is_some_and(|s| managed_compaction(s.summary()))
+            })
+            .map_or(0, |index| index + 1)
+    } else {
+        chain.len()
+    };
+    if std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!(
+            "stream snapshots={} compact_tail={}",
+            chain.len(),
+            chain.len() - compared
+        );
+    }
+    if compared == 0 {
+        // No logical changes.
     } else if stream.append_only {
         let initial = reader.read(start).await?;
         let initial_ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
@@ -723,12 +827,33 @@ pub(crate) async fn evaluate(
             }
         }
     } else {
+        let chain = &chain[..compared];
+        let compare_end = chain.last().copied();
         let mut old = dml::file_tasks_at(&table, start, "read as a stream").await?;
-        let mut new = dml::file_tasks_at(&table, end, "read as a stream").await?;
+        let mut new = dml::file_tasks_at(&table, compare_end, "read as a stream").await?;
         if policies.is_empty() {
             prune_shared(&mut old, &mut new);
         }
-        let hint = match (chain.as_slice(), old.as_slice(), new.as_slice()) {
+        let ranges = if policies.is_empty()
+            && source.timestamp_zones.is_empty()
+            && (1..=64).contains(&chain.len())
+        {
+            let snapshots = chain
+                .iter()
+                .map(|id| metadata.snapshot_by_id(*id))
+                .collect::<Option<Vec<_>>>();
+            snapshots
+                .and_then(|snaps| combined_ranges(snaps.iter().map(|s| s.summary()), &old, &new))
+                .or_else(|| match chain {
+                    [id] => metadata
+                        .snapshot_by_id(*id)
+                        .and_then(|s| file_ranges(s.summary(), &old, &new)),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let hint = match (chain, old.as_slice(), new.as_slice()) {
             ([id], [a], [b])
                 if policies.is_empty()
                     && source.timestamp_zones.is_empty()
@@ -750,29 +875,28 @@ pub(crate) async fn evaluate(
                     hi - lo
                 );
             }
+            let span = [(lo, hi)];
             futures::try_join!(
-                reader.read_interval(old.remove(0), lo, hi),
-                reader.read_interval(new.remove(0), lo, hi)
+                reader.read_interval(old.remove(0), &span),
+                reader.read_interval(new.remove(0), &span)
             )?
-        } else if policies.is_empty()
-            && source.timestamp_zones.is_empty()
-            && let [id] = chain.as_slice()
-            && let Some(ranges) = metadata
-                .snapshot_by_id(*id)
-                .and_then(|s| file_ranges(s.summary(), &old, &new))
-        {
+        } else if let Some(ranges) = ranges {
             if std::env::var_os("LH_DELTA_COST").is_some() {
                 eprintln!(
-                    "stream indexed files={} positions={}",
-                    ranges.len(),
-                    ranges.iter().map(|(_, _, lo, hi)| hi - lo).sum::<usize>()
+                    "stream indexed files={} positions={} snapshots={} ranges={}",
+                    old.len(),
+                    ranges.iter().map(|(_, _, lo, hi)| hi - lo).sum::<usize>(),
+                    chain.len(),
+                    ranges.len()
                 );
             }
             let (mut before, mut after) = (Vec::new(), Vec::new());
-            for (i, j, lo, hi) in ranges {
+            for group in ranges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+                let (i, j, _, _) = group[0];
+                let spans: Vec<_> = group.iter().map(|&(_, _, lo, hi)| (lo, hi)).collect();
                 let (a, b) = futures::try_join!(
-                    reader.read_interval(old[i].clone(), lo, hi),
-                    reader.read_interval(new[j].clone(), lo, hi)
+                    reader.read_interval(old[i].clone(), &spans),
+                    reader.read_interval(new[j].clone(), &spans)
                 )?;
                 before.extend(a);
                 after.extend(b);
@@ -1006,6 +1130,37 @@ mod tests {
         };
         let old = [task("a"), task("b")];
         let new = [task("d"), task("c")];
+        let edge = |src: &str, dst: &str, lo| {
+            let json = serde_json::to_string(&[crate::snapshot::UpdateSpans::collect(
+                src.into(),
+                dst.into(),
+                10,
+                std::iter::once(lo),
+            )])
+            .unwrap();
+            Summary {
+                operation: Operation::Overwrite,
+                additional_properties: [
+                    (format!("shirokuma.op.{:032x}.0", 4), "update".into()),
+                    (
+                        "shirokuma.file-ranges.check".into(),
+                        crate::snapshot::range_checksum(&json),
+                    ),
+                    ("shirokuma.file-ranges.v2".into(), json),
+                ]
+                .into(),
+            }
+        };
+        let mut history = [edge("a", "e", 1), edge("b", "d", 3), edge("e", "c", 1)];
+        assert_eq!(
+            combined_ranges(history.iter(), &old, &new),
+            Some(vec![(1, 0, 3, 4), (0, 1, 1, 2)])
+        );
+        assert!(combined_ranges(history.iter().skip(1), &old, &new).is_none());
+        history[1]
+            .additional_properties
+            .remove("shirokuma.file-ranges.check");
+        assert!(combined_ranges(history.iter(), &old, &new).is_none());
         let json = r#"[["a","c",1,2,10],["b","d",3,4,10]]"#;
         let mut s = Summary {
             operation: Operation::Overwrite,

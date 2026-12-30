@@ -7,11 +7,13 @@ pids=()
 project=""
 proxy=""
 worker=""
+observer=""
 bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM
+  if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; fi
   if [[ -n "$worker" ]]; then kill "$worker" 2>/dev/null || true; fi
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
@@ -126,7 +128,27 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+unset LH_N4_JOB LH_N3_DBT LH_N3_OBSERVE LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+n3=""
+if [[ "${1:-}" == --3n-batch ]]; then
+  n3=batch
+  export LH_CLIENT_KILL=1 LH_N3_DBT=1
+  set -- --merge-crash "${2:?before or after}"
+fi
+if [[ "${1:-}" == --3n-resume ]]; then
+  export LH_N4_JOB=1
+  set -- --3n-dbt "${2:?before or after}"
+fi
+if [[ "${1:-}" == --3n-dbt ]]; then
+  n3=dbt
+  export LH_CLIENT_KILL=1 LH_N3_DBT=1
+  set -- --merge-crash "${2:?before or after}"
+fi
+if [[ "${1:-}" == --3n-compact ]]; then
+  n3=compact
+  export LH_DELTA_COST=1
+  set -- --3i-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3i-crash ]]; then
   unset LH_EDGE_PAIR LH_ATOMIC_ARM LH_TRACE_FILES
   export LH_COMPACT_CRASH=1
@@ -136,6 +158,11 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3n-visible ]]; then
+  export LH_N3_OBSERVE="$work"
+  n3=visible
+  set -- --3m-visible "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3m-visible ]]; then
   [[ -n "$project" ]] || exit 2
   export LH_EXTERNAL_MARKER=1
@@ -143,7 +170,7 @@ if [[ "${1:-}" == --3m-visible ]]; then
   external_probe() (
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$external_catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
-    python3 -B scripts/stage3m_visible.py "$work/pins" "$1"
+    "${LH_EXTERNAL_PYTHON:-python3}" -B scripts/stage3m_visible.py "$work/pins" "$1"
   )
   set -- --3l-publish "${2:?before or after}"
 fi
@@ -218,8 +245,8 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
-  if [[ "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
+if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
+  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
     export LH_DELTA_COST=1 LH_METER=1
     unset SHIROKUMA_DECODED_CACHE_MIB
   fi
@@ -288,6 +315,15 @@ if [[ "${1:-}" == --3i-gc ]]; then
     tail -15 "$work/edge.log" >&2
     exit 1
   }
+  exit 0
+fi
+if [[ "${1:-}" == --3n-tlc || "${1:-}" == --3n-changes ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  script=scripts/stage3n_tlc.py
+  if [[ "$1" == --3n-changes ]]; then script=scripts/stage3n_changes.py; fi
+  PYTHONPATH=clients/python "${LH_EXTERNAL_PYTHON:?}" -B "$script" "$edge" "$engine_pid" "$work"
   exit 0
 fi
 if [[ "${1:-}" == --3i-external ]]; then
@@ -478,10 +514,42 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
-  python3 -B "$probe_script" "$edge" start "$work/op" &
+  probe() {
+    if [[ "$n3" == batch ]]; then
+      exec python3 -B scripts/stage3n_batch.py "$edge" "$1" "$work/op"
+    fi
+    if [[ "$n3" == dbt ]]; then
+      export PYTHONPATH=clients/python:scripts:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false
+      exec python3 -B scripts/stage3n_dbt.py "$edge" "$1" "$work/op"
+    fi
+    if [[ "$n3" == compact ]]; then
+      source deploy/native/env.sh
+      export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+      export LH_ENGINE_PID="${pids[0]}"
+      exec "${LH_EXTERNAL_PYTHON:?}" -B scripts/stage3n_compact.py "$edge" "$1" "$work/op"
+    fi
+    exec python3 -B "$probe_script" "$edge" "$1" "$work/op"
+  }
+  if [[ "$n3" == visible ]]; then
+    PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?}" -B scripts/stage3n_observe.py "$edge" "$work" &
+    observer=$!
+  fi
+  probe start &
   worker=$!
-  for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
-  [[ -f "$work/arm.lost" ]] || exit 1
+  attempts=600
+  if [[ -n "$n3" ]]; then attempts=6000; fi
+  for ((i=0; i<attempts; i++)); do
+    [[ -f "$work/arm.lost" ]] && break
+    kill -0 "$worker" || break
+    if [[ -n "$observer" ]]; then kill -0 "$observer" || break; fi
+    sleep .1
+  done
+  if [[ ! -f "$work/arm.lost" ]]; then
+    echo "Fault point not reached" >&2
+    tail -10 "$work/engine.log" >&2
+    exit 1
+  fi
+  echo "Catalog fault reached: $2"
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
   pids=("${pids[1]}")
@@ -500,11 +568,25 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${external_catalog:-}" ]]; then
     version=0
     if [[ "$LH_EDGE_PAIR" == after ]]; then version=1; fi
+    if [[ "$n3" == visible ]]; then touch "$work/down"; fi
     external_probe "$version"
+    if [[ "$n3" == visible ]]; then
+      for _ in {1..200}; do
+        [[ -f "$work/python.failed" && -f "$work/bi.failed" ]] && break
+        kill -0 "$observer" || exit 1
+        sleep .1
+      done
+      [[ -f "$work/python.failed" && -f "$work/bi.failed" ]] || exit 1
+    fi
   fi
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  python3 -B "$probe_script" "$edge" retry "$work/op"
+  (probe retry)
+  if [[ "$n3" == visible ]]; then
+    touch "$work/finished"
+    wait "$observer"
+    observer=""
+  fi
   if [[ -n "${external_catalog:-}" ]]; then external_probe 9; fi
   exit 0
 fi
