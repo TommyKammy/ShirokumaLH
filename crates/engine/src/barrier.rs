@@ -253,6 +253,9 @@ impl ExtensionPlanner for BarrierPlanner {
         physical_inputs: &[Arc<dyn ExecutionPlan>],
         _session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(plan) = crate::hot_count::plan(node, physical_inputs) {
+            return Ok(Some(plan));
+        }
         Ok(node.as_any().downcast_ref::<Barrier>().map(|b| {
             Arc::new(BarrierExec::new(
                 Arc::clone(&physical_inputs[0]),

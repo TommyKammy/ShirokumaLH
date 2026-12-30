@@ -680,7 +680,7 @@ async fn reused_column_name_does_not_match_old_snapshot_field_id() {
 }
 
 #[tokio::test]
-async fn null_and_or_filters_fall_back_without_pruning() {
+async fn range_or_prunes_but_unsupported_arms_and_null_fall_back() {
     let counters = ReadCounters::default();
     let (table, paths) = three_file_table(counters.clone(), "memory://scan-fallback").await;
     let pinned = PinnedTable::pin(table, None, None).unwrap();
@@ -694,10 +694,17 @@ async fn null_and_or_filters_fall_back_without_pruning() {
     .await);
     let or_paths = path_bytes(&counters, &paths);
     assert_eq!(or_rows, (20..30).collect::<Vec<_>>());
-    assert!(
-        or_paths.iter().all(|&bytes| bytes > 0),
-        "OR filter must fall back without pruning: {or_paths:?}"
-    );
+    assert_eq!(&or_paths[..2], &[0, 0]);
+    assert!(or_paths[2] > 0);
+
+    counters.reset();
+    let fallback = ids(&batches(
+        &ctx,
+        "SELECT ID FROM DB.S.T WHERE K < 1 OR ABS(K) >= 200 ORDER BY ID",
+    )
+    .await);
+    assert_eq!(fallback, [0].into_iter().chain(20..30).collect::<Vec<_>>());
+    assert!(path_bytes(&counters, &paths).iter().all(|&bytes| bytes > 0));
 
     counters.reset();
     let null_rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K IS NULL ORDER BY ID").await);
@@ -930,6 +937,8 @@ async fn sparse_equalities_skip_the_middle_file() {
     for predicate in [
         "K IN (1, 201, 201)",
         "K = 1 OR 201 = K",
+        "K < 2 OR K >= 201",
+        "K <= 1 OR K > 200",
         "K IN (0,1,2,3,4,200,201,202,203,204)",
         "K IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215)",
     ] {
@@ -938,7 +947,8 @@ async fn sparse_equalities_skip_the_middle_file() {
         let reference = ids(&batches(
             &ctx,
             &sql.replacen("WHERE K", "WHERE ABS(K)", 1)
-                .replace("= K", "= ABS(K)"),
+                .replace("= K", "= ABS(K)")
+                .replace("OR K ", "OR ABS(K) "),
         )
         .await);
         let full = path_bytes(&counters, &paths);
@@ -964,7 +974,12 @@ async fn one_percent_sparse_selection_skips_row_groups() {
     counters.reset();
     let actual = batches(&ctx, sql).await;
     let filtered = counters.path(&path);
-    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered}");
+    counters.reset();
+    let narrow = batches(&ctx, &sql.replace("K, PAYLOAD", "K")).await;
+    let key_only = counters.path(&path);
+    assert_eq!(row_keys(&narrow), row_keys(&actual));
+    assert!(key_only > 0 && key_only < filtered);
+    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered} key_only={key_only}");
     assert_eq!(row_keys(&actual), vec![7, 87, 257]);
     assert_eq!(row_keys(&actual), row_keys(&reference));
     assert!(filtered > 0 && filtered < full);

@@ -32,6 +32,7 @@ pub mod explain;
 mod formats;
 pub(crate) mod functions;
 pub mod gc;
+mod hot_count;
 pub mod load;
 pub mod metadata;
 pub mod ml;

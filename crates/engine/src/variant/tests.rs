@@ -3970,3 +3970,50 @@ async fn normal_secure_views_and_explain_keep_variant_types() {
     assert!(text.contains("is_null_value"), "{text}");
     assert!(!text.contains("__lh_value_is_null_value"), "{text}");
 }
+
+#[tokio::test]
+async fn collection_constructors_distinguish_sql_and_json_nulls() {
+    let ctx = SessionContext::new();
+    register(&ctx);
+    let rows=run_rewritten(&ctx,r#"SELECT
+        TO_JSON(OBJECT_CONSTRUCT_KEEP_NULL('a', NULL)) AS a,
+        TO_JSON(OBJECT_CONSTRUCT('a', NULL)) AS b,
+        TO_JSON(ARRAY_CONSTRUCT_COMPACT(NULL,PARSE_JSON('null'),'null')) AS c,
+        TO_JSON(OBJECT_DELETE(PARSE_JSON('{"x":12345678901234567890123456789012345678,"y":null}'),'y')) AS d,
+        TO_JSON(ARRAY_CAT(PARSE_JSON('[null]'),PARSE_JSON('[3]'))) AS e,
+        STRIP_NULL_VALUE(PARSE_JSON('null')) AS f"#).await;
+    assert_eq!(
+        rows[0],
+        [
+            Some(r#"{"a":null}"#.into()),
+            Some("{}".into()),
+            Some(r#"[null,"null"]"#.into()),
+            Some(r#"{"x":12345678901234567890123456789012345678}"#.into()),
+            Some("[null,3]".into()),
+            None
+        ]
+    );
+}
+
+#[tokio::test]
+async fn outer_flatten_keeps_empty_parents_and_distinguishes_json_null() {
+    let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"a":[[],[null],[1]]}"#))]);
+    let (_, _, rows) = run_catalog(
+        &ctx,
+        &catalog,
+        r#"SELECT "F"."INDEX" AS "I","G"."INDEX" AS "J","G"."VALUE","G"."THIS"
+    FROM "D"."S"."T" AS "E", LATERAL FLATTEN(INPUT=>"E"."PAYLOAD":a) AS "F",
+    LATERAL FLATTEN(INPUT=>"F"."VALUE", OUTER=>TRUE) AS "G" ORDER BY "F"."INDEX""#,
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            expected_row(&[Some("0"), None, None, None]),
+            expected_row(&[Some("1"), Some("0"), Some("null"), Some("[null]")]),
+            expected_row(&[Some("2"), Some("0"), Some("1"), Some("[1]")])
+        ]
+    );
+    let standalone=run_rewritten(&ctx,"SELECT f.\"INDEX\", f.\"VALUE\", f.\"THIS\" FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('{}'),OUTER=>TRUE)) f").await;
+    assert_eq!(standalone, vec![expected_row(&[None, None, None])]);
+}

@@ -322,6 +322,10 @@ pub async fn admit() -> Ticket {
     runtime().queue.admit().await
 }
 
+pub(crate) fn group_budget() -> usize {
+    runtime().settings.memory_limit.unwrap_or(usize::MAX)
+}
+
 /// 並列度の設定（なければ `None`、DataFusionの既定のCPUの数）。
 pub fn target_partitions() -> Option<usize> {
     runtime().settings.target_partitions

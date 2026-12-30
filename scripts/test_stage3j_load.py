@@ -7,7 +7,7 @@ from decimal import Decimal
 import duckdb
 from stage3i import CATEGORIES
 from stage3j_concurrent import expected, summary
-from stage3j_load import check, sqls
+from stage3j_load import check, range_checks, sqls
 
 
 class WorkloadTest(unittest.TestCase):
@@ -22,6 +22,19 @@ class WorkloadTest(unittest.TestCase):
                     check(label, n, rows)
                     with self.assertRaises(AssertionError):
                         check(label, n, rows[:-1])
+
+    def test_disjoint_ranges(self):
+        with duckdb.connect() as db:
+            n = 1200000
+            db.execute(
+                f"CREATE TABLE mart_sales AS SELECT i AS id,i%7+1 AS units FROM range({n}) t(i)"
+            )
+            phases = []
+            range_checks(db, n, phases.append)
+            self.assertEqual(phases, ["full", "narrow", "wide"])
+            db.execute("UPDATE mart_sales SET units=0 WHERE id=0")
+            with self.assertRaises(AssertionError):
+                range_checks(db, n, phases.append)
 
     def test_skew_is_not_just_a_row_count(self):
         with self.assertRaises(AssertionError):

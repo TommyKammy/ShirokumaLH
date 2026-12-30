@@ -20,13 +20,125 @@ pub(crate) fn optimize(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan
         .transform_up(|node| {
             if let LogicalPlan::Aggregate(a) = &node
-                && let Some(replacement) = split(a)
+                && let Some(replacement) = split(a).or_else(|| compact_group(a))
             {
                 return Ok(Transformed::yes(replacement));
             }
             Ok(Transformed::no(node))
         })?
         .data)
+}
+
+// A signed remainder has magnitude strictly smaller than its divisor.
+// Narrow only the hash key, then restore the original group field before
+// parent expressions see it. Keep aggregate arguments untouched.
+fn compact_group(a: &Aggregate) -> Option<LogicalPlan> {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    let [e] = a.group_expr.as_slice() else {
+        return None;
+    };
+    let Expr::BinaryExpr(b) = e else {
+        return None;
+    };
+    if b.op != Operator::Modulo || a.schema.field(0).data_type() != &DataType::Int64 {
+        return None;
+    }
+    let Expr::Literal(ScalarValue::Int64(Some(divisor)), _) = b.right.as_ref() else {
+        return None;
+    };
+    if !(1..=i32::MAX as u64 + 1).contains(&divisor.unsigned_abs()) {
+        return None;
+    }
+    // Narrow keys can change hash partitioning and the spill schedule.
+    // Keep the original plan when two signed domains at an estimated
+    // 128 bytes per group would exceed the configured pool.
+    if divisor.unsigned_abs() > (crate::runtime::group_budget() / 256) as u64 {
+        return None;
+    }
+    let key = cast(e.clone(), DataType::Int32).alias("__lh_compact_key");
+    let inner = Aggregate::try_new(a.input.clone(), vec![key], a.aggr_expr.clone()).ok()?;
+    if inner.schema.fields().len() != a.schema.fields().len() {
+        return None;
+    }
+    let mut fields = inner
+        .schema
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect::<Vec<_>>();
+    fields[0] = cast(fields[0].clone(), DataType::Int64).alias(a.schema.field(0).name());
+    Some(LogicalPlan::Projection(
+        Projection::try_new_with_schema(
+            fields,
+            Arc::new(LogicalPlan::Aggregate(inner)),
+            a.schema.clone(),
+        )
+        .ok()?,
+    ))
+}
+
+// A literal arm alone does not imply skew (e.g. WHEN id<0 THEN 0 ELSE id).
+// Require a bounded cold domain too. Budget for both signs of the
+// remainder, NULL and the hot literal. This is a cost heuristic, not a
+// reservation against other concurrent statements.
+fn bounded_case(expr: Expr) -> bool {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    let Expr::Case(case) = expr.unalias() else {
+        return false;
+    };
+    let [(_, hot)] = case.when_then_expr.as_slice() else {
+        return false;
+    };
+    if !matches!(hot.as_ref(), Expr::Literal(ScalarValue::Int64(Some(_)), _)) {
+        return false;
+    }
+    let Some(mut cold) = case.else_expr.as_deref() else {
+        return false;
+    };
+    if let Expr::BinaryExpr(b) = cold
+        && b.op == Operator::Plus
+    {
+        cold = match (b.left.as_ref(), b.right.as_ref()) {
+            (Expr::Literal(_, _), e) | (e, Expr::Literal(_, _)) => e,
+            _ => return false,
+        };
+    }
+    // The numeric analyzer lowers BIGINT addition to a checked UDF
+    // and inserts an explicit cast around its remainder argument.
+    if let Expr::ScalarFunction(f) = cold
+        && f.func.name() == "shirokuma_checked_add"
+    {
+        cold = match f.args.as_slice() {
+            [Expr::Literal(_, _), e] | [e, Expr::Literal(_, _)] => e,
+            _ => return false,
+        };
+    }
+    if let Expr::Cast(c) = cold
+        && c.field.data_type() == &DataType::Int64
+    {
+        cold = &c.expr;
+    }
+    let Expr::BinaryExpr(b) = cold else {
+        return false;
+    };
+    let Expr::Literal(ScalarValue::Int64(Some(n)), _) = b.right.as_ref() else {
+        return false;
+    };
+    let limit = crate::runtime::group_budget().min(384 * 1024 * 1024);
+    b.op == Operator::Modulo && *n != 0 && n.unsigned_abs() < (limit / 384) as u64
+}
+
+// A CASE branch mapping many inputs to one literal is a candidate for
+// skew reduction. Inspect only the actual equijoin key through aliases.
+fn concentrated(plan: &LogicalPlan, index: usize) -> bool {
+    match plan {
+        LogicalPlan::SubqueryAlias(a) => concentrated(&a.input, index),
+        LogicalPlan::Filter(f) => concentrated(&f.input, index),
+        LogicalPlan::Projection(p) => bounded_case(p.expr[index].clone()),
+        _ => false,
+    }
 }
 
 fn split(a: &Aggregate) -> Option<LogicalPlan> {
@@ -52,6 +164,38 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
     {
         return None;
     }
+    // If grouping only by dimension attributes, retain the hidden join
+    // key in the partial count and drop it in the final SUM. AVG cannot
+    // use this path because different partial counts need weights.
+    let mut reversed;
+    let mut hidden = false;
+    let mut j = j;
+    let count_only = matches!(a.aggr_expr.as_slice(), [e] if matches!(
+        e.clone().unalias(), Expr::AggregateFunction(f) if Arc::ptr_eq(&f.func, &count_udaf())
+        && matches!(f.params.args.as_slice(), [Expr::Literal(v, _)] if !v.is_null())
+    ));
+    let groups_on = |side: &LogicalPlan| {
+        a.group_expr
+            .iter()
+            .all(|e| matches!(e, Expr::Column(c) if side.schema().index_of_column(c).is_ok()))
+    };
+    if let [(Expr::Column(l), Expr::Column(r))] = j.on.as_slice()
+        && j.join_type == JoinType::Inner
+        && !a.group_expr.is_empty()
+        && count_only
+    {
+        if groups_on(&j.left) && concentrated(&j.right, j.right.schema().index_of_column(r).ok()?) {
+            reversed = j.clone();
+            std::mem::swap(&mut reversed.left, &mut reversed.right);
+            reversed.on = vec![(Expr::Column(r.clone()), Expr::Column(l.clone()))];
+            j = &reversed;
+            hidden = true;
+        } else {
+            hidden = groups_on(&j.right)
+                && concentrated(&j.left, j.left.schema().index_of_column(l).ok()?);
+        }
+    }
+    let mut keys = vec![];
     for (left, right) in &j.on {
         let (Expr::Column(l), Expr::Column(r)) = (left, right) else {
             return None;
@@ -61,10 +205,13 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         j.left.schema().index_of_column(l).ok()?;
         j.right.schema().index_of_column(r).ok()?;
         if !a.group_expr.contains(left) {
-            return None;
+            if !hidden {
+                return None;
+            }
+            keys.push(left.clone());
         }
     }
-    let mut keys = vec![];
+
     for e in &a.group_expr {
         let Expr::Column(c) = e else {
             return None;
@@ -159,10 +306,22 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         });
     }
     let first = Aggregate::try_new(j.left.clone(), keys, partial).ok()?;
+    // A mixed batch can retain every fact row. Keep the dimension on
+    // DataFusion's build side for the weighted inner join.
+    let fact = Arc::new(crate::hot_count::weighted(first, hidden));
+    let (left, right, on) = if hidden && matches!(fact.as_ref(), LogicalPlan::Extension(_)) {
+        (
+            j.right.clone(),
+            fact,
+            j.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect(),
+        )
+    } else {
+        (fact, j.right.clone(), j.on.clone())
+    };
     let joined = Join::try_new(
-        Arc::new(LogicalPlan::Aggregate(first)),
-        j.right.clone(),
-        j.on.clone(),
+        left,
+        right,
+        on,
         None,
         j.join_type,
         j.join_constraint,
@@ -206,6 +365,104 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
 mod tests {
     use super::*;
     use datafusion::arrow::util::display::array_value_to_string;
+    #[tokio::test]
+    async fn bounded_remainder_group_preserves_signed_values() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for (divisor, compact) in [
+            (
+                2147483648_i64,
+                crate::runtime::group_budget() / 256 >= 2147483648,
+            ),
+            (2147483649, false),
+        ] {
+            let df=ctx.sql(&format!("SELECT v%{divisor} AS k,COUNT(*) FROM (VALUES (-2147483647),(2147483647),(NULL),(-2147483647)) t(v) GROUP BY v%{divisor} ORDER BY k NULLS LAST")).await.unwrap();
+            let plan = df.clone().into_optimized_plan().unwrap();
+            let optimized = optimize(plan.clone()).unwrap();
+            assert_eq!(
+                optimized
+                    .display_indent()
+                    .to_string()
+                    .contains("__lh_compact_key"),
+                compact,
+                "{}",
+                plan.display_indent()
+            );
+            let batches = df.collect().await.unwrap();
+            assert_eq!(batches[0].schema().fields(), plan.schema().fields());
+            let values: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    (0..b.num_rows()).map(|i| array_value_to_string(b.column(0), i).unwrap())
+                })
+                .collect();
+            assert_eq!(values, ["-2147483647", "2147483647", ""]);
+        }
+    }
+    #[tokio::test]
+    async fn skew_count() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for sql in [
+            "CREATE TABLE sales (id BIGINT, units BIGINT)",
+            "INSERT INTO sales VALUES (0,1),(0,1),(1,2),(2,3),(NULL,4)",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let sql = "SELECT d.wt, COUNT(*) FROM (SELECT id AS k, units AS wt FROM sales WHERE id<=1) d JOIN (SELECT CASE WHEN id<2 THEN 0 ELSE 1+(id-2)%100 END AS k FROM sales) f ON d.k=f.k GROUP BY d.wt ORDER BY d.wt";
+        for cold in ["id", "id%2000000000"] {
+            let unbounded = ctx
+                .sql(&sql.replace("1+(id-2)%100", cold))
+                .await
+                .unwrap()
+                .into_optimized_plan()
+                .unwrap();
+            assert!(
+                !optimize(unbounded)
+                    .unwrap()
+                    .display_indent()
+                    .to_string()
+                    .contains("HotCount")
+            );
+        }
+        let df = ctx.sql(sql).await.unwrap();
+        let plan = df.clone().into_optimized_plan().unwrap();
+        let optimized = optimize(plan.clone()).unwrap();
+        assert!(
+            optimized.display_indent().to_string().contains("HotCount"),
+            "{}",
+            plan.display_indent()
+        );
+        // The fact input can still contain millions of cold rows. Building
+        // on that side exhausted the 384 MiB pool in the 100M-row run.
+        let mut checked = false;
+        optimized.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                assert!(matches!(join.right.as_ref(), LogicalPlan::Extension(e) if e.node.name()=="HotCount"));
+                checked = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }).unwrap();
+        assert!(checked);
+        let nulls = ctx
+            .sql(&sql.replace("COUNT(*)", "COUNT(NULL)"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(nulls.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        for batch in nulls {
+            for i in 0..batch.num_rows() {
+                assert_eq!(array_value_to_string(batch.column(1), i).unwrap(), "0");
+            }
+        }
+        let batches = df.collect().await.unwrap();
+        assert_eq!(batches[0].schema().fields(), plan.schema().fields());
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows()).map(|i| array_value_to_string(b.column(1), i).unwrap()))
+            .collect();
+        assert_eq!(values, ["6", "1"]);
+    }
 
     #[tokio::test]
     async fn split_inner_join_preserves_duplicate_keys_nulls_and_schema() {

@@ -673,7 +673,12 @@ impl<'a> ExprTypes<'a> {
                 };
                 let args = function_exprs(f).unwrap_or_default();
                 let fixed = match name.as_str() {
-                    "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
+                    "OBJECT_CONSTRUCT" | "OBJECT_CONSTRUCT_KEEP_NULL" | "OBJECT_DELETE" => {
+                        Some("OBJECT".to_string())
+                    }
+                    "STRIP_NULL_VALUE" | "PARSE_JSON" | "TRY_PARSE_JSON" => {
+                        Some("VARIANT".to_string())
+                    }
                     "TO_JSON" | "CHAR" | "CHR" | "SOUNDEX" | "SOUNDEX_P123" => {
                         Some("VARCHAR".to_string())
                     }
@@ -683,9 +688,12 @@ impl<'a> ExprTypes<'a> {
                     | "BITOR_AGG" | "BITXOR_AGG" => Some("BIGINT".to_string()),
                     "BOOLAND" | "BOOLOR" | "BOOLXOR" | "BOOLNOT" | "BOOLAND_AGG" | "BOOLOR_AGG"
                     | "BOOLXOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => Some("BOOLEAN".to_string()),
-                    "ARRAY_COMPACT" | "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => {
-                        Some("ARRAY".to_string())
-                    }
+                    "ARRAY_CONSTRUCT_COMPACT"
+                    | "ARRAY_CAT"
+                    | "ARRAY_COMPACT"
+                    | "ARRAY_REVERSE"
+                    | "OBJECT_KEYS"
+                    | "SPLIT" => Some("ARRAY".to_string()),
                     "YEAR" | "MONTH" | "DAY" | "DAYOFYEAR" | "DAYOFMONTH" | "DAYOFWEEK"
                     | "DAYOFWEEKISO" | "WEEK" | "WEEKISO" | "WEEKOFYEAR" | "YEAROFWEEK"
                     | "YEAROFWEEKISO" | "QUARTER"

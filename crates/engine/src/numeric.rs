@@ -590,7 +590,9 @@ impl ScalarUDFImpl for OffsetAware {
             && types
                 .iter()
                 .any(|t| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8))
-            && types.iter().any(|t| matches!(t, DataType::Decimal128(..)))
+            && types
+                .iter()
+                .any(|t| matches!(t, DataType::Decimal128(..)) || t.is_integer())
         {
             // Reserve NUMBER(18,5) for text, keeping the other operands' integral digits.
             let mut whole = 13i16;
@@ -603,13 +605,17 @@ impl ScalarUDFImpl for OffsetAware {
                         scale = scale.max(*s);
                     }
                     DataType::Null | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {}
+                    DataType::UInt64 => whole = whole.max(20),
+                    t if t.is_integer() => whole = whole.max(19),
                     _ => exact = false,
                 }
             }
             let precision = whole + i16::from(scale);
-            if exact && precision <= 38 {
+            // Keep fractional digits even when the theoretical common range
+            // exceeds 38 digits. Out-of-range values must fail the decimal cast.
+            if exact {
                 return Ok(vec![
-                    DataType::Decimal128(precision as u8, scale);
+                    DataType::Decimal128(precision.min(38) as u8, scale);
                     types.len()
                 ]);
             }
@@ -821,7 +827,7 @@ impl ScalarUDFImpl for OffsetAware {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct PairCast(DataType, Signature);
+struct PairCast(DataType, Signature, String);
 impl ScalarUDFImpl for PairCast {
     fn name(&self) -> &str {
         "__lh_pair_cast"
@@ -838,7 +844,7 @@ impl ScalarUDFImpl for PairCast {
         let a = input
             .clone()
             .into_array(if scalar { 1 } else { args.number_rows })?;
-        let out = crate::formats::native_pairs(&a, &self.0)?;
+        let out = crate::formats::session_pairs(&a, &self.0, &self.2)?;
         if scalar {
             Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
         } else {
@@ -847,7 +853,12 @@ impl ScalarUDFImpl for PairCast {
     }
 }
 
-fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) -> Result<bool> {
+fn align_branches(
+    branches: Vec<&mut Expr>,
+    schema: &DFSchema,
+    extreme: bool,
+    zone: &str,
+) -> Result<bool> {
     let types = branches
         .iter()
         .map(|e| e.get_type(schema))
@@ -918,6 +929,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
             *branch = ScalarUDF::new_from_impl(PairCast(
                 target.clone(),
                 Signature::any(1, Volatility::Immutable),
+                zone.to_owned(),
             ))
             .call(vec![branch.clone()]);
             changed = true;
@@ -926,8 +938,57 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
     Ok(changed)
 }
 
-fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    rewrite_with_formats(expr, schema, &Default::default())
+// Use the same checked significand parser as TO_DECIMAL. Arrow string
+// casts can accept an empty mantissa or wrap before the precision check.
+fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Expr {
+    let udf = datafusion::logical_expr::create_udf(
+        &format!("__lh_numeric_text_{p}_{s}_{bigint}"),
+        vec![source],
+        DataType::Decimal128(p, s),
+        Volatility::Immutable,
+        Arc::new(move |args| {
+            use datafusion::arrow::array::{Array, Decimal128Array};
+            let scalar = matches!(args[0], ColumnarValue::Scalar(_));
+            let input = args[0].cast_to(&DataType::Utf8, None)?;
+            let arrays = ColumnarValue::values_to_arrays(&[input])?;
+            let mut out = Decimal128Array::builder(arrays[0].len());
+            use datafusion::arrow::array::AsArray;
+            for text in arrays[0].as_string::<i32>().iter() {
+                let Some(text) = text else {
+                    out.append_null();
+                    continue;
+                };
+                let value = crate::functions::parse_fixed_text(text, p, s).ok_or_else(|| {
+                    let t = text.trim();
+                    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
+                    let (mantissa, exponent) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
+                    let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+                    if (!a.is_empty() || !b.is_empty())
+                        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                        && exponent.parse::<i32>().is_ok()
+                    {
+                        DataFusionError::Execution("Decimal overflow".into())
+                    } else {
+                        datafusion::arrow::error::ArrowError::CastError(
+                            "Invalid numeric text".into(),
+                        )
+                        .into()
+                    }
+                })?;
+                if bigint && i64::try_from(value).is_err() {
+                    return Err(DataFusionError::Execution("BIGINT overflow".into()));
+                }
+                out.append_value(value);
+            }
+            let a = out.finish().with_precision_and_scale(p, s)?;
+            if scalar {
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&a, 0)?))
+            } else {
+                Ok(ColumnarValue::Array(Arc::new(a)))
+            }
+        }),
+    );
+    udf.call(vec![expr])
 }
 
 fn rewrite_with_formats(
@@ -935,6 +996,7 @@ fn rewrite_with_formats(
     schema: &DFSchema,
     formats: &std::collections::BTreeMap<String, String>,
 ) -> Result<Transformed<Expr>> {
+    let zone = formats.get("TIMEZONE").map_or("UTC", String::as_str);
     expr.transform_up(|e| {
         // SQL planning can see an AVG before the aggregate analyzer replaces
         // it. Recompute wide products using the analyzed child scales.
@@ -979,6 +1041,66 @@ fn rewrite_with_formats(
                 }
             }
         }
+        // Preserve BIGINT for integral text constants with integer alternatives.
+        if let Expr::ScalarFunction(f) = &mut e
+            && f.name() == "coalesce"
+        {
+            let types = f
+                .args
+                .iter()
+                .map(|a| a.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            // NULLIF can only return its first argument or NULL. Leave
+            // that comparison intact and classify all alternatives together.
+            let integral = |arg: &Expr| {
+                let value = match arg {
+                    Expr::ScalarFunction(g) if g.name() == "nullif" => g.args.first(),
+                    e => Some(e),
+                };
+                matches!(value,Some(Expr::Literal(v,_)) if v.try_as_str().flatten().is_some_and(|s|{
+                    let digits=s.strip_prefix(['-','+']).unwrap_or(s);
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }))
+            };
+            if types.contains(&DataType::Int64)
+                && f.args
+                    .iter()
+                    .zip(&types)
+                    .all(|(a, t)| matches!(t, DataType::Int64 | DataType::Null) || integral(a))
+            {
+                for (arg, t) in f.args.iter_mut().zip(types) {
+                    if !matches!(t, DataType::Int64 | DataType::Null) {
+                        *arg = cast(checked_text(arg.clone(), t, 19, 0, true), DataType::Int64);
+                        comparison_changed = true;
+                    }
+                }
+            }
+        }
+        // MERGE lowers COALESCE to CASE before the normal plan coercion pass.
+        if let Expr::ScalarFunction(f) = &mut e
+            && f.name() == "coalesce"
+        {
+            let types = f
+                .args
+                .iter()
+                .map(|a| a.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            if types
+                .iter()
+                .any(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View))
+                && let Some(DataType::Decimal128(p, s)) =
+                    f.func.inner().coerce_types(&types)?.first().cloned()
+            {
+                for (arg, t) in f.args.iter_mut().zip(types) {
+                    if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+                        *arg = checked_text(arg.clone(), t, p, s, false);
+                    } else if t != DataType::Decimal128(p, s) {
+                        *arg = cast(arg.clone(), DataType::Decimal128(p, s));
+                    }
+                }
+                comparison_changed = true;
+            }
+        }
         let changed = match &mut e {
             Expr::Case(c) => align_branches(
                 c.when_then_expr
@@ -988,6 +1110,7 @@ fn rewrite_with_formats(
                     .collect(),
                 schema,
                 false,
+                zone,
             )?,
             Expr::ScalarFunction(f)
                 if matches!(
@@ -1000,7 +1123,7 @@ fn rewrite_with_formats(
                 ) =>
             {
                 let extreme = f.name() != "coalesce";
-                align_branches(f.args.iter_mut().collect(), schema, extreme)?
+                align_branches(f.args.iter_mut().collect(), schema, extreme, zone)?
             }
             _ => false,
         };
@@ -1035,6 +1158,7 @@ fn rewrite_with_formats(
                 ScalarUDF::new_from_impl(PairCast(
                     c.field.data_type().clone(),
                     Signature::any(1, Volatility::Immutable),
+                    zone.to_owned(),
                 ))
                 .call(vec![*c.expr.clone()]),
             ));
@@ -1073,7 +1197,7 @@ fn rewrite_with_formats(
             if matches!(w.fun.name(), "lag" | "lead")
                 && let [value, _, fallback] = w.params.args.as_mut_slice()
             {
-                changed |= align_branches(vec![value, fallback], schema, false)?;
+                changed |= align_branches(vec![value, fallback], schema, false, zone)?;
             }
             for key in w
                 .params
@@ -1268,8 +1392,12 @@ fn rewrite_with_formats(
 /// Apply the integer overflow and division rules to a standalone expression
 /// that is not part of a full LogicalPlan (MERGE evaluates assignments as
 /// physical expressions directly).
-pub(crate) fn rewrite_expr(expr: Expr, schema: &DFSchema) -> Result<Expr> {
-    Ok(rewrite_division(expr, schema)?.data)
+pub(crate) fn rewrite_expr(
+    expr: Expr,
+    schema: &DFSchema,
+    formats: &std::collections::BTreeMap<String, String>,
+) -> Result<Expr> {
+    Ok(rewrite_with_formats(expr, schema, formats)?.data)
 }
 
 // DataFusion accepts one DISTINCT key. Make a typed tuple, with a null
@@ -1563,6 +1691,11 @@ fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<L
                             ScalarUDF::new_from_impl(PairCast(
                                 target.clone(),
                                 Signature::any(1, Volatility::Immutable),
+                                rules
+                                    .0
+                                    .get("TIMEZONE")
+                                    .cloned()
+                                    .unwrap_or_else(|| "UTC".into()),
                             ))
                             .call(vec![e])
                             .alias(col.name),
@@ -2193,7 +2326,7 @@ impl ExprPlanner for WideProduct {
                 Box::new(expr.right),
             ));
             return Ok(PlannerResult::Planned(
-                rewrite_division(binary, schema)?.data,
+                rewrite_with_formats(binary, schema, &Default::default())?.data,
             ));
         }
         Ok(PlannerResult::Original(expr))

@@ -290,6 +290,11 @@ if [[ "${1:-}" == --type-perf ]]; then
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_type_perf.py "$edge" "${pids[0]}" "$2"
   exit 0
 fi
+if [[ "${1:-}" == --3k-json ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
+  exit 0
+fi
 if [[ "${1:-}" == --type-contract ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3f_types.py "$edge" "$work"

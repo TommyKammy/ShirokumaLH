@@ -870,3 +870,80 @@ async fn dynamic_interval_preserves_time_in_both_orders() {
     }
     assert_eq!(batches[0].column(3).data_type(), &DataType::Date32);
 }
+
+#[tokio::test]
+async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
+    let b=run("SELECT coalesce(s,1) AS simple,coalesce(s,cast(1 as decimal(38,0))) FROM (VALUES ('12.375'),('-0.0625'),(NULL)) AS x(s)").await.unwrap();
+    for a in b[0].columns() {
+        let a = a.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(a.scale(), 5);
+        assert_eq!(
+            a.iter().collect::<Vec<_>>(),
+            [Some(1237500), Some(-6250), Some(100000)]
+        );
+    }
+    assert_eq!(b[0].column(0).data_type(), &DataType::Decimal128(24, 5));
+    assert_eq!(b[0].column(1).data_type(), &DataType::Decimal128(38, 5));
+    for text in ["invalid", "", "-", "+", " . "] {
+        let err = run(&format!("SELECT coalesce('{text}',1)"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValueForType, "{err}");
+    }
+    for text in [
+        "1000000000000000000000000000000000.0",
+        "3618502788666131106986593281521497120414687020801267626233049500247285301248.000000",
+    ] {
+        let err = run(&format!(
+            "SELECT coalesce('{text}',cast(1 as decimal(38,0)))"
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    }
+    let max =
+        run("SELECT coalesce('999999999999999999999999999999999.99999',cast(1 as decimal(38,0)))")
+            .await
+            .unwrap();
+    assert_eq!(
+        max[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        10i128.pow(38) - 1
+    );
+    for text in ["9223372036854775808", "-9223372036854775809"] {
+        let err = run(&format!("SELECT coalesce('{text}',1)"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    }
+    for sql in [
+        "SELECT coalesce('9223372036854775808','0.5',1)",
+        "SELECT coalesce('9223372036854775808',s,1) FROM (VALUES ('1')) AS x(s)",
+    ] {
+        let b = run(sql).await.unwrap();
+        let a = b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(a.data_type(), &DataType::Decimal128(24, 5));
+        assert_eq!(a.value(0), 9223372036854775808i128 * 100000);
+    }
+    for n in [i64::MAX, i64::MIN] {
+        let b = run(&format!("SELECT coalesce('{n}',1)")).await.unwrap();
+        assert_eq!(
+            b[0].column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            n
+        );
+    }
+    let err=run("SELECT coalesce(cast(NULL as varchar),cast('99999999999999999999999999999999999999' as decimal(38,0)))").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
