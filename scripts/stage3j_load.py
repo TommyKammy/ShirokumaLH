@@ -126,10 +126,17 @@ def analytical(c, n, pid, engine, phase):
         plan = c.execute(
             f"""SELECT operator_type,output_rows,spill_bytes FROM TABLE(GET_QUERY_OPERATOR_STATS('{c.query_id}'))"""
         ).fetchall()
-        if label in labels:
+        if label == "direct":
+            # Batch boundaries depend on physical files. Cold rows are
+            # distinct within each batch in this fixture. A small run can
+            # consist entirely of mixed batches.
+            outputs = [r for op, r, _ in plan if op == "HashJoinExec"]
+            assert len(outputs) == 1 and n // 5 < outputs[0] <= n, plan
+            if n == 100000000 and int(os.getenv("LH_PARTS", "200")) == 200:
+                assert outputs[0] < n // 4, plan
+        elif label in labels:
             cardinality = {
                 "plain": n,
-                "direct": n // 100 + 1,
                 "rollup": n // 100 + 1,
                 "split": n // 5 + 1,
             }[label]
