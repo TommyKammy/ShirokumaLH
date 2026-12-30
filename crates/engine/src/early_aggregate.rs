@@ -99,6 +99,21 @@ fn bounded_case(expr: Expr) -> bool {
             _ => return false,
         };
     }
+    // The numeric analyzer lowers BIGINT addition to a checked UDF
+    // and inserts an explicit cast around its remainder argument.
+    if let Expr::ScalarFunction(f) = cold
+        && f.func.name() == "shirokuma_checked_add"
+    {
+        cold = match f.args.as_slice() {
+            [Expr::Literal(_, _), e] | [e, Expr::Literal(_, _)] => e,
+            _ => return false,
+        };
+    }
+    if let Expr::Cast(c) = cold
+        && c.field.data_type() == &DataType::Int64
+    {
+        cold = &c.expr;
+    }
     let Expr::BinaryExpr(b) = cold else {
         return false;
     };
