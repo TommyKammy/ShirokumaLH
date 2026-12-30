@@ -108,7 +108,7 @@ def expected(n, changes):
 
 def snapshots(c):
     return c.execute(
-        "SELECT count(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_RELEASE'))"
+        "SELECT count(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_FILES'))"
     ).fetchone()[0]
 
 
@@ -164,8 +164,8 @@ def probe(c, versions, customers):
     return v
 
 
-def check(c, version, customers, monthly_rows):
-    assert snapshots(c) == version
+def check(c, version, customers, monthly_rows, base):
+    assert snapshots(c) == base + version
     actual = c.execute(
         "SELECT batch,kind,count(*) FROM commerce_release GROUP BY batch,kind"
     ).fetchall()
@@ -231,6 +231,8 @@ def run(port, work):
             CROSS JOIN (VALUES (DATE '2023-01-01','base'),(DATE '2025-01-01','gold')) v(dt,tier) WHERE id<{customers}""")
         invoke("first", "run", 0, 1, history_only=True)
         setup_release(c)
+        base = snapshots(c)
+        print("CLUSTER snapshots", base, flush=True)
         release(c, 1)
         c.execute("""CREATE VIEW monthly AS SELECT valid_from AS sold_month, segment AS category,
             remaining AS lines, CAST(net*0.01 AS NUMBER(20,2)) AS net_sales FROM commerce_release WHERE kind='MONTH'""")
@@ -239,7 +241,7 @@ def run(port, work):
         new = expected(
             n, {**{key: (i + 1) * 100 for i, key in enumerate(keys)}, 23: -8, 1: None}
         )
-        check(c, 1, customers, old[0])
+        check(c, 1, customers, old[0], base)
         print("OK initial", n, customers, flush=True)
         writers = []
         for i, key in enumerate(keys):
@@ -352,11 +354,11 @@ def run(port, work):
                     assert timing["domain_overlap"]
                 v = 1 if phase == "before" else 2
                 assert probe(c, (old, new), customers) == v
-                check(c, v, customers, (old, new)[v - 1][0])
+                check(c, v, customers, (old, new)[v - 1][0], base)
                 print("OK crash", phase, flush=True)
             seen()
         release(c, 2)
-        check(c, 2, customers, new[0])
+        check(c, 2, customers, new[0], base)
         # A previously paid receipt must not disappear on retry.
         try:
             publish(c, ORDERS, [], OPENING, 2, monthly=monthly)
@@ -378,7 +380,7 @@ def run(port, work):
         else:
             raise AssertionError("replaced receipt accepted")
         assert probe(c, (old, new), customers) == 2
-        assert snapshots(c) == 2
+        assert snapshots(c) == base + 2
         timing["commit_window_ms"] = timing.pop("merge_ms")
         print("OK replay", timing, flush=True)
 

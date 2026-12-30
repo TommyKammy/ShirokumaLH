@@ -222,6 +222,11 @@ fi
 if [[ "${1:-}" == --3i-publication ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_publication.py "$edge" "$work"
+  if [[ -n "${LH_LAYOUT_PYTHON:-}" ]]; then
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+    PYTHONPATH=clients/python "$LH_LAYOUT_PYTHON" -B scripts/stage3j_release.py
+  fi
   exit 0
 fi
 if [[ "${1:-}" == --3i-history ]]; then
