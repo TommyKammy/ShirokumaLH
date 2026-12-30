@@ -4360,7 +4360,21 @@ impl Engine {
         let Some(filter) = u.selection.as_ref() else {
             return Ok(());
         };
+        fn equality(e: &Expr) -> bool {
+            matches!(e, Expr::BinaryOp {left, op: BinaryOperator::Eq, right}
+                if column(left) && number(right))
+        }
         let point = match filter {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                equality(left)
+                    && equality(right)
+                    && matches!(left.as_ref(), Expr::BinaryOp {left,..}
+                    if matches!(left.as_ref(), Expr::Identifier(id) if id.value.eq_ignore_ascii_case("id")))
+            }
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,

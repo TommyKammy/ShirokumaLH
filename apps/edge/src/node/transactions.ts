@@ -220,7 +220,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           }
           const plan = core.call({op:"session_batch", statements:state.statements});
           const single = state.statements.length === 1 ? state.statements[0]! : "";
-          const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+$/i.test(single)
+          const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+(?: AND [a-z_][a-z0-9_]*=[0-9]+)?$/i.test(single)
             && (!state.pending || state.prepared === single);
           // Older pending operations were always MERGEs. Never change the
           // statement behind an existing ledger ID.
