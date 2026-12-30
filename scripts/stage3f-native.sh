@@ -241,7 +241,7 @@ fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --3m-chain ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -325,6 +325,10 @@ fi
 if [[ "${1:-}" == --3k-json ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-distributed ]]; then
+  PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
   exit 0
 fi
 if [[ "${1:-}" == --3m-chain ]]; then
