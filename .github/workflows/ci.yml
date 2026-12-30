@@ -503,6 +503,8 @@ jobs:
           uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'
       - name: 隔離スタック起動・Node統合試験・撤去
         run: bash scripts/ci-stage3-isolated.sh
+      - name: Native Quickstart（合成売上・通信断再送）
+        run: bash scripts/quickstart.sh ci-test
 
   stage3-adbc:
     name: 独立ADBC（Rust・Python fixture）

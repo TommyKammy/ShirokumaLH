@@ -6,7 +6,13 @@ case "${1:-}" in
   clean)
     # No shared project, images, volumes or build artifacts are removed.
     if [[ -d "$cache" && ! -L "$cache" && ! -L target ]]; then
-      rm -f "$cache/01.parquet"
+      if [[ -f "$cache/01.parquet" ]]; then
+        [[ ! -L "$cache/01.parquet" ]]
+        expected=$(awk 'NR==1 {print $1}' scripts/stage3n_tlc.sha256)
+        actual=$(openssl dgst -sha256 "$cache/01.parquet" | awk '{print $NF}')
+        [[ "$actual" == "$expected" ]] || { echo "Unrecognized cache file; preserved" >&2; exit 1; }
+        rm "$cache/01.parquet"
+      fi
       rmdir "$cache" 2>/dev/null || true
     fi
     exit 0 ;;
@@ -24,16 +30,20 @@ case "${1:-}" in
     pnpm --dir apps/edge build:node
     docker compose -f deploy/native/compose.yaml pull --policy missing
     exit 0 ;;
-  demo|demo-test|demo-tlc) ;;
+  demo|demo-test|demo-tlc|ci-test) ;;
   *) exit 2 ;;
 esac
 # Do not inherit benchmark modes from a previous development shell.
 for key in ${!LH_@} ${!SHIROKUMA_@}; do unset "$key"; done
 unset CARGO_TARGET_DIR
-export LH_RELEASE=1
+if [[ "$1" == ci-test ]]; then
+  set -- demo-test  # use the existing debug build on Ubuntu CI
+else
+  export LH_RELEASE=1
+fi
 args=(--isolated)
 if [[ "$1" == demo-test ]]; then
-  export LH_MERGE_HOLD=1 LH_N3_DBT=1
+  export LH_MERGE_HOLD=1
   args+=(--lost-commit)
 fi
 exec uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0 \
