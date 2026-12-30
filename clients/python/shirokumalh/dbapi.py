@@ -947,6 +947,18 @@ class Cursor:
             self._mode = "batches"
             return self._batches(self._client_request_id)
 
+    def fetch_pandas_batches(self) -> Iterator[Any]:
+        """Yield Arrow-backed pandas frames without converting decimals to float."""
+        import pandas as pd
+
+        return (batch.to_pandas(types_mapper=pd.ArrowDtype) for batch in self.fetch_arrow_batches())
+
+    def fetch_polars_batches(self) -> Iterator[Any]:
+        """Yield Polars frames and retain the UTC/offset pair for zoned values."""
+        import polars as pl
+
+        return (pl.from_arrow(_arrow.polars_batch(batch), rechunk=False) for batch in self.fetch_arrow_batches())
+
     def _batches(self, request: str | None) -> Iterator[pa.RecordBatch]:
         while True:
             with self._lock:

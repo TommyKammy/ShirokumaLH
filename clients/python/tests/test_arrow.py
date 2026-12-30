@@ -398,3 +398,13 @@ def test_lazy_result_rejects_changed_schema(server):
             cur.fetchone()
         with pytest.raises(lh.ProgrammingError):
             cur.fetchone()
+
+
+def test_polars_fixed_offset_transport():
+    from shirokumalh.arrow import polars_batch
+
+    stamp = pa.array([0, None], type=pa.timestamp("us", tz="-03:30"))
+    batch = polars_batch(pa.record_batch([stamp], names=["stamp"]))
+    assert batch.column(0).field(0).cast(pa.int64()).to_pylist() == [0, None]
+    assert batch.column(0)[0].as_py()["__lh_offset_minutes"] == -210
+    assert batch.column(0)[1].as_py() is None
