@@ -1130,7 +1130,7 @@ DROP STREAM changes;
 
 **消費・復旧・回収**
 
-- 手動の DML と後続の Task は同じ消費規則を使う。基本形は `INSERT INTO dst SELECT ... FROM s`。消費単位は Stream ごとの区間全体で、WHERE で一部だけ出力するときも同じ。出力は単一の表。対応できない文は書き込み前に拒否する。
+- 手動の DML と後続の Task は同じ消費規則を使う。基本形は `INSERT INTO dst SELECT ... FROM s` と `MERGE INTO dst USING (SELECT ... FROM s) ...`。MERGE は変更0行でも区間を出力スナップショットに記録する。消費単位は Stream ごとの区間全体で、WHERE で一部だけ出力するときも同じ。出力は単一の表。対応できない文は書き込み前に拒否する。
 - 制御プレーンで Stream の識別子・起点を比較し、固定した終点までを操作 ID に排他的に予約する。別の操作による同一区間の重複消費は禁止する。実行中の元表への後続の変更は次回分とする。出力コミットの summary に操作 ID と区間を記録し、成立を確認した場合だけオフセットをその終点まで進める。出力が 0 行でも成功時の消費を立証できるようにする。
 - 不成立が確定したときは進めずに予約を解放する。結果不明の間は §3.6.6 に従って予約・証跡を保護し、DROP や再送でも迂回させない。出力確定直後に停止しても、再開時に照合し、既に成立した出力を再実行せずに未反映のオフセットだけを補う。
 - §7.4 の回収は Stream ごとに必要な起点と中間履歴を保護する。通常の保持を短縮せず、延長の上限には元表の `MAX_DATA_EXTENSION_TIME_IN_DAYS`（既定 14、0〜90）を適用する。通常の保持日数と延長上限の大きい方を使う。上限は `ALTER TABLE t SET MAX_DATA_EXTENSION_TIME_IN_DAYS = n` で変更し、`ALTER TABLE t UNSET MAX_DATA_EXTENSION_TIME_IN_DAYS` で設定を解除する。複数の Stream、実行中の借用、未決着操作の保護を合成する。保持延長は通常の Time Travel の公開期間を延ばさない。
@@ -1157,7 +1157,7 @@ DROP TASK collect_changes;
 **定義と状態**
 
 - `CREATE TASK name WAREHOUSE = wh [SCHEDULE = 'n MINUTE[S]' | AFTER parent] [WHEN SYSTEM$STREAM_HAS_DATA('stream')] AS <DML>`。1 以上の整数の分間隔を用いる。間隔の指定がない根は手動用。初版の子は同一スキーマ・同一所有ロールの先行 Task を 1 つだけ持つ。子の複数登録と多段の依存は可能。循環・自己依存、SCHEDULE と AFTER の併用、依存先のない子は拒否する。依存はオブジェクト ID で管理し、子の残る親の DROP を拒否する。
-- 本文は単一の管理テーブルへの 1 文。INSERT INTO ... SELECT（§9.13.1 の Stream を含む）と INSERT INTO ... VALUES を基本とする。未対応の文、複文、任意のコード、独自の SQL cron 式は拒否する。未修飾の表は Task 定義のデータベース・スキーマで解決する。
+- 本文は単一の管理テーブルへの 1 文。INSERT INTO ... SELECT（§9.13.1 の Stream を含む）、INSERT INTO ... VALUES、MERGE INTO ... USING を扱う。UPDATE FROM・DELETE USINGの内部変換はTask本文の許可対象に含めない。未対応の文、複文、任意のコード、独自の SQL cron 式は拒否する。未修飾の表は Task 定義のデータベース・スキーマで解決する。
 - 作成直後は SUSPENDED。`ALTER TASK name RESUME` で定期実行または依存実行を有効にし、`ALTER TASK name SUSPEND` は新たな自動起動を止める。処理中の操作の決着は続ける。所有ロールが実際に変わった場合（§4.4）やスキーマ・データベースの CLONE で作られた Task（子を含む、§7.2）は、既に再開済みでも SUSPENDED・次回予定なしに戻り、明示的な `ALTER TASK name RESUME` まで定期予約しない。`EXECUTE TASK name` は根を 1 回起動し、停止中でも定期実行を有効にしない。子の直接起動は拒否する。`DROP TASK [IF EXISTS] name` によって未決着の操作や履歴を消さない。
 - 初回の予定時刻は RESUME から指定間隔後。実行は予定時刻以降の最初のタイマー通知で開始する。通常の通知周期は 1 分で、予定時刻と実際の開始時刻には差が生じる。期限前や同じ時刻の再通知で重複起動しない。遅延時は複数回分をまとめ、次回を未来の予定時刻に進める。実行中の同じ系列は重ねない。先行 Task の成功が確定した後にだけ、その実行に対応する有効な子を一度ずつ起動する。失敗・スキップ・結果不明の間は子を実行しない。
 
