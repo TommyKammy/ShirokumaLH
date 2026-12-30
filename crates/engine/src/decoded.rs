@@ -34,7 +34,7 @@ impl Filling {
         if self
             .cache
             .filling
-            .fetch_update(Relaxed, Relaxed, |n| {
+            .try_update(Relaxed, Relaxed, |n| {
                 n.checked_add(size).filter(|x| *x <= budget)
             })
             .is_err()
