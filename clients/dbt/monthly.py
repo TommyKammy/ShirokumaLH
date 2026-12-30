@@ -17,26 +17,27 @@ def strategy(events, rows):
     return "rebuild" if events * 100 >= rows else "incremental"
 
 
-def refresh(cur, baseline, build):
+def dirty(cur):
+    return cur.execute("SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')").fetchone()[0]
+
+
+def refresh(cur, baseline, build, *, images=None):
+    """Writer estimates only affect cost. Only the pinned MERGE consumes changes."""
     start = monotonic()
-    events = cur.execute("SELECT COUNT(*) FROM GD.S.changes").fetchone()[0]
-    mode = strategy(events, baseline)
-    if mode != "reuse":
+    mode = strategy(images or 1, baseline)
+    if not dirty(cur):
+        mode = "reuse"
+    else:
         build("ledger", True, mode == "rebuild")
-    print("AUTO", mode, events, monotonic() - start, flush=True)
+    print("AUTO", mode, images, monotonic() - start, flush=True)
     return mode
 
 
 def read(cur):
     """Never serve a known dirty ledger. Use an uncached connection."""
 
-    def dirty():
-        return cur.execute("SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')").fetchone()[
-            0
-        ]
-
-    if not dirty():
+    if not dirty(cur):
         rows = cur.execute(MONTHLY).fetchall()
-        if not dirty():
+        if not dirty(cur):
             return "ledger", rows
     return "raw", cur.execute(RAW).fetchall()

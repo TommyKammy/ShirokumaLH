@@ -39,3 +39,13 @@ class MonthlyTests(unittest.TestCase):
         cur.execute.return_value.fetchall.return_value = [(None, None)]
         self.assertEqual(monthly.read(cur), ("raw", [(None, None)]))
         self.assertEqual(cur.execute.call_count, 2)
+
+    def test_no_stream_count_even_when_hint_stale(self):
+        for images, full in [(None, False), (0, False), (9, False), (10, True)]:
+            cur, build = Mock(), Mock()
+            cur.execute.return_value.fetchone.return_value = (True,)
+            monthly.refresh(cur, 1000, build, images=images)
+            cur.execute.assert_called_once_with(
+                "SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')"
+            )
+            build.assert_called_once_with("ledger", True, full)
