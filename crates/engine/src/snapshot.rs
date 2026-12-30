@@ -488,7 +488,7 @@ async fn build_commit_inner(
         && hi <= added_records
     {
         props.insert(
-            "shirokuma.update-range.v1".into(),
+            "shirokuma.update-range.v2".into(),
             format!("{lo}:{hi}:{added_records}"),
         );
     }

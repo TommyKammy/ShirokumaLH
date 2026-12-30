@@ -207,6 +207,37 @@ impl SnapshotRead<'_> {
         self.decode(batches).await
     }
 
+    // As in rewrite_file, positions are relative to the physical file,
+    // not the batch. Stop polling once the changed span has been read.
+    async fn read_interval(
+        &self,
+        task: FileScanTask,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        use futures::StreamExt;
+        let mut stream = dml::read_task(task, self.table.file_io().clone())?;
+        let mut start = 0;
+        let mut result = vec![];
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let end = start + batch.num_rows();
+            let from = start.max(lo);
+            let to = end.min(hi);
+            if from < to {
+                result.push(dml::align(
+                    &batch.slice(from - start, to - from),
+                    self.physical_schema,
+                )?);
+            }
+            if end >= hi {
+                return Ok(result);
+            }
+            start = end;
+        }
+        Err(EngineError::internal("Incomplete Stream UPDATE span"))
+    }
+
     async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<Vec<RecordBatch>> {
         let mut batches = Vec::new();
         for task in tasks {
@@ -423,29 +454,11 @@ fn update_range(summary: &iceberg::spec::Summary) -> Option<(usize, usize, usize
     {
         return None;
     }
-    let mut parts = props.get("shirokuma.update-range.v1")?.split(':');
+    let mut parts = props.get("shirokuma.update-range.v2")?.split(':');
     let lo = parts.next()?.parse().ok()?;
     let hi = parts.next()?.parse().ok()?;
     let n = parts.next()?.parse().ok()?;
     (parts.next().is_none() && lo < hi && hi <= n).then_some((lo, hi, n))
-}
-
-fn interval(
-    batches: &[RecordBatch],
-    (lo, hi, n): (usize, usize, usize),
-) -> Option<Vec<RecordBatch>> {
-    let mut start = 0;
-    let mut result = vec![];
-    for b in batches {
-        let end = start + b.num_rows();
-        let from = start.max(lo);
-        let to = end.min(hi);
-        if from < to {
-            result.push(b.slice(from - start, to - from));
-        }
-        start = end;
-    }
-    (start == n).then_some(result)
 }
 
 // Only a managed, row-preserving COMPACT can bypass the physical diff.
@@ -589,18 +602,23 @@ pub(crate) async fn evaluate(
             }
             _ => None,
         };
-        let mut initial = reader.read_tasks(old).await?;
-        let mut end_rows = reader.read_tasks(new).await?;
-        if let Some(range) = hint
-            && let (Some(left), Some(right)) =
-                (interval(&initial, range), interval(&end_rows, range))
+        let (initial, end_rows) = if let Some((lo, hi, n)) = hint
+            && old[0].record_count() == Some(n as u64)
+            && hi - lo < n
         {
             if std::env::var_os("LH_DELTA_COST").is_some() {
-                eprintln!("stream rows=indexed positions={}", range.1 - range.0);
+                eprintln!(
+                    "stream rows=indexed positions={} end={hi} total={n}",
+                    hi - lo
+                );
             }
-            initial = left;
-            end_rows = right;
-        }
+            futures::try_join!(
+                reader.read_interval(old.remove(0), lo, hi),
+                reader.read_interval(new.remove(0), lo, hi)
+            )?
+        } else {
+            (reader.read_tasks(old).await?, reader.read_tasks(new).await?)
+        };
         if policies.is_empty() && source.timestamp_zones.is_empty() {
             reader.indexed_diff(&initial, &end_rows, &mut out)?;
         } else {

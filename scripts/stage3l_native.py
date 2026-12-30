@@ -1,5 +1,6 @@
 """Exercise Native SQL dynamic tables without a Python scheduler."""
 
+import json
 import sys
 import time
 
@@ -61,7 +62,6 @@ def run(port):
             .replace("GD.S.ORDERS", "GD.S.TOTALS")
             .replace("SUM(cents)", "SUM(net)")
         )
-        import json
 
         edges = {
             r[-2]: json.loads(r[-1])
@@ -83,6 +83,16 @@ def run(port):
         wait(c, q, [(1, 1, 7), (None, 1, 2)])
         wait(c, q.replace("totals", "rollup"), [(1, 1, 7), (None, 1, 2)])
         wait(c, "SELECT COUNT(*) FROM totals_lh_changes", [(0,)])
+        # Updating the first sort key can move it to the last file position.
+        # No unchanged neighbor may appear in the net Stream interval.
+        c.execute("CREATE TABLE ranked(id BIGINT)")
+        c.execute("ALTER TABLE ranked CLUSTER BY (id)")
+        c.execute("INSERT INTO ranked VALUES(1),(2),(3)")
+        c.execute("CREATE STREAM moves ON TABLE ranked")
+        c.execute("UPDATE ranked SET id=4 WHERE id=1")
+        assert c.execute(
+            "SELECT id,METADATA$ACTION FROM moves ORDER BY id"
+        ).fetchall() == [(1, "DELETE"), (4, "INSERT")]
         print("OK SQL dynamic", c.execute("SHOW DYNAMIC TABLES").fetchall())
 
 

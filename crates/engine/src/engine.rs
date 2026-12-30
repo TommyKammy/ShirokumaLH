@@ -4689,6 +4689,8 @@ fn prepare_rewrite<'a>(
         // rewrite_file preserves order on UPDATE. Never extrapolate across
         // deleted positions, file boundaries or disjoint predicates.
         if is_update
+            && table.metadata().default_sort_order().fields.is_empty()
+            && table.metadata().default_partition_spec().is_unpartitioned()
             && hits.rows.len() == 1
             && let Some((&file, positions)) = hits.rows.iter().next()
             && tasks
