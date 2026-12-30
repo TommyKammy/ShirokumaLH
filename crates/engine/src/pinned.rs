@@ -135,7 +135,7 @@ fn safe_column_literal_comparison(
     !literal.is_null() && literal.data_type() == info.data_type && supported_filter_literal(literal)
 }
 
-/// Small IN sets and their optimizer-generated OR form. Iceberg 0.11 checks
+/// Small disjoint ranges, IN sets and their optimizer-generated OR form. Iceberg 0.11 checks
 /// the two bounds of IN independently. Separate equalities also skip files
 /// and row groups that lie entirely *between* two requested keys.
 fn sparse_filter(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> Option<Expr> {
@@ -150,6 +150,29 @@ fn sparse_filter(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -
                     return None;
                 }
                 pending.extend([b.left.as_ref(), b.right.as_ref()]);
+                continue;
+            }
+            Expr::BinaryExpr(b)
+                if matches!(
+                    b.op,
+                    Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                ) =>
+            {
+                // Keep orientation and inclusivity. Never push only one arm of OR.
+                let Expr::Column(column) = b.left.as_ref() else {
+                    return None;
+                };
+                if key.get_or_insert(column) != &column
+                    || terms.len() >= MAX_KEYS
+                    || !matches!(
+                        columns.get(&column.name)?.data_type,
+                        DataType::Int32 | DataType::Int64 | DataType::Date32
+                    )
+                    || !safe_column_literal_comparison(&b.left, &b.right, columns)
+                {
+                    return None;
+                }
+                terms.push(node.clone());
                 continue;
             }
             Expr::BinaryExpr(b) if b.op == Operator::Eq => {
