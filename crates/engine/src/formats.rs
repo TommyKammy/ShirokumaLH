@@ -606,11 +606,6 @@ impl ScalarUDFImpl for Conversion {
             };
             if self.name == "__lh_tz_store" && ty == offset_type() {
                 // VALUES must share one type even when literal offsets differ.
-            } else if let (Some(text), Some(model)) = (literal(0), model) {
-                if let Ok(offset) = self.offset(text, model) {
-                    ty =
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into()));
-                }
             } else if pair
                 && matches!(
                     types.first(),
@@ -623,6 +618,11 @@ impl ScalarUDFImpl for Conversion {
                 )
             {
                 ty = offset_type();
+            } else if let (Some(text), Some(model)) = (literal(0), model) {
+                if let Ok(offset) = self.offset(text, model) {
+                    ty =
+                        DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into()));
+                }
             } else if let Some(DataType::Timestamp(_, Some(zone))) = types.first() {
                 // A named LTZ zone can have different offsets on different rows.
                 ty = if pair && !zone.starts_with(['+', '-']) {

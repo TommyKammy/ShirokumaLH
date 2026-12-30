@@ -619,6 +619,11 @@ pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
         if single_name(&f.name).as_deref() != Some("TO_TIMESTAMP_TZ") {
             continue;
         }
+        // Preserve the single-offset Arrow type only for literal text. A
+        // computed input can become a literal later during constant folding.
+        if positional_exprs(f).is_some_and(|args| !args.is_empty() && args.iter().all(|e|matches!(e,Expr::Value(v) if matches!(v.value,ast::Value::SingleQuotedString(_))))){
+            continue;
+        }
         // An ordinal or an expression in ORDER BY can depend on this result.
         // Do not change the sort key to a pair of instant and offset.
         if let Some(order) = &q.order_by
