@@ -267,14 +267,11 @@ class ShirokumaDialect(DefaultDialect):
         catalog, actual_schema = self._catalog_schema(connection, schema)
         if not actual_schema:
             return False
-        qualified = _qualified(self.identifier_preparer, catalog, actual_schema, table_name)
         try:
-            self._control_rows(connection, f"DESCRIBE TABLE {qualified}")
+            self._describe(connection, table_name, schema)
             return True
-        except Exception as exc:
-            if _error_code(exc) == "OBJECT_NOT_FOUND":
-                return False
-            raise
+        except NoSuchTableError:
+            return False
 
     def get_schema_names(self, connection: Any, **kw: Any) -> list[str]:
         catalog, _ = self._catalog_schema(connection)
@@ -321,12 +318,15 @@ class ShirokumaDialect(DefaultDialect):
     def _describe(self, connection: Any, table_name: str, schema: str | None) -> list[dict[str, Any]]:
         catalog, actual_schema = self._catalog_schema(connection, schema)
         qualified = _qualified(self.identifier_preparer, catalog, actual_schema, table_name)
-        try:
-            return self._control_rows(connection, f"DESCRIBE TABLE {qualified}")
-        except Exception as exc:
-            if _error_code(exc) == "OBJECT_NOT_FOUND":
-                raise NoSuchTableError(qualified) from exc
-            raise
+        for kind in ("TABLE", "VIEW"):
+            try:
+                return self._control_rows(connection, f"DESCRIBE {kind} {qualified}")
+            except Exception as exc:
+                if _error_code(exc) != "OBJECT_NOT_FOUND":
+                    raise
+                if kind == "VIEW":
+                    raise NoSuchTableError(qualified) from exc
+        raise NoSuchTableError(qualified)
 
     def get_columns(self, connection: Any, table_name: str, schema: str | None = None, **kw: Any) -> list[dict[str, Any]]:
         rows = self._describe(connection, table_name, schema)

@@ -86,7 +86,7 @@ def saved_chart(origin, pat, parts, fields, identifier, *, second_user=False):
     db = parts[0]
     server = bi.SupersetFixtureServer(
         bi_python=sys.executable, pat=pat,
-        shirokumalh_pythonpaths=[Path("clients/python").resolve()],
+        shirokumalh_pythonpaths=[Path("clients/python").resolve(), Path("clients/bi").resolve()],
     )
     try:
         if second_user:
@@ -151,7 +151,7 @@ def verify_mart(port, cur, db, wh, local_api, token):
 
 
 @contextmanager
-def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=False):
+def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=False, monthly_view=False):
     # This account is local to the temporary Node process.
     cur.execute("CREATE ROLE BI_READ")
     cur.execute("GRANT ROLE BI_READ TO USER ADMIN")
@@ -160,7 +160,10 @@ def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=F
     cur.execute(f"GRANT USAGE ON DATABASE {db} TO ROLE BI_READ")
     cur.execute(f"GRANT USAGE ON SCHEMA {db}.S TO ROLE BI_READ")
     table = "MONTHLY" if monthly else "RELEASED" if released else "MART_SALES"
-    cur.execute(f"GRANT SELECT ON TABLE {db}.S.{table} TO ROLE BI_READ")
+    if monthly_view:
+        cur.execute(f"GRANT SELECT ON VIEW {db}.S.MONTHLY TO ROLE BI_READ")
+    else:
+        cur.execute(f"GRANT SELECT ON TABLE {db}.S.{table} TO ROLE BI_READ")
     pat = local_api(port, "POST", "/v1/pats", {
         "role": "BI_READ", "purpose": "read", "expires_at": int(time.time()*1000) + 3600000,
     }, token)

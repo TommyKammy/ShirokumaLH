@@ -145,6 +145,8 @@ class DialectTests(unittest.TestCase):
             self.assertEqual(inspector.get_table_names(schema=SCHEMA), ["AUDIT", "ONLY_IDS", "SALES"])
             self.assertEqual(inspector.get_view_names(schema=SCHEMA), [])
             self.assertTrue(inspector.has_table("SALES", schema=SCHEMA))
+            self.assertTrue(inspector.has_table("SALES_VIEW", schema=SCHEMA))
+            self.assertTrue(inspector.get_columns("SALES_VIEW", schema=SCHEMA))
             self.assertFalse(inspector.has_table("MISSING_TABLE", schema=SCHEMA))
             with self.assertRaises(NoSuchTableError):
                 inspector.get_columns("MISSING_TABLE", schema=SCHEMA)

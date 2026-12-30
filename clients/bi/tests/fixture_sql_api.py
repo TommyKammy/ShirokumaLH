@@ -492,10 +492,10 @@ class FixtureSqlApi:
         raise FixtureError("SYNTAX_ERROR", "unsupported SHOW statement", "42000", 400, query_id)
 
     def _describe(self, sql: str, query_id: str) -> dict[str, Any]:
-        match = re.match(r"^\s*DESCRIBE\s+TABLE\s+(.+?)\s*$", sql, re.I)
+        match = re.match(r"^\s*DESCRIBE\s+(TABLE|VIEW)\s+(.+?)\s*$", sql, re.I)
         if not match:
             raise FixtureError("SYNTAX_ERROR", "unsupported DESCRIBE statement", "42000", 400, query_id)
-        parts = _split_qualified(match.group(1))
+        parts = _split_qualified(match.group(2))
         if len(parts) == 3:
             catalog, schema, table = parts
         elif len(parts) == 2:
@@ -505,6 +505,8 @@ class FixtureSqlApi:
         else:
             raise FixtureError("SYNTAX_ERROR", "invalid table name", "42000", 400, query_id)
         table = table.upper()
+        if match.group(1).upper() == "VIEW":
+            table = "SALES" if table == "SALES_VIEW" else ""
         if catalog.upper() != CATALOG or schema.upper() != SCHEMA or table not in TABLES:
             raise FixtureError(
                 "OBJECT_NOT_FOUND",
