@@ -82,7 +82,8 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("INSERT", [_, _, _, _])
         | ("GETBIT" | "BITSHIFTLEFT" | "BITSHIFTRIGHT" | "BITAND" | "BITOR" | "BITXOR", [_, _])
         | (
-            "UNICODE" | "BIT_LENGTH" | "BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND",
+            "SOUNDEX" | "SOUNDEX_P123" | "RTRIMMED_LENGTH" | "UNICODE" | "BIT_LENGTH" | "BITNOT"
+            | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND",
             [_],
         )
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
@@ -267,6 +268,8 @@ enum Operation {
     WeekTrunc,
     AggregateBool,
     Logical,
+    RtrimmedLength,
+    Soundex(bool),
     Unicode,
     BitLength,
     BitInteger,
@@ -385,7 +388,8 @@ impl ScalarUDFImpl for Compatible {
             {
                 Ok(DataType::Utf8)
             }
-            (Operation::Unicode, [a]) if text(a) => Ok(DataType::Int64),
+            (Operation::Soundex(_), [a]) if text(a) => Ok(DataType::Utf8),
+            (Operation::RtrimmedLength | Operation::Unicode, [a]) if text(a) => Ok(DataType::Int64),
             (Operation::BitLength, [a])
                 if text(a)
                     || matches!(
@@ -774,6 +778,15 @@ impl ScalarUDFImpl for Compatible {
                         .then_some(value)
                     }))
                 }
+                Operation::RtrimmedLength => ScalarValue::Int64(
+                    input
+                        .try_as_str()
+                        .flatten()
+                        .map(|s| s.trim_end().chars().count() as i64),
+                ),
+                Operation::Soundex(p123) => {
+                    ScalarValue::Utf8(input.try_as_str().flatten().map(|s| soundex(s, p123)))
+                }
                 Operation::Unicode => ScalarValue::Int64(
                     input
                         .try_as_str()
@@ -973,6 +986,48 @@ fn base64_symbols(value: Option<&ScalarValue>) -> DFResult<[u8; 3]> {
         }
     }
     Err(engine_error(invalid_type("Invalid Base64 alphabet")))
+}
+
+// English Soundex. H and W do not split a run of like consonants.
+fn soundex(text: &str, p123: bool) -> String {
+    fn code(letter: u8) -> u8 {
+        match letter {
+            b'B' | b'F' | b'P' | b'V' => 1,
+            b'C' | b'G' | b'J' | b'K' | b'Q' | b'S' | b'X' | b'Z' => 2,
+            b'D' | b'T' => 3,
+            b'L' => 4,
+            b'M' | b'N' => 5,
+            b'R' => 6,
+            _ => 0,
+        }
+    }
+    let mut letters = text
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .map(|b| b.to_ascii_uppercase());
+    let Some(first) = letters.next() else {
+        return String::new();
+    };
+    let mut result = String::with_capacity(4);
+    result.push(first as char);
+    let mut last = if p123 { 0 } else { code(first) };
+    for letter in letters {
+        if matches!(letter, b'H' | b'W') {
+            continue;
+        }
+        let digit = code(letter);
+        if digit != 0 && digit != last {
+            result.push((b'0' + digit) as char);
+            if result.len() == 4 {
+                break;
+            }
+        }
+        last = digit;
+    }
+    while result.len() < 4 {
+        result.push('0')
+    }
+    result
 }
 
 fn alphabet(text: &str) -> DFResult<HashSet<char>> {
@@ -1735,6 +1790,9 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
             Operation::Base64Decode { tolerant: true },
             1,
         ),
+        ("__lh_soundex", Operation::Soundex(false), 1),
+        ("__lh_soundex_p123", Operation::Soundex(true), 1),
+        ("__lh_rtrimmed_length", Operation::RtrimmedLength, 1),
         ("__lh_unicode", Operation::Unicode, 1),
         ("__lh_bit_length", Operation::BitLength, 1),
         ("__lh_square", Operation::Square, 1),

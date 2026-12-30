@@ -940,3 +940,9 @@ async fn unicode_character_alias_checks_decimal_bounds() {
         );
     }
 }
+
+#[tokio::test]
+async fn customer_matching_and_padded_names() {
+    check("SELECT SOUNDEX(name), SOUNDEX_P123(name), RTRIMMED_LENGTH(name) FROM (VALUES (1,'Pfister '),(2,'Ashcraft'),(3,'A'),(4,NULL)) t(id,name) ORDER BY id",
+        &[Some("P236"),Some("P123"),Some("7"), Some("A261"),Some("A261"),Some("8"),Some("A000"),Some("A000"),Some("1"),None,None,None]).await;
+}

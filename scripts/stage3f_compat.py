@@ -551,6 +551,22 @@ def fourteenth_gap(cur, dest):
     assert cur.execute("SELECT glyph FROM unicode_alias").fetchall() == [("日",)]
 
 
+def fifteenth_gap(cur, dest):
+    expressions = {
+        "SOUNDEX('Pfister')": "P236", "SOUNDEX_P123('Pfister')": "P123",
+        "SOUNDEX('Marks')": "M620", "SOUNDEX('Marx')": "M620",
+        "SOUNDEX('robert')": "R163", "SOUNDEX('Rupert')": "R163",
+        "SOUNDEX('Ashcraft')": "A261", "SOUNDEX('Tymczak')": "T522",
+        "SOUNDEX('I love rocks.')": "I416", "SOUNDEX_P123('Bob')": "B100",
+        "SOUNDEX(NULL)": None, "SOUNDEX_P123(NULL)": None,
+        "RTRIMMED_LENGTH(' ABCD ')": 5, "RTRIMMED_LENGTH('大阪🧊  ')": 3,
+        "RTRIMMED_LENGTH('   ')": 0, "RTRIMMED_LENGTH(NULL)": None,
+        "EDITDISTANCE('Marks','Marx')": 2, "CHARINDEX('京','東京都')": 2,
+        "LENGTH(' ABCD ')": 6, "UPPER('Smith')": "SMITH",
+    }
+    compare_gap(cur, dest, "", {k: ("SELECT "+k, [(v,)]) for k,v in expressions.items()}, 15)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -715,6 +731,7 @@ def measure(port, dest):
         twelfth_gap(cur, dest)
         thirteenth_gap(cur, dest)
         fourteenth_gap(cur, dest)
+        fifteenth_gap(cur, dest)
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
         assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
