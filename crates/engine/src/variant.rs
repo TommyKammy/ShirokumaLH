@@ -570,7 +570,7 @@ struct FlatParts {
     key: Option<String>,
     path: String,
     index: Option<i64>,
-    value: String,
+    value: Option<String>,
 }
 
 fn flat_parts(text: &str) -> Option<FlatParts> {
@@ -607,7 +607,7 @@ fn flat_parts(text: &str) -> Option<FlatParts> {
         key,
         path,
         index,
-        value: string_of(&items[4])?,
+        value: string_of(&items[4]),
     })
 }
 
@@ -690,7 +690,7 @@ impl ScalarUDFImpl for VariantFn {
             | "__lh_variant_try_cast_bigint"
             | "__lh_flat_seq"
             | "__lh_flat_index" => DataType::Int64,
-            "__lh_flatten_rows" => {
+            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
             }
             _ => DataType::Utf8,
@@ -1031,7 +1031,7 @@ impl ScalarUDFImpl for VariantFn {
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
-            "__lh_flatten_rows" => {
+            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
                 let arrays = ColumnarValue::values_to_arrays(&args.args)?;
                 let inputs = cast(&arrays[0], &DataType::Utf8)?;
                 let inputs = inputs
@@ -1050,18 +1050,26 @@ impl ScalarUDFImpl for VariantFn {
                     .ok_or_else(|| udf_error("Expected a boolean"))?;
                 let mut builder = ListBuilder::new(StringBuilder::new());
                 for i in 0..inputs.len() {
-                    if !inputs.is_null(i) {
-                        let seq = if seqs.is_null(i) {
-                            0
-                        } else {
-                            seqs.value(i).saturating_sub(1)
-                        };
+                    let seq = if seqs.is_null(i) {
+                        0
+                    } else {
+                        seqs.value(i).saturating_sub(1)
+                    };
+                    let rows = if inputs.is_null(i) {
+                        vec![]
+                    } else {
                         let use_this = !flags.is_null(i) && flags.value(i);
-                        let rows = flatten_rows(inputs.value(i), seq, use_this)
-                            .map_err(|e| udf_error(&e.message))?;
-                        for row in rows {
-                            builder.values().append_value(encode_flat(&row));
-                        }
+                        flatten_rows(inputs.value(i), seq, use_this)
+                            .map_err(|e| udf_error(&e.message))?
+                    };
+                    if rows.is_empty() && self.name == "__lh_flatten_outer_rows" {
+                        // Encoded null denotes SQL NULL, unlike the string "null" for JSON null.
+                        builder.values().append_value(
+                            serde_json::json!([seq, null, "", null, null]).to_string(),
+                        );
+                    }
+                    for row in rows {
+                        builder.values().append_value(encode_flat(&row));
                     }
                     builder.append(true);
                 }
@@ -1078,7 +1086,8 @@ impl ScalarUDFImpl for VariantFn {
                     if strings.is_null(i) {
                         out.push(None);
                     } else {
-                        out.push(Some(canonicalize_cell("VARIANT", strings.value(i))?));
+                        let text = canonicalize_cell("VARIANT", strings.value(i))?;
+                        out.push((text != "[]" && text != "{}").then_some(text));
                     }
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
@@ -1121,7 +1130,7 @@ impl ScalarUDFImpl for VariantFn {
                             out.push(match field {
                                 "key" => parsed.key,
                                 "path" => Some(parsed.path),
-                                "value" => Some(parsed.value),
+                                "value" => parsed.value,
                                 _ => None,
                             });
                         } else {
@@ -1167,6 +1176,7 @@ pub fn register(ctx: &SessionContext) {
     for name in [
         "__lh_variant_get",
         "__lh_flatten_rows",
+        "__lh_flatten_outer_rows",
         "__lh_variant_cast_varchar",
         "__lh_variant_try_cast_varchar",
         "__lh_variant_cast_bigint",
@@ -1187,7 +1197,9 @@ pub fn register(ctx: &SessionContext) {
     ] {
         let types = match name {
             "__lh_variant_get" => vec![DataType::Utf8, DataType::Utf8],
-            "__lh_flatten_rows" => vec![DataType::Utf8, DataType::Int64, DataType::Boolean],
+            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
+                vec![DataType::Utf8, DataType::Int64, DataType::Boolean]
+            }
             _ => vec![DataType::Utf8],
         };
         ctx.register_udf(udf(name, Signature::exact(types, Volatility::Immutable)));

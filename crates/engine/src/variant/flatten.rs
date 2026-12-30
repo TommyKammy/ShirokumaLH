@@ -20,26 +20,47 @@ use super::rewrite::{
     unnamed_projection_alias,
 };
 
-fn flatten_arg_list(args: &[FunctionArg]) -> Result<Expr> {
-    if args.len() != 1 {
-        return Err(EngineError::unsupported(
-            "FLATTEN supports only the INPUT argument",
-        ));
+fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, bool)> {
+    let mut input = None;
+    let mut outer = None;
+    for arg in args {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                if input.is_none() && args.len() == 1 =>
+            {
+                input = Some(e.clone())
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } if input.is_none() && name.value.eq_ignore_ascii_case("INPUT") => {
+                input = Some(e.clone())
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(Expr::Value(v)),
+                ..
+            } if outer.is_none() && name.value.eq_ignore_ascii_case("OUTER") => {
+                let ast::Value::Boolean(flag) = v.value else {
+                    return Err(EngineError::syntax("OUTER expects a boolean literal"));
+                };
+                outer = Some(flag);
+            }
+            _ => {
+                return Err(EngineError::unsupported(
+                    "FLATTEN expects INPUT and optional boolean OUTER",
+                ));
+            }
+        }
     }
-    match &args[0] {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Ok(expr.clone()),
-        FunctionArg::Named {
-            name,
-            arg: FunctionArgExpr::Expr(expr),
-            ..
-        } if name.value.eq_ignore_ascii_case("INPUT") => Ok(expr.clone()),
-        _ => Err(EngineError::unsupported(
-            "FLATTEN supports only INPUT => expression",
-        )),
-    }
+    Ok((
+        input.ok_or_else(|| EngineError::syntax("FLATTEN requires INPUT"))?,
+        outer.unwrap_or(false),
+    ))
 }
 
-fn flatten_input(args: &FunctionArguments) -> Result<Expr> {
+fn flatten_input(args: &FunctionArguments) -> Result<(Expr, bool)> {
     let FunctionArguments::List(list) = args else {
         return Err(EngineError::unsupported(
             "FLATTEN requires INPUT => expression",
@@ -553,7 +574,12 @@ fn table_function_derived(
     alias: Option<TableAlias>,
     this_used: bool,
 ) -> Result<TableFactor> {
-    let input = flatten_input(&func.args)?;
+    let (input, outer) = flatten_input(&func.args)?;
+    let rows_fn = if outer {
+        "__lh_flatten_outer_rows"
+    } else {
+        "__lh_flatten_rows"
+    };
     let alias_name = alias
         .as_ref()
         .map(|a| a.name.value.clone())
@@ -576,7 +602,7 @@ fn table_function_derived(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {cols} FROM (SELECT UNNEST(__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, {use_this})) AS \"__SHIROKUMA_FLAT\", \"__SHIROKUMA_FLAT_INPUT\" FROM (SELECT ({input}) AS \"__SHIROKUMA_FLAT_INPUT\") AS \"__SHIROKUMA_FLAT_SRC\") AS \"__SHIROKUMA_FLAT_ROWS\""
+        "SELECT {cols} FROM (SELECT UNNEST({rows_fn}(\"__SHIROKUMA_FLAT_INPUT\", 1, {use_this})) AS \"__SHIROKUMA_FLAT\", \"__SHIROKUMA_FLAT_INPUT\" FROM (SELECT ({input}) AS \"__SHIROKUMA_FLAT_INPUT\") AS \"__SHIROKUMA_FLAT_SRC\") AS \"__SHIROKUMA_FLAT_ROWS\""
     );
     let mut query = parse_query_sql(&sql)?;
     query.order_by = None;
@@ -830,12 +856,12 @@ fn correlated_flatten_query(
             TableFactor::Function {
                 name, args, alias, ..
             } if is_flatten(name) => {
-                let input = flatten_arg_list(args)?;
+                let (input, outer) = flatten_arg_list(args)?;
                 let alias = alias
                     .as_ref()
                     .map(|a| a.name.value.clone())
                     .ok_or_else(|| EngineError::unsupported("LATERAL FLATTEN requires an alias"))?;
-                Ok((input, alias))
+                Ok((input, alias, outer))
             }
             _ => Err(EngineError::unsupported(
                 "Only FLATTEN is supported as a LATERAL table function",
@@ -855,16 +881,15 @@ fn correlated_flatten_query(
         flatten_specs
             .iter()
             .enumerate()
-            .map(|(i, (_, alias))| {
+            .map(|(i, (_, alias, _))| {
                 this_refs.references_this(alias, false)
-                    || flatten_specs
-                        .iter()
-                        .enumerate()
-                        .any(|(j, (input, _))| j != i && expr_references_this(input, alias, false))
+                    || flatten_specs.iter().enumerate().any(|(j, (input, _, _))| {
+                        j != i && expr_references_this(input, alias, false)
+                    })
             })
             .collect::<Vec<_>>()
     };
-    for (n, (input, alias)) in flatten_specs.into_iter().enumerate() {
+    for (n, (input, alias, outer)) in flatten_specs.into_iter().enumerate() {
         let mut input = input;
         for (prior_alias, prior_hidden, prior_input_hidden) in &aliases {
             rewrite_flat_refs(
@@ -922,7 +947,14 @@ fn correlated_flatten_query(
         let input_ref = Expr::CompoundIdentifier(vec![base_ident.clone(), input_hidden_ident]);
         let seq_ref = Expr::CompoundIdentifier(vec![base_ident.clone(), seq_ident]);
         let use_this = bool_expr(this_used[n])?;
-        let rows = make_call("__lh_flatten_rows", &[input_ref, seq_ref, use_this])?;
+        let rows = make_call(
+            if outer {
+                "__lh_flatten_outer_rows"
+            } else {
+                "__lh_flatten_rows"
+            },
+            &[input_ref, seq_ref, use_this],
+        )?;
         let unnested = make_call("UNNEST", &[rows])?;
         let mut inner = parse_query_sql("SELECT 1")?;
         let SetExpr::Select(inner_select) = inner.body.as_mut() else {

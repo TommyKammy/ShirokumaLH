@@ -3994,3 +3994,26 @@ async fn collection_constructors_distinguish_sql_and_json_nulls() {
         ]
     );
 }
+
+#[tokio::test]
+async fn outer_flatten_keeps_empty_parents_and_distinguishes_json_null() {
+    let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"a":[[],[null],[1]]}"#))]);
+    let (_, _, rows) = run_catalog(
+        &ctx,
+        &catalog,
+        r#"SELECT "F"."INDEX" AS "I","G"."INDEX" AS "J","G"."VALUE","G"."THIS"
+    FROM "D"."S"."T" AS "E", LATERAL FLATTEN(INPUT=>"E"."PAYLOAD":a) AS "F",
+    LATERAL FLATTEN(INPUT=>"F"."VALUE", OUTER=>TRUE) AS "G" ORDER BY "F"."INDEX""#,
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            expected_row(&[Some("0"), None, None, None]),
+            expected_row(&[Some("1"), Some("0"), Some("null"), Some("[null]")]),
+            expected_row(&[Some("2"), Some("0"), Some("1"), Some("[1]")])
+        ]
+    );
+    let standalone=run_rewritten(&ctx,"SELECT f.\"INDEX\", f.\"VALUE\", f.\"THIS\" FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('{}'),OUTER=>TRUE)) f").await;
+    assert_eq!(standalone, vec![expected_row(&[None, None, None])]);
+}
