@@ -7,7 +7,7 @@ from threading import Event
 
 import shirokumalh as lh
 from stage3f_flow import dbt_runner
-from stage3h_orders import publish
+from stage3h_orders import publish, setup_release
 
 
 def run(port, token, cur, db, wh, local_api, directory):
@@ -26,14 +26,7 @@ def run(port, token, cur, db, wh, local_api, directory):
             CROSS JOIN (VALUES (DATE '2023-01-01','base'),(DATE '2025-01-01','gold')) v(dt,tier)
             WHERE a.i+10*b.i+100*c.i+1000*e.i+10000*f.i<{min(25000, n - offset)}""")
     invoke("first", "run", 0, 1, history_only=True)
-    cur.execute(
-        "CREATE TABLE order_stage (oid BIGINT,customer_id BIGINT,sku BIGINT,sold DATE,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,receipt VARCHAR)"
-    )
-    cur.execute("CREATE TABLE inventory_stage (sku BIGINT,available BIGINT)")
-    cur.execute("""CREATE TABLE commerce_release (batch BIGINT,kind VARCHAR,oid BIGINT,
-        customer_id BIGINT,sku BIGINT,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,
-        segment VARCHAR,valid_from DATE,valid_to DATE,receipt VARCHAR)""")
-    cur.execute("CREATE TABLE candidate_release AS SELECT * FROM commerce_release")
+    setup_release(cur)
     orders = [
         (1, 1, 11, date(2024, 3, 1), 2, 2000),
         (2, 2, 11, date(2025, 4, 1), 1, 700),

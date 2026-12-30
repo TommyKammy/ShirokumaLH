@@ -1,39 +1,57 @@
-"""Single-writer local publication. Amounts are integer cents, one SKU per order."""
+"""Single-writer local publication. Amounts are integer cents, one line per (order, SKU)."""
 
 import json
 from collections import Counter
 
 
 def settle(orders, events, opening):
+    rows, stock, _ = allocate(list(orders), events, opening)
+    return rows, stock
+
+
+def allocate(orders, events, opening):
     """Replay immutable event IDs in arrival order. Reject the whole invalid batch."""
     stock = Counter(opening)
+    if any(type(k) is not int or type(v) is not int or v < 0 for k, v in stock.items()):
+        raise ValueError("invalid opening inventory")
     balances = {}
+    customers = {}
+    skus = {}
     seen = {}
     for oid, customer, sku, sold, qty, paid in orders:
         if (
-            oid in balances
+            any(type(x) is not int for x in (oid, customer, sku))
+            or (oid, sku) in balances
+            or customers.setdefault(oid, (customer, sold)) != (customer, sold)
             or type(qty) is not int
             or type(paid) is not int
             or min(qty, paid) <= 0
         ):
             raise ValueError("invalid order")
-        balances[oid] = [qty, paid]
+        balances[oid, sku] = [qty, paid]
+        skus.setdefault(oid, []).append(sku)
         stock[sku] -= qty
         if stock[sku] < 0:
             raise ValueError("insufficient opening stock")
-    skus = {row[0]: row[2] for row in orders}
-    for eid, oid, kind, qty, amount in events:
-        if any(type(x) is not int for x in (eid, oid, qty, amount)):
+    for event in events:
+        if len(event) == 5:
+            eid, oid, kind, qty, amount = event
+            if len(skus.get(oid, [])) != 1:
+                raise ValueError("explicit SKU required")
+            sku = skus[oid][0]
+        else:
+            eid, oid, sku, kind, qty, amount = event
+        if any(type(x) is not int for x in (eid, oid, sku, qty, amount)):
             raise ValueError("invalid event type")
-        payload = oid, kind, qty, amount
+        payload = oid, sku, kind, qty, amount
         if eid in seen:
             if seen[eid] != payload:
                 raise ValueError("conflicting event")
             continue
         seen[eid] = payload
-        if oid not in balances or kind not in ("RETURN", "CANCEL"):
+        if (oid, sku) not in balances or kind not in ("RETURN", "CANCEL"):
             raise ValueError("unknown order or action")
-        units, cents = balances[oid]
+        units, cents = balances[oid, sku]
         if (
             type(qty) is not int
             or type(amount) is not int
@@ -43,18 +61,30 @@ def settle(orders, events, opening):
             or (kind == "CANCEL" and qty != units)
         ):
             raise ValueError("invalid refund")
-        balances[oid] = [units - qty, cents - amount]
-        stock[skus[oid]] += qty
-    return [
-        (oid, customer, sku, sold, paid, paid - balances[oid][1], *balances[oid])
-        for oid, customer, sku, sold, _, paid in orders
-    ], stock
+        balances[oid, sku] = [units - qty, cents - amount]
+        stock[sku] += qty
+    return (
+        [
+            (
+                oid,
+                customer,
+                sku,
+                sold,
+                paid,
+                paid - balances[oid, sku][1],
+                *balances[oid, sku],
+            )
+            for oid, customer, sku, sold, _, paid in orders
+        ],
+        stock,
+        seen,
+    )
 
 
 def publish(cur, orders, events, opening, version):
     """Keep all four domains behind a single Iceberg snapshot."""
     orders, events = list(orders), list(events)
-    rows, stock = settle(orders, events, opening)
+    rows, stock, seen = allocate(orders, events, opening)
     current = cur.execute("SELECT MAX(batch) FROM commerce_release").fetchone()[0]
     if type(version) is not int or version < 1:
         raise ValueError("invalid version")
@@ -64,27 +94,30 @@ def publish(cur, orders, events, opening, version):
     # A later full replay may add events but cannot drop or alter a paid refund.
     receipts = {}
     for oid, customer, sku, sold, qty, paid in orders:
-        receipts[oid] = {
+        receipts[oid, sku] = {
             "order": [customer, sku, sold.isoformat(), qty, paid],
             "events": {},
         }
-    for eid, oid, kind, qty, amount in events:
+    for eid, (oid, sku, kind, qty, amount) in seen.items():
         if type(eid) is not int:
             raise ValueError("invalid event ID")
-        receipts[oid]["events"][str(eid)] = [kind, qty, amount]
-    for oid, raw in cur.execute(
-        "SELECT oid,receipt FROM commerce_release WHERE kind='ORDER'"
+        receipts[oid, sku]["events"][str(eid)] = [kind, qty, amount]
+    for oid, sku, raw in cur.execute(
+        "SELECT oid,sku,receipt FROM commerce_release WHERE kind='ORDER'"
     ).fetchall():
         prior = json.loads(raw)
         if (
-            oid not in receipts
-            or prior["order"] != receipts[oid]["order"]
+            (oid, sku) not in receipts
+            or prior["order"] != receipts[oid, sku]["order"]
             or any(
-                receipts[oid]["events"].get(k) != v for k, v in prior["events"].items()
+                receipts[oid, sku]["events"].get(k) != v
+                for k, v in prior["events"].items()
             )
         ):
             raise ValueError("conflicting release")
-    rows = [(*row, json.dumps(receipts[row[0]], sort_keys=True)) for row in rows]
+    rows = [
+        (*row, json.dumps(receipts[row[0], row[2]], sort_keys=True)) for row in rows
+    ]
     cur.execute(
         "INSERT OVERWRITE INTO order_stage VALUES "
         + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(rows)),
@@ -99,7 +132,7 @@ def publish(cur, orders, events, opening, version):
     join = """FROM order_stage o LEFT JOIN customer_history h ON o.customer_id=h.customer_id
         AND o.sold>=h.valid_from AND (h.valid_to IS NULL OR o.sold<h.valid_to)"""
     if cur.execute(
-        "SELECT o.oid " + join + " GROUP BY o.oid HAVING count(h.segment)<>1"
+        "SELECT o.oid " + join + " GROUP BY o.oid,o.sku HAVING count(h.segment)<>1"
     ).fetchall():
         raise ValueError("missing or ambiguous customer version")
     cur.execute(f"""INSERT OVERWRITE INTO candidate_release
@@ -124,3 +157,14 @@ def publish(cur, orders, events, opening, version):
     cur.execute(
         "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release"
     )
+
+
+def setup_release(cur):
+    cur.execute(
+        "CREATE TABLE order_stage (oid BIGINT,customer_id BIGINT,sku BIGINT,sold DATE,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,receipt VARCHAR)"
+    )
+    cur.execute("CREATE TABLE inventory_stage (sku BIGINT,available BIGINT)")
+    cur.execute("""CREATE TABLE commerce_release (batch BIGINT,kind VARCHAR,oid BIGINT,
+        customer_id BIGINT,sku BIGINT,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,
+        segment VARCHAR,valid_from DATE,valid_to DATE,receipt VARCHAR)""")
+    cur.execute("CREATE TABLE candidate_release AS SELECT * FROM commerce_release")

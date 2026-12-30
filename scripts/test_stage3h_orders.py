@@ -24,3 +24,28 @@ class RefundTests(TestCase):
         ]:
             with self.assertRaises(ValueError):
                 settle(orders, [partial, bad], {9: 10})
+
+    def test_multiple_skus(self):
+        orders = [
+            (1, 1, 8, None, 3, 900),
+            (1, 1, 9, None, 2, 500),
+            (2, 2, 9, None, 1, 100),
+        ]
+        opening = {8: 3, 9: 3}
+        partial = (10, 1, 8, "RETURN", 1, 300)
+        rows, stock = settle(
+            orders, [partial, partial, (11, 1, 9, "CANCEL", 2, 500)], opening
+        )
+        self.assertEqual([r[-2:] for r in rows], [(2, 600), (0, 0), (1, 100)])
+        self.assertEqual(stock, {8: 1, 9: 2})
+        for bad in [
+            (12, 1, 9, "RETURN", 1, 501),
+            (10, 1, 9, "RETURN", 1, 300),
+            (12, 1, "RETURN", 1, 200),
+            (12, 2, 8, "CANCEL", 1, 100),
+        ]:
+            with self.assertRaises(ValueError):
+                settle(orders, [partial, bad], opening)
+        with self.assertRaises(ValueError):
+            settle(orders, [], {8: 3, 9: 2})
+        self.assertEqual(opening, {8: 3, 9: 3})
