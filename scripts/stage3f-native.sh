@@ -76,6 +76,8 @@ fi
 if [[ "${1:-}" == --3g-writers && -n "$project" ]]; then
   export LH_TX_TIMING=1
 fi
+profile=debug
+if [[ -n "$project" && "${LH_RELEASE:-}" == 1 ]]; then profile=release; fi
 run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
@@ -83,8 +85,6 @@ run_engine() {
   if [[ -n "$project" ]]; then
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
-  local profile=debug
-  if [[ -n "$project" && "${LH_RELEASE:-}" == 1 ]]; then profile=release; fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/$profile/shirokuma-server"
 }
 if [[ "${1:-}" == --atomic-tests ]]; then
@@ -172,7 +172,7 @@ if [[ "${1:-}" == --3i-gc ]]; then
   export SHIROKUMA_GC_COMMAND="$work/ticker" SHIROKUMA_GC_BUCKET=warehouse
   cp scripts/stage3i_tick.py "$work/ticker"
   chmod 700 "$work/ticker"
-  ln -s "$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/shirokuma-server" "$work/server"
+  ln -s "$(cd "${CARGO_TARGET_DIR:-target}/$profile" && pwd)/shirokuma-server" "$work/server"
   LH_GC_HOLD=1 python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$work/read" &
   proxy=$!
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done

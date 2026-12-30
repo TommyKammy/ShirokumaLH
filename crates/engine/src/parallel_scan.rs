@@ -131,34 +131,11 @@ impl ExecutionPlan for ParallelScan {
             && files
                 .iter()
                 .all(|f| f.file_size_in_bytes() <= 4 * 1024 * 1024);
-        // A compacted file can contain many batches. Use larger batches for
-        // small primitive projections without raising the limit on wide scans.
-        let compact = self.schema().fields().len() <= 4
-            && self.schema().fields().iter().all(|f| {
-                use datafusion::arrow::datatypes::DataType;
-                matches!(
-                    f.data_type(),
-                    DataType::Int64
-                        | DataType::Int32
-                        | DataType::Date32
-                        | DataType::Decimal128(_, _)
-                        | DataType::Utf8
-                        | DataType::Utf8View
-                        | DataType::LargeUtf8
-                )
-            })
-            && files.iter().all(|f| f.file_size_in_bytes() <= 64 << 20);
         let load = move |files: Vec<FileScanTask>| {
             let reader = ArrowReaderBuilder::new(io.clone(), Runtime::current())
                 .with_data_file_concurrency_limit(2)
                 // Amortize Arrow conversions and aggregate setup on narrow scans.
-                .with_batch_size(if narrow {
-                    16_384
-                } else if compact {
-                    8192
-                } else {
-                    1024
-                })
+                .with_batch_size(if narrow { 16_384 } else { 1024 })
                 // Avoid fetching half a MiB per footer on narrow projections.
                 .with_metadata_size_hint(16 * 1024)
                 .with_range_coalesce_bytes(16 * 1024)
@@ -171,7 +148,7 @@ impl ExecutionPlan for ParallelScan {
             Ok::<_, DataFusionError>(batches.boxed())
         };
         let batches = if let Some(cache) = self.cache.clone()
-            && (narrow || compact)
+            && narrow
             && files.iter().all(crate::decoded::Cache::eligible)
         {
             let id = self.uuid;
