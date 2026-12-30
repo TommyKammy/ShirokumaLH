@@ -34,6 +34,8 @@ class DuckDBAdapter(BaseAdapter):
         with lh.connect("http://localhost:" + str(int(os.environ["LH_PORT"])),
                         token=os.environ["LH_TOKEN"]) as connection:
             cursor = connection.cursor()
+            if warehouse := os.getenv("LH_DBT_WAREHOUSE"):
+                cursor.execute('USE WAREHOUSE "' + warehouse.replace('"', '""') + '"')
             statement = sql.lstrip()[len(marker):].strip()
             op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
             observe = os.getenv("LH_READ_BARRIER") and statement.lower().startswith(("merge into monthly ", "merge into gd.s.ledger "))
