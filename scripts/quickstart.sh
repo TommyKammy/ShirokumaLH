@@ -46,5 +46,8 @@ if [[ "$1" == demo-test ]]; then
   export LH_MERGE_HOLD=1
   args+=(--lost-commit)
 fi
-exec uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0 \
-  bash scripts/stage3f-native.sh "${args[@]}" --quickstart "$1"
+runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0)
+if [[ "$1" == demo-test ]]; then
+  PYTHONPATH=clients/python "${runner[@]}" python -B scripts/test_quickstart.py
+fi
+exec "${runner[@]}" bash scripts/stage3f-native.sh "${args[@]}" --quickstart "$1"
