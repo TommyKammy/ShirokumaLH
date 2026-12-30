@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event
 
 import shirokumalh as lh
+from stage3l_quality import adjustments
 from stage3f_restart import admin_token
 
 TABLES = ("sales", "refunds", "inventory", "progress")
@@ -18,11 +19,12 @@ def expected(version):
     return (1000 - 10 * version, 10 * version, 5 + version, version)
 
 
-def stage(writer, refund, units):
+def stage(writer):
     writer.begin()
     try:
         # Non-idempotent arithmetic makes accidental duplicate commits observable.
-        for table, change in zip(TABLES, (-refund, refund, units, 1)):
+        rows = writer.execute("CONSUME STREAM events").fetchall()
+        for table, change in zip(TABLES, adjustments(rows), strict=True):
             writer.execute(f"UPDATE {table} SET val=val{change:+d} WHERE id=1")
     except Exception:
         writer.rollback()
@@ -61,16 +63,29 @@ def run(port, phase, path):
             return row[-1]
 
         if phase == "start":
-            stage(a, 10, 1)
+            a.execute("CREATE TABLE adjustments(id BIGINT, paid BIGINT, refund BIGINT, units BIGINT)")
+            a.execute("CREATE STREAM events ON TABLE adjustments")
+            a.execute("INSERT INTO adjustments VALUES(1,100,101,1)")
+            try:
+                stage(a)
+            except ValueError as e:
+                assert "invalid refund" in str(e), e
+            else:
+                raise AssertionError("over-refund accepted")
+            assert len(b.execute("SELECT * FROM events").fetchall()) == 1
+            a.execute("UPDATE adjustments SET refund=10 WHERE id=1")
+            stage(a)
             assert snapshot() == 0
             path.write_text(a.transaction_id)
             Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
             a.commit()
             raise AssertionError("expected interruption")
         assert snapshot() == (0 if os.environ["LH_EDGE_PAIR"] == "before" else 1)
+        b.execute("INSERT INTO adjustments VALUES(2,100,10,1)")
         for _ in range(2):
             a.execute("COMMIT", operation_id=path.read_text())
             assert snapshot() == 1
+            assert b.execute("SELECT id FROM events").fetchall() == [(2,)]
         done = Event()
         ready = Event()
 
@@ -87,12 +102,15 @@ def run(port, phase, path):
             result = pool.submit(observe)
             try:
                 assert ready.wait(20)
-                for _ in range(2, 10):
-                    stage(a, 10, 1)
+                for version in range(2, 10):
+                    if version > 2:
+                        a.execute(f"INSERT INTO adjustments VALUES({version},100,10,1)")
+                    stage(a)
                     a.commit()
             finally:
                 done.set()
             seen = result.result()
+        assert b.execute("SELECT * FROM events").fetchall() == []
         assert snapshot() == 9 and len(set(seen)) > 1, seen
         print(
             "OK four-table publish",
