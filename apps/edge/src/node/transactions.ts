@@ -16,6 +16,7 @@ interface Batch {
   statements: string[];
   locks: string[];
   pending?: string;
+  releaseInterval?: string;
   prepared?: string;
   confirmed?: import("../core/types").AtomicChange[];
   aborted?: boolean;
@@ -142,6 +143,15 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         return result;
       }
       const state: Batch = JSON.parse(String(row.payload));
+      // No request can be in flight while this marker exists. A crash on
+      // either side of reserve/release leaves an idempotent cleanup, never
+      // an ambiguous COMMIT requiring the old Stream boundary.
+      if (state.releaseInterval) {
+        if (!atomic || !state.input || state.pending) throw edgeError("INTERNAL_ERROR","Invalid interval cleanup.");
+        atomic.account.atomicStream(state.releaseInterval,state.input,true);
+        delete state.releaseInterval;
+        save(state);
+      }
       if (state.pending) state.pending = state.pending.toLowerCase();
       if (cmd === "ROLLBACK" && !state.pending) {
         const result = await run("ROLLBACK");
@@ -219,19 +229,13 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                   if(current.stream!==state.input.stream || current.start!==state.input.start)
                     throw edgeError("COMMIT_CONFLICT","Stream interval already consumed or replaced.");
                 }
+                if(state.input){
+                  if(!retry) save({...state,releaseInterval:id});
+                  atomic.account.atomicStream(id,state.input,false);
+                }
                 state.prepared = digest;
                 state.pending = id;
                 save(state);
-                if(state.input){
-                  try { atomic.account.atomicStream(id,state.input,false); }
-                  catch(error){
-                    if(!retry && error instanceof CoreFailure) {
-                      delete state.pending;
-                      save({...state,aborted:true});
-                    }
-                    throw error;
-                  }
-                }
                 const response = await fetch(new URL("/v1/operations/atomic",atomic.url),{
                   method:"POST",headers:{"content-type":"application/json"},
                   body:JSON.stringify({operation:id,scope:{bindings,security},lines}),
@@ -241,8 +245,11 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 if (!response.ok) {
                   if (!ack.code || !["FEATURE_NOT_SUPPORTED","COMMIT_CONFLICT","INVALID_PARAMETER_VALUE","OBJECT_NOT_FOUND","INVALID_VALUE_FOR_TYPE","NUMERIC_VALUE_OUT_OF_RANGE"].includes(ack.code))
                     throw unknown();
-                  if(state.input) atomic.account.atomicStream(id,state.input,true);
                   delete state.pending;
+                  if(state.input) {
+                    save({...state,aborted:true,releaseInterval:id});
+                    atomic.account.atomicStream(id,state.input,true);
+                  }
                   save({...state,aborted:true});
                   throw new CoreFailure({code:ack.code,sqlstate:ack.sqlstate ?? "HY000",status:response.status,message:ack.message ?? "Atomic commit rejected"});
                 }

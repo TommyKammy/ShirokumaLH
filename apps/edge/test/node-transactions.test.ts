@@ -281,3 +281,21 @@ it.each([[2, 2], [1024, 2], [1025, 2]])("defers guarded file overlap checks to t
     expect(active).toEqual(keys.map(key => `UPDATE t SET v=v+1 WHERE id=${key} AND units=2`));
   } finally { db.close(); }
 });
+
+it.each([true,false])("cleans a reversible Stream reservation after restart (rejected=%s)",async aborted=>{
+  const db = new DatabaseSync(":memory:");
+  try {
+    const releases:unknown[]=[];
+    const account = {atomicStream:(...args:unknown[])=>releases.push(args)} as unknown as import("../src/account/service").AccountService;
+    const session={database:"D",schema:"S"} as SessionInfo;
+    const dispatch=transactions(db,Date.now,{account,url:"http://localhost"});
+    const send=(sql:string)=>dispatch({} as CoreWasm,"a",sql,session,undefined,async()=>new Response());
+    await send("BEGIN");
+    const input={name:"S",stream:"s",start:"1",end:"2"};
+    const batch=JSON.parse(String(db.prepare("SELECT payload FROM point_batches").get()!.payload));
+    db.prepare("UPDATE point_batches SET payload=?").run(JSON.stringify({...batch,input,aborted,releaseInterval:"id"}));
+    await send("ROLLBACK");
+    expect(releases).toEqual([["id",input,true]]);
+    expect(db.prepare("SELECT * FROM point_batches").all()).toEqual([]);
+  } finally {db.close();}
+});
