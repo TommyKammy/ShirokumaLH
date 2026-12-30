@@ -974,7 +974,12 @@ async fn one_percent_sparse_selection_skips_row_groups() {
     counters.reset();
     let actual = batches(&ctx, sql).await;
     let filtered = counters.path(&path);
-    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered}");
+    counters.reset();
+    let narrow = batches(&ctx, &sql.replace("K, PAYLOAD", "K")).await;
+    let key_only = counters.path(&path);
+    assert_eq!(row_keys(&narrow), row_keys(&actual));
+    assert!(key_only > 0 && key_only < filtered);
+    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered} key_only={key_only}");
     assert_eq!(row_keys(&actual), vec![7, 87, 257]);
     assert_eq!(row_keys(&actual), row_keys(&reference));
     assert!(filtered > 0 && filtered < full);
