@@ -7,12 +7,18 @@ import sys
 import time
 from pathlib import Path
 
+import monthly
 import shirokumalh as lh
 from run import DuckDBAdapter, Plugin, dbtRunner
 from stage3f_restart import admin_token
 
 MODEL = """{{ config(materialized='stream_month') }}
-{% if var('delta') %}
+{% if var('rebuild') %}
+SELECT period,sku,COUNT(active) AS lines,COUNT(cents) AS priced,SUM(cents) AS net
+FROM (SELECT period,sku,cents,1 AS active FROM GD.S.raw_orders
+UNION ALL SELECT period,sku,CAST(NULL AS BIGINT),CAST(NULL AS BIGINT) FROM GD.S.changes) u
+GROUP BY period,sku
+{% elif var('delta') %}
 SELECT period,sku, CAST(SUM(signum) AS BIGINT) AS lines,
  CAST(SUM(CASE WHEN cents IS NULL THEN 0 ELSE signum END) AS BIGINT) AS priced,
  SUM(CASE WHEN signum=1 THEN CAST(cents AS NUMBER(38,0)) ELSE -CAST(cents AS NUMBER(38,0)) END) AS net
@@ -27,9 +33,14 @@ MACRO = """{% materialization stream_month, adapter='duckdb' %}
 {% if var('delta') %}
 MERGE INTO GD.S.ledger t USING ({{ sql }}) s
 ON (t.period=s.period OR (t.period IS NULL AND s.period IS NULL)) AND t.sku=s.sku
+{% if var('rebuild') %}
+WHEN MATCHED AND s.lines=0 THEN DELETE
+WHEN MATCHED THEN UPDATE SET lines=s.lines,priced=s.priced,net=s.net
+{% else %}
 WHEN MATCHED AND t.lines+s.lines=0 THEN DELETE
 WHEN MATCHED THEN UPDATE SET lines=t.lines+s.lines,priced=t.priced+s.priced,
  net=CASE WHEN t.priced+s.priced=0 THEN NULL ELSE COALESCE(t.net,0)+COALESCE(s.net,0) END
+{% endif %}
 WHEN NOT MATCHED AND s.lines>0 THEN INSERT (period,sku,lines,priced,net) VALUES(s.period,s.sku,s.lines,s.priced,s.net)
 {% else %}
 CREATE TABLE GD.S.{{ var('dest') }} AS {{ sql }}
@@ -155,6 +166,56 @@ def concurrent(port, work, c, size, expected, build):
             child.wait(15)
 
 
+def benchmark(c):
+    """Same monthly totals, no result cache. Sample engine RSS in KiB."""
+    from statistics import median
+    from threading import Event, Thread
+
+    def rss():
+        return int(
+            subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", os.environ["LH_ENGINE_PID"]]
+            )
+        )
+
+    expected = None
+    for source in ("ledger", "raw"):
+        samples = [rss()]
+        stop = Event()
+
+        def monitor(stop=stop, samples=samples):
+            while not stop.wait(0.02):
+                samples.append(rss())
+
+        worker = Thread(target=monitor)
+        worker.start()
+        times = []
+        try:
+            for _ in range(5):
+                start = time.monotonic()
+                if source == "raw":
+                    rows = c.execute(monthly.RAW).fetchall()
+                else:
+                    route, rows = monthly.read(c)
+                    assert route == "ledger"
+                times.append(time.monotonic() - start)
+                if expected is None:
+                    expected = rows
+                assert expected == rows
+        finally:
+            stop.set()
+            worker.join()
+        samples.append(rss())
+        print(
+            "BI",
+            source,
+            median(times),
+            max(samples),
+            max(samples) - samples[0],
+            flush=True,
+        )
+
+
 def run(port, work):
     n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
     if not __debug__:
@@ -195,7 +256,7 @@ def run(port, work):
             return
         expected = {}
 
-        def build(dest, delta):
+        def build(dest, delta, rebuild=False):
             start = time.monotonic()
             result = runner.invoke(
                 [
@@ -205,7 +266,7 @@ def run(port, work):
                     "--profiles-dir",
                     str(profiles),
                     "--vars",
-                    json.dumps({"dest": dest, "delta": delta}),
+                    json.dumps({"dest": dest, "delta": delta, "rebuild": rebuild}),
                 ]
             )
             assert result.success and len(result.result.results) == 1, result.exception
@@ -254,6 +315,19 @@ def run(port, work):
             expected[None, sku] = expected.pop((2, sku))
 
         def verify(name):
+            if os.getenv("LH_AUTO"):
+                assert monthly.read(c)[0] == "raw"
+                mode = monthly.refresh(c, n, build)
+                assert mode != "reuse"
+                assert monthly.refresh(c, n, build) == "reuse"
+                assert monthly.read(c) == ("ledger", c.execute(monthly.RAW).fetchall())
+                assert (
+                    c.execute(
+                        "SELECT period,sku,lines,net,priced FROM ledger ORDER BY period,sku"
+                    ).fetchall()
+                    == build(name, False)[0]
+                )
+                return
             incremental = build("ledger", True)
             assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (0,)
             assert build("ledger", True) == incremental == build(name, False)
@@ -281,6 +355,8 @@ def run(port, work):
                 )
                 print("DIFF", count, time.monotonic() - start, flush=True)
                 verify(f"full_{count}")
+        if os.getenv("LH_AUTO"):
+            benchmark(c)
         task(c)
         print("MATCH", n, flush=True)
 

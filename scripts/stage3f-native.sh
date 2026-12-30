@@ -324,7 +324,7 @@ fi
 if [[ "${1:-}" == --3l-mart ]]; then
   [[ -n "$project" ]] || exit 2
   result=0
-  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work" || result=$?
+  LH_ENGINE_PID="$engine_pid" PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work" || result=$?
   grep -E '^(stream rows=|merge_join us=)' "$work/engine.log" || true
   exit "$result"
 fi
