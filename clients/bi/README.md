@@ -146,7 +146,7 @@ with engine.connect() as conn:
 - メタデータ参照は制御プレーンの `SHOW DATABASES` / `SHOW SCHEMAS IN DATABASE ...` / `SHOW TABLES IN SCHEMA ...` / `SHOW VIEWS` / `DESCRIBE TABLE ...` を使うため、一覧・列参照でウェアハウスを起動しない。
 - 型は論理型から SQLAlchemy 型へ対応付ける（`BIGINT`/`INT`、`NUMBER(p,s)`/`DECIMAL`、`VARCHAR(n)`/`STRING`、`BOOLEAN`、`DATE`、`TIME`、`TIMESTAMP_NTZ`、`TIMESTAMP_TZ`/`TIMESTAMP_LTZ`、`BINARY`、`VARIANT`/`OBJECT`/`ARRAY` など）。
 - BI 接続では read 専用 PAT を使い、Superset では `allow_dml=false` を推奨。トランザクションはサービス同様に文ごとの自動コミットで、`commit`/`rollback` は no-op。
-- time grain 式は未定義（空）。BI 試験はカテゴリ集計（`GROUP BY` + `COUNT`/`SUM`）を対象とする。
+- 時間・日・月・年の DATE_TRUNC と DATE・TIMESTAMP の期間条件に対応。時差付き入力は UTC に正規化して NTZ と比較。
 
 ---
 

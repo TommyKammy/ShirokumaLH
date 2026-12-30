@@ -10,6 +10,7 @@ It intentionally has no dependency on Superset at import time of
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import unquote
 
@@ -117,8 +118,22 @@ class ShirokumaLHDBEngineSpec(BaseEngineSpec):
             finally:
                 result.close()
 
+    _time_grain_expressions = {
+        None: "{col}",
+        "PT1H": "DATE_TRUNC('hour', {col})",
+        "P1D": "DATE_TRUNC('day', {col})",
+        "P1M": "DATE_TRUNC('month', {col})",
+        "P1Y": "DATE_TRUNC('year', {col})",
+    }
+
     @classmethod
-    def get_time_grains(cls) -> tuple[Any, ...]:
-        # Time grain expressions are intentionally empty until each expression
-        # is confirmed by the dialect contract tests against ShirokumaLH.
-        return ()
+    def convert_dttm(cls, target_type: str, dttm: datetime,
+                     db_extra: dict[str, Any] | None = None) -> str | None:
+        kind = target_type.upper().split("(")[0].strip()
+        if kind == "DATE" and dttm.time() == datetime.min.time() and dttm.tzinfo is None:
+            return f"DATE '{dttm.date().isoformat()}'"
+        if kind in {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "DATETIME"}:
+            if dttm.tzinfo is not None:
+                dttm = dttm.astimezone(timezone.utc).replace(tzinfo=None)
+            return f"TIMESTAMP '{dttm.isoformat(sep=' ')}'"
+        return None

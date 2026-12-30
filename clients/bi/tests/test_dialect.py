@@ -54,6 +54,20 @@ class DialectTests(unittest.TestCase):
             assert decoded[0][0][0]["ts"][1] is None
             assert decoded[1:] == [(None,), ([],)]
 
+    def test_superset_temporal_literals(self) -> None:
+        from datetime import datetime
+        from importlib.util import find_spec
+
+        if find_spec("superset") is None:
+            self.skipTest("Superset environment required")
+        from shirokumalh_bi.superset_engine import ShirokumaLHDBEngineSpec as spec
+
+        stamp = datetime.fromisoformat("2024-03-01T00:30:00.123456+05:45")
+        self.assertEqual(spec.convert_dttm("TIMESTAMP_NTZ(6)", stamp),
+                         "TIMESTAMP '2024-02-29 18:45:00.123456'")
+        self.assertEqual(spec.convert_dttm("DATE", datetime(2024, 2, 29)), "DATE '2024-02-29'")
+        self.assertIsNone(spec.convert_dttm("VARCHAR", stamp))
+
     def test_installed_entry_points_load_dialect_and_superset_spec(self) -> None:
         self.assertEqual(importlib.metadata.version("shirokumalh-bi"), "0.1.0")
         eps = importlib.metadata.entry_points()
