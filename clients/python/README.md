@@ -172,3 +172,24 @@ with conn.cursor() as cur:
 Pandas は ArrowDtype を使用します。時差が混在する列は UTC 時刻とオフセット分の
 構造体（`__lh_utc_us` と `__lh_offset_minutes`）で渡します。
 Polars では最上位列の固定時差（例 +05:45）もこの構造体に変換します。
+
+## ローカルの小口INSERTをまとめる
+
+専用の自動コミットカーソルと、入力元ごとに固定した非公開のSQLiteファイルを使う。例の入力は一意のイベントキーと、表の列順に並べた値の組。
+
+```python
+from shirokumalh.batch import InsertQueue
+
+queue = InsertQueue(path, cursor, "CD.S.EVENTS", scope="source-v1", size=32, wait_ms=100)
+try:
+    queue.poll()
+    for key, values in events:
+        queue.add(key, values)
+    queue.flush()
+finally:
+    queue.close()
+```
+
+- 件数到達時または最古の行の待ち時間を過ぎた後の add / poll で送信する。入力が途切れる場合は同じスレッドのタイマーから poll を呼ぶ。バックグラウンド送信はしない。close は送信しない。
+- 送信前に値と操作IDを永続化。プロセス再起動後は同じ接続先・スコープ・表で開き、poll で中断分を再開する。入力も同一キーで再配信できる。キーの値を変更すると拒否される。確定競合時のみ新IDで1回再試行し、結果不明・期限切れではIDを維持して例外を返す。
+- 単一実行者、固定の表定義・接続主体を前提とする。行データと送信済みキーは平文で残る。表再作成やファイル消失、サーバー側の操作履歴期限超過をまたぐ重複防止は保証しない。ファイルをリポジトリに含めないこと。

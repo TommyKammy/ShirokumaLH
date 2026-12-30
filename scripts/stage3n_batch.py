@@ -2,10 +2,42 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import shirokumalh as lh
 from shirokumalh.batch import InsertQueue
+
+
+def benchmark(c, path, rows):
+    for size in (1, 8, 32):
+        table = f"cd.s.bench_{size}"
+        c.execute(f"CREATE TABLE {table}(id BIGINT,amount BIGINT)")
+        q = InsertQueue(
+            path.with_suffix(f".{size}"),
+            c,
+            table,
+            scope="bench",
+            size=size,
+            wait_ms=60000,
+        )
+        try:
+            start = time.perf_counter()
+            for key, row in enumerate(rows):
+                q.add(str(key), row)
+            q.flush()
+            seconds = time.perf_counter() - start
+            commits = q.db.execute(
+                "SELECT COUNT(DISTINCT op) FROM events WHERE done=1"
+            ).fetchone()[0]
+            assert commits == len(rows) // size
+            assert (
+                c.execute(f"SELECT id,amount FROM {table} ORDER BY id").fetchall()
+                == rows
+            )
+            print("DURABLE", size, commits, round(seconds, 4), flush=True)
+        finally:
+            q.close()
 
 
 def run(port, phase, path):
@@ -54,6 +86,7 @@ def run(port, phase, path):
                     c.execute(f"SELECT id,amount FROM {source} ORDER BY id").fetchall()
                     == events
                 )
+            benchmark(c, path, events[:64])
             print("QUEUE MATCH", len(events), flush=True)
         finally:
             q.close()

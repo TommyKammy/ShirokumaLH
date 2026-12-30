@@ -66,3 +66,15 @@ def test_conflict_bounded(tmp_path):
     assert len(c.calls) == 2 and c.calls[0][1] != c.calls[1][1]
     assert q.flush() == 1 and c.calls[1] == c.calls[2]
     q.close()
+
+
+def test_transaction_rejected_before_enqueue(tmp_path):
+    c = Cursor()
+    c.connection = SimpleNamespace(origin="local", in_transaction=True, autocommit=True)
+    q = queue(tmp_path / "queue", c, 1)
+    with pytest.raises(ValueError):
+        q.add("a", (1,))
+    c.connection.in_transaction = False
+    assert q.flush() == 0
+    assert not c.calls
+    q.close()

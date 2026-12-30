@@ -58,7 +58,15 @@ class InsertQueue:
     def close(self):
         self.db.close()
 
+    def _check_session(self):
+        if (
+            self.cursor.connection.in_transaction
+            or not self.cursor.connection.autocommit
+        ):
+            raise ValueError("Dedicated autocommit cursor required")
+
     def add(self, key, row):
+        self._check_session()
         if (
             not isinstance(key, str)
             or not key
@@ -80,11 +88,7 @@ class InsertQueue:
 
     def poll(self, *, force=False):
         """Drain complete, expired or interrupted batches in FIFO order."""
-        if (
-            self.cursor.connection.in_transaction
-            or not self.cursor.connection.autocommit
-        ):
-            raise ValueError("Dedicated autocommit cursor required")
+        self._check_session()
         sent = 0
         conflicts = 0
         while True:
