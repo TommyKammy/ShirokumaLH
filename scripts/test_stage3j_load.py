@@ -44,3 +44,43 @@ class WorkloadTest(unittest.TestCase):
 
     def test_nearest_rank(self):
         self.assertEqual(summary(list(range(20, 0, -1))), [20, 10.5, 19])
+
+    def test_short_phases_do_not_share_meter_events(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from stage3j_pressure import pressure
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "io.port").write_text("127.0.0.1:1234")
+            log = root / "io"
+            log.touch()
+            with (
+                patch("stage3j_pressure.boundary"),
+                patch(
+                    "stage3j_pressure.stats",
+                    return_value={
+                        "statements_running": 0,
+                        "memory_reserved": 0,
+                        "spill_used": 0,
+                    },
+                ),
+                patch(
+                    "stage3j_pressure.subprocess.check_output", return_value="1 1024"
+                ),
+                patch("builtins.print") as output,
+                pressure(directory, "123", 1) as mark,
+                log.open("a") as stream,
+            ):
+                mark("one")
+                stream.write("data 100 30\n")
+                stream.flush()
+                mark("two")
+                stream.write("data_aborted 21 4\n")
+                stream.flush()
+            samples = [c.args for c in output.call_args_list if c.args[5]]
+            self.assertEqual(
+                [(s[2], s[6], s[8]) for s in samples], [("one", 100, 0), ("two", 21, 1)]
+            )

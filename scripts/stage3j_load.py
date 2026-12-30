@@ -62,7 +62,7 @@ def analytical(c, n, pid, engine, phase):
         labels[2],
         *labels[:2],
     ]:
-        phase[0] = label
+        phase(label)
         sql = queries[label]
         stats(engine, True)
         print("START", label, flush=True)
@@ -122,11 +122,12 @@ def run(port, pid, work, engine):
         ):
             c.execute(sql)
         with pressure(work, pid, engine) as phase:
+            phase("load")
             load(c, n, parts)
             analytical(c, n, pid, engine, phase)
             if rounds:
-                phase[0] = "concurrent"
-                concurrent(port, origin, token, c, n, rounds, pid, engine)
+                phase("warmup")
+                concurrent(port, origin, token, c, n, rounds, pid, engine, phase)
 
 
 if __name__ == "__main__":

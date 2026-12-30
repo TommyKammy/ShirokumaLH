@@ -38,7 +38,7 @@ def summary(values):
     ]
 
 
-def concurrent(port, origin, token, c, n, rounds, pid, engine):
+def concurrent(port, origin, token, c, n, rounds, pid, engine, phase):
     table = ("GD", "S", "MART_SALES")
     fields = {"ID", "SOLD_MONTH", "CATEGORY", "UNITS", "NET_SALES"}
     with (
@@ -51,54 +51,59 @@ def concurrent(port, origin, token, c, n, rounds, pid, engine):
         ),
         lh.connect(origin, token=pat) as reader,
     ):
+        context = admin.get_chart(cid)["query_context"]
 
-        def python():
+        def python(upper):
             rows = (
                 reader.cursor()
                 .execute(
-                    "SELECT category,COUNT(*),SUM(net_sales) FROM GD.S.MART_SALES GROUP BY category"
+                    f"SELECT category,COUNT(*),SUM(net_sales) FROM GD.S.MART_SALES WHERE id < {upper} GROUP BY category"
                 )
                 .fetchall()
             )
             assert len(rows) == 5
             return {k: (count, v) for k, count, v in rows}
 
-        def chart(user):
-            result = user.chart_data(cid, force=True)
+        def chart(user, upper):
+            result = user.post_chart_data(context, force=True, where=f"ID < {upper}")
+            assert str(upper) in result["query"] and not result.get("is_cached")
             assert len(result["data"]) == 5
             return bi.chart_aggregate(result, profile)
 
-        def update():
+        def update(_upper=None):
             c.execute(
                 f"UPDATE mart_sales SET net_sales=net_sales+1 WHERE id IN (1,{n - 2})"
             )
 
-        def timed(call, gate):
+        def timed(call, gate, upper):
             gate.wait(30)
             start = time.perf_counter()
-            result = call()
+            result = call(upper)
             return start, time.perf_counter(), result
 
         readers = {
             "python": python,
-            "admin": lambda: chart(admin),
-            "analyst2": lambda: chart(analyst),
+            "admin": lambda upper: chart(admin, upper),
+            "analyst2": lambda upper: chart(analyst, upper),
         }
         for name, call in readers.items():
-            value = call()
+            value = call(n)
             assert value == expected(n, 0), (name, value, expected(n, 0))
         print("OK three initial readers", flush=True)
         # Invalidate the warm-up version before starting the timed reads.
         update()
         times = {k: [] for k in [*readers, "update"]}
         overlaps = 0
+        phase("concurrent")
         stats(engine, True)
         with ThreadPoolExecutor(4) as pool, monitor(pid) as rss:
             for i in range(1, rounds + 1):
                 gate = Barrier(4)
                 futures = {
-                    name: pool.submit(timed, call, gate)
-                    for name, call in {**readers, "update": update}.items()
+                    name: pool.submit(timed, call, gate, n + 4 * i + slot)
+                    for slot, (name, call) in enumerate(
+                        {**readers, "update": update}.items()
+                    )
                 }
                 results = {k: f.result() for k, f in futures.items()}
                 start, end, _ = results["update"]
@@ -123,10 +128,19 @@ def concurrent(port, origin, token, c, n, rounds, pid, engine):
                     {k: round(v[-1], 3) for k, v in times.items()},
                     flush=True,
                 )
-        for name, call in readers.items():
-            assert call() == expected(n, rounds + 1), name
-        assert overlaps > 0
         usage = stats(engine)
+        phase("verify")
+        for slot, (name, call) in enumerate(readers.items()):
+            assert call(n + 4 * (rounds + 1) + slot) == expected(n, rounds + 1), name
+        ids = (1, n - 2)
+        assert sorted(
+            c.execute(
+                f"SELECT id,net_sales FROM mart_sales WHERE id IN (1,{n - 2})"
+            ).fetchall()
+        ) == [(key, Decimal(key % 997 + 1) / 100 + rounds + 1) for key in ids]
+        assert overlaps == rounds
+        final = stats(engine)
+        assert final["spill_used"] == final["spill_files"] == 0
         assert usage["spill_used"] == usage["spill_files"] == 0
         print(
             "RUN",

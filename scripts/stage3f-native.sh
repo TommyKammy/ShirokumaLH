@@ -199,6 +199,10 @@ if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
   export SHIROKUMA_TRACE_REWRITES=1
   export SHIROKUMA_SPILL_DIR="$work/spill"
   [[ -n "$project" ]] || exit 2
+  if [[ "$1" == --3j-load && "${LH_METER:-1}" != 1 ]]; then
+    echo "--3j-load requires the local I/O meter" >&2
+    exit 2
+  fi
   if [[ "${LH_METER:-1}" == 1 ]]; then
     go build -o "$work/meter" scripts/stage3j_io.go
     "$work/meter" "$store" "$work/io.port" >"$work/io" &
