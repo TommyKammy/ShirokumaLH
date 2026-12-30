@@ -83,7 +83,9 @@ run_engine() {
   if [[ -n "$project" ]]; then
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
-  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
+  local profile=debug
+  if [[ -n "$project" && "${LH_RELEASE:-}" == 1 ]]; then profile=release; fi
+  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/$profile/shirokuma-server"
 }
 if [[ "${1:-}" == --atomic-tests ]]; then
   [[ -n "$project" ]] || exit 2
@@ -199,6 +201,11 @@ if [[ "${1:-}" == --3i-external ]]; then
   source deploy/native/env.sh
   export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   PYTHONPATH=clients/python python3 -B scripts/stage3i_external.py "$edge"
+  exit 0
+fi
+if [[ "${1:-}" == --3i-publication ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_publication.py "$edge" "$work"
   exit 0
 fi
 if [[ "${1:-}" == --3i-history ]]; then

@@ -82,7 +82,7 @@ def allocate(orders, events, opening):
     )
 
 
-def publish(cur, orders, events, opening, version, *, after_commit=None):
+def publish(cur, orders, events, opening, version, *, after_commit=None, before_commit=None, monthly=None):
     """Keep all four domains behind a single Iceberg snapshot."""
     orders, events = list(orders), list(events)
     rows, stock, seen = allocate(orders, events, opening)
@@ -147,6 +147,9 @@ def publish(cur, orders, events, opening, version, *, after_commit=None):
     cur.execute(f"""INSERT INTO candidate_release SELECT {version}, 'HISTORY', customer_id AS oid,
         customer_id,CAST(NULL AS BIGINT) AS sku,CAST(NULL AS BIGINT) AS paid,CAST(NULL AS BIGINT) AS refund,
         CAST(NULL AS BIGINT) AS remaining,CAST(NULL AS BIGINT) AS net,segment,valid_from,valid_to,CAST(NULL AS VARCHAR) AS receipt FROM customer_history""")
+    if monthly is not None:
+        # The single publisher owns both staging tables until the final swap.
+        monthly(cur, version, rows)
     if current == version:
         for a, b in [
             ("candidate_release", "commerce_release"),
@@ -157,6 +160,8 @@ def publish(cur, orders, events, opening, version, *, after_commit=None):
             ).fetchone()[0]:
                 raise ValueError("conflicting release")
         return
+    if before_commit:
+        before_commit()
     cur.execute(
         "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release"
     )
