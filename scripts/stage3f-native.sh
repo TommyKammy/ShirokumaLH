@@ -95,6 +95,11 @@ run_engine() {
   if [[ -n "$project" ]]; then
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
+  # Local macOS benchmark only. Avoid retaining released large allocations
+  # after Parquet rewrites. Respect explicit allocator settings.
+  if [[ "${LH_LOW_RSS:-}" == 1 && "$(uname -s)" == Darwin ]]; then
+    export MallocLargeCache="${MallocLargeCache:-0}"
+  fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/$profile/shirokuma-server"
 }
 if [[ "${1:-}" == --atomic-tests ]]; then
