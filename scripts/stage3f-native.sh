@@ -194,6 +194,13 @@ if [[ "${1:-}" == --3i-gc ]]; then
   }
   exit 0
 fi
+if [[ "${1:-}" == --3i-external ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  PYTHONPATH=clients/python python3 -B scripts/stage3i_external.py "$edge"
+  exit 0
+fi
 if [[ "${1:-}" == --3i-history ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3i_history.py "$edge"
