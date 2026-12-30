@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import shirokumalh as lh
@@ -34,6 +35,30 @@ def merge(port, project, op):
         ]
     )
     assert result.success and len(result.result) == 1, result.exception
+
+
+def compare_batches(c):
+    """One bounded input window. Each batch gets a stable replay key."""
+    events = [(i, i % 5 - 2) for i in range(1, 33)]
+    for size in (1, 8, 32):
+        table = f"events_{size}"
+        c.execute(f"CREATE TABLE {table}(id BIGINT,amount BIGINT)")
+        c.execute(f"CREATE STREAM delta_{size} ON TABLE {table}")
+        writes = []
+        for offset in range(0, len(events), size):
+            values = ",".join(f"({i},{a})" for i, a in events[offset : offset + size])
+            writes.append((f"INSERT INTO {table} VALUES " + values, operation()))
+        start = time.perf_counter()
+        for sql, op in writes:
+            c.execute(sql, operation_id=op)
+        elapsed = time.perf_counter() - start
+        c.execute(writes[-1][0], operation_id=writes[-1][1])
+        for source in (table, f"delta_{size}"):
+            assert (
+                c.execute(f"SELECT id,amount FROM {source} ORDER BY id").fetchall()
+                == events
+            )
+        print("BATCH", size, len(writes), round(elapsed, 3), flush=True)
 
 
 def run(port, phase, path):
@@ -108,6 +133,7 @@ def run(port, phase, path):
             check(12, 1)
             merge(port, project, operation())
             check(15, 0)
+            compare_batches(r)
             print("OK stream MERGE recovery", "before" if before else "after")
 
 
