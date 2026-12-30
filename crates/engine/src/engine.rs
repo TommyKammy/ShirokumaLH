@@ -527,6 +527,14 @@ impl Engine {
     }
 
     pub(crate) fn pin_loaded(table: Table, binding: &Binding) -> Result<PinnedTable> {
+        let mut pinned = Self::pin_with_types(table, binding)?;
+        if binding.history.is_some() || binding.frozen.is_some() {
+            pinned.allow_historical_nulls()?;
+        }
+        Ok(pinned)
+    }
+
+    fn pin_with_types(table: Table, binding: &Binding) -> Result<PinnedTable> {
         let current_schema = table.metadata().current_schema().clone();
         let mut pinned = if let Some(read) = &binding.history {
             // AT/BEFORE selects the data version. The SQL binding supplies
