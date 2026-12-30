@@ -27,6 +27,67 @@ use crate::dml;
 use crate::engine::{Binding, StreamBinding, base_session, register_provider};
 use crate::error::{EngineError, ErrorCode, Result};
 
+fn span_selection(
+    rows: impl Iterator<Item = usize>,
+    spans: &[(usize, usize)],
+) -> (
+    Vec<usize>,
+    datafusion::parquet::arrow::arrow_reader::RowSelection,
+) {
+    let mut start = 0;
+    use datafusion::parquet::arrow::arrow_reader::RowSelection;
+    // RowSelection offsets are relative to the retained row groups.
+    let mut retained = 0;
+    let mut selected = Vec::new();
+    let mut groups = vec![];
+    for (i, count) in rows.enumerate() {
+        let end = start + count;
+        let before = selected.len();
+        for &(lo, hi) in spans {
+            if lo >= end {
+                break;
+            }
+            if hi > start {
+                selected
+                    .push((retained + (lo.max(start) - start))..(retained + (hi.min(end) - start)));
+            }
+        }
+        if selected.len() != before {
+            groups.push(i);
+            retained += end - start;
+        }
+        start = end;
+    }
+    let selection = RowSelection::from_consecutive_ranges(selected.into_iter(), retained);
+    (groups, selection)
+}
+
+fn span_slices(
+    batch: &RecordBatch,
+    start: usize,
+    spans: &[(usize, usize)],
+    schema: &SchemaRef,
+    result: &mut Vec<RecordBatch>,
+) -> Result<()> {
+    let end = start + batch.num_rows();
+    for &(lo, hi) in spans {
+        let from = start.max(lo);
+        let to = end.min(hi);
+        if from < to {
+            result.push(dml::align(&batch.slice(from - start, to - from), schema)?);
+        }
+    }
+    Ok(())
+}
+
+fn skipped_tail(total: usize, compared: usize, append_only: bool) -> usize {
+    if append_only && compared > 0 {
+        0
+    } else {
+        total - compared
+    }
+}
+
 const FIELD_ID_KEY: &str = "PARQUET:field_id";
 const ACTION: &str = "METADATA$ACTION";
 const ISUPDATE: &str = "METADATA$ISUPDATE";
@@ -251,32 +312,14 @@ impl SnapshotRead<'_> {
             roots.push(pos);
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
-        let mut start = 0;
-        use datafusion::parquet::arrow::arrow_reader::RowSelection;
-        // RowSelection offsets are relative to the retained row groups.
-        let mut retained = 0;
-        let mut selected = Vec::new();
-        let mut groups = vec![];
-        for (i, group) in builder.metadata().row_groups().iter().enumerate() {
-            let end = start + group.num_rows() as usize;
-            let before = selected.len();
-            for &(lo, hi) in spans {
-                if lo >= end {
-                    break;
-                }
-                if hi > start {
-                    selected.push(
-                        (retained + (lo.max(start) - start))..(retained + (hi.min(end) - start)),
-                    );
-                }
-            }
-            if selected.len() != before {
-                groups.push(i);
-                retained += end - start;
-            }
-            start = end;
-        }
-        let selection = RowSelection::from_consecutive_ranges(selected.into_iter(), retained);
+        let (groups, selection) = span_selection(
+            builder
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|g| g.num_rows() as usize),
+            spans,
+        );
         if std::env::var_os("LH_DELTA_COST").is_some() {
             eprintln!(
                 "stream span groups={}/{} columns={}/{}",
@@ -319,16 +362,7 @@ impl SnapshotRead<'_> {
         while let Some(batch) = stream.next().await {
             let batch = batch?;
             let end = start + batch.num_rows();
-            for &(lo, hi) in spans {
-                let from = start.max(lo);
-                let to = end.min(hi);
-                if from < to {
-                    result.push(dml::align(
-                        &batch.slice(from - start, to - from),
-                        self.physical_schema,
-                    )?);
-                }
-            }
+            span_slices(&batch, start, spans, self.physical_schema, &mut result)?;
             if end >= spans.last().unwrap().1 {
                 return Ok(result);
             }
@@ -801,7 +835,7 @@ pub(crate) async fn evaluate(
         eprintln!(
             "stream snapshots={} compact_tail={}",
             chain.len(),
-            chain.len() - compared
+            skipped_tail(chain.len(), compared, stream.append_only)
         );
     }
     if compared == 0 {
@@ -1081,6 +1115,79 @@ pub(crate) fn rewrite_has_data(
 mod tests {
     use super::*;
     use iceberg::spec::{DataFileFormat, Schema};
+
+    #[test]
+    fn mixed_append_history_reads_the_tail() {
+        assert_eq!(skipped_tail(62, 61, true), 0);
+        assert_eq!(skipped_tail(62, 61, false), 1);
+        assert_eq!(skipped_tail(2, 0, true), 2);
+    }
+
+    #[test]
+    fn projected_and_fallback_spans_match_across_skipped_groups() {
+        use datafusion::arrow::array::Int32Array;
+        use datafusion::parquet::{
+            arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+            file::properties::WriterProperties,
+        };
+        let field = Field::new("id", DataType::Int32, false)
+            .with_metadata([(FIELD_ID_KEY.into(), "1".into())].into());
+        let data = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(Int32Array::from_iter_values(0..40000))],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10000))
+            .build();
+        let mut w = ArrowWriter::try_new(Vec::new(), data.schema(), Some(props)).unwrap();
+        w.write(&data).unwrap();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(w.into_inner().unwrap()))
+                .unwrap();
+        let spans = [(0, 1), (29999, 30002), (39999, 40000)];
+        let (groups, selection) = span_selection(
+            builder
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|g| g.num_rows() as usize),
+            &spans,
+        );
+        assert_eq!(groups, [0, 2, 3]);
+        let projected = builder
+            .with_row_groups(groups)
+            .with_row_selection(selection)
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut fallback = vec![];
+        for offset in (0..40000).step_by(5000) {
+            span_slices(
+                &data.slice(offset, 5000),
+                offset,
+                &spans,
+                &data.schema(),
+                &mut fallback,
+            )
+            .unwrap();
+        }
+        for batches in [projected, fallback] {
+            let actual =
+                datafusion::arrow::compute::concat_batches(&data.schema(), &batches).unwrap();
+            assert_eq!(
+                actual
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref(),
+                &[0, 29999, 30000, 30001, 39999]
+            );
+        }
+    }
 
     #[test]
     fn compact_requires_managed_replace_and_matching_counts() {
