@@ -25,6 +25,13 @@ class RefundTests(TestCase):
             with self.assertRaises(ValueError):
                 settle(orders, [partial, bad], {9: 10})
 
+    def test_line_dates(self):
+        lines = [(1, 1, 8, "2024-01", 1, 100), (1, 1, 9, "2024-02", 1, 200)]
+        rows, _ = settle(lines, [], {8: 1, 9: 1})
+        self.assertEqual([r[3] for r in rows], ["2024-01", "2024-02"])
+        with self.assertRaises(ValueError):
+            settle([lines[0], (1, 2, 9, "2024-01", 1, 200)], [], {8: 1, 9: 1})
+
     def test_multiple_skus(self):
         orders = [
             (1, 1, 8, None, 3, 900),

@@ -15,6 +15,7 @@ def allocate(orders, events, opening):
     if any(type(k) is not int or type(v) is not int or v < 0 for k, v in stock.items()):
         raise ValueError("invalid opening inventory")
     balances = {}
+    # Accounting dates belong to SKU lines. The buyer is fixed per order.
     customers = {}
     skus = {}
     seen = {}
@@ -22,7 +23,7 @@ def allocate(orders, events, opening):
         if (
             any(type(x) is not int for x in (oid, customer, sku))
             or (oid, sku) in balances
-            or customers.setdefault(oid, (customer, sold)) != (customer, sold)
+            or customers.setdefault(oid, customer) != customer
             or type(qty) is not int
             or type(paid) is not int
             or min(qty, paid) <= 0
@@ -132,7 +133,9 @@ def publish(cur, orders, events, opening, version):
     join = """FROM order_stage o LEFT JOIN customer_history h ON o.customer_id=h.customer_id
         AND o.sold>=h.valid_from AND (h.valid_to IS NULL OR o.sold<h.valid_to)"""
     if cur.execute(
-        "SELECT o.oid " + join + " GROUP BY o.oid,o.sku HAVING count(h.segment)<>1"
+        "SELECT o.oid "
+        + join
+        + " GROUP BY o.oid,o.sku HAVING count(*)<>1 OR count(h.segment)<>1"
     ).fetchall():
         raise ValueError("missing or ambiguous customer version")
     cur.execute(f"""INSERT OVERWRITE INTO candidate_release
