@@ -81,10 +81,14 @@ class Proxy(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     pass
                 else:
-                    for _ in range(600):
+                    for _ in range(3600):
                         if arm.with_suffix(".release").exists():
                             break
                         time.sleep(0.05)
+                    else:
+                        arm.with_suffix(".expired").touch()
+                        self.send_error(504)
+                        return
             if atomic and response.status in (200, 204) and self.consume_fault():
                 return
             if snapshot and response.status == 200 and os.getenv("LH_TRACE_FILES"):
