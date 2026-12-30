@@ -621,7 +621,8 @@ impl<'a> ExprTypes<'a> {
                 let ty = match &value.value {
                     sqlparser::ast::Value::Null => "NULL",
                     sqlparser::ast::Value::Boolean(_) => "BOOLEAN",
-                    sqlparser::ast::Value::Number(..) => "BIGINT",
+                    sqlparser::ast::Value::Number(n, _) if n.parse::<i64>().is_ok() => "BIGINT",
+                    sqlparser::ast::Value::Number(..) => "UNKNOWN",
                     _ if matches!(
                         &value.value,
                         sqlparser::ast::Value::SingleQuotedString(_)
@@ -732,7 +733,21 @@ impl<'a> ExprTypes<'a> {
                         }
                         Some(merge_logical_types(types))
                     }
-                    "COALESCE" | "IFNULL" | "NVL" => Some(merge_logical_types(
+                    "DATE_TRUNC" if args.len() == 2 => {
+                        let ty = self.typed(args[1])?.0;
+                        Some(if temporal_kind(&ty).is_some() {
+                            ty
+                        } else {
+                            UNKNOWN.into()
+                        })
+                    }
+                    "COALESCE"
+                    | "IFNULL"
+                    | "NVL"
+                    | "GREATEST"
+                    | "LEAST"
+                    | "GREATEST_IGNORE_NULLS"
+                    | "LEAST_IGNORE_NULLS" => Some(merge_logical_types(
                         args.iter()
                             .map(|arg| self.typed(arg).map(|(t, _)| t))
                             .collect::<Result<Vec<_>>>()?,
