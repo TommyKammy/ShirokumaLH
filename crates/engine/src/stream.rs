@@ -207,13 +207,167 @@ impl SnapshotRead<'_> {
         self.decode(batches).await
     }
 
-    async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<SnapshotRows> {
+    // As in rewrite_file, positions are relative to the physical file,
+    // not the batch. Stop polling once the changed span has been read.
+    async fn read_interval(
+        &self,
+        task: FileScanTask,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        use futures::StreamExt;
+        let mut stream = dml::read_task(task, self.table.file_io().clone())?;
+        let mut start = 0;
+        let mut result = vec![];
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let end = start + batch.num_rows();
+            let from = start.max(lo);
+            let to = end.min(hi);
+            if from < to {
+                result.push(dml::align(
+                    &batch.slice(from - start, to - from),
+                    self.physical_schema,
+                )?);
+            }
+            if end >= hi {
+                return Ok(result);
+            }
+            start = end;
+        }
+        Err(EngineError::internal("Incomplete Stream UPDATE span"))
+    }
+
+    async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<Vec<RecordBatch>> {
         let mut batches = Vec::new();
         for task in tasks {
             batches
                 .extend(dml::read_file(&task, self.table.file_io(), self.physical_schema).await?);
         }
-        self.decode(batches).await
+        Ok(batches)
+    }
+
+    // Borrow row IDs and retain only their physical batch and row positions.
+    // Never assume that rewrites preserve file order or row positions.
+    fn positions<'b>(&self, batches: &'b [RecordBatch]) -> Result<Vec<(&'b str, usize, usize)>> {
+        let mut idx = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+        for (b, batch) in batches.iter().enumerate() {
+            let column = batch
+                .schema()
+                .fields()
+                .iter()
+                .position(|f| is_hidden(f, self.hidden_id, self.hidden_name))
+                .ok_or_else(|| EngineError::internal("Missing stream row identity column"))?;
+            let ids = batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| EngineError::internal("Invalid stream row identity column"))?;
+            if ids.null_count() != 0 {
+                return Err(EngineError::internal("Missing stream row identity value"));
+            }
+            idx.extend((0..ids.len()).map(|i| (ids.value(i), b, i)));
+        }
+        idx.sort_unstable_by_key(|v| v.0);
+        if idx.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(EngineError::internal(
+                "Duplicate row identity in stream source",
+            ));
+        }
+        Ok(idx)
+    }
+
+    fn indexed_diff(
+        &self,
+        old: &[RecordBatch],
+        new: &[RecordBatch],
+        out: &mut Vec<OutputRow>,
+    ) -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use std::cmp::Ordering;
+        let project = |batches: &[RecordBatch]| -> Result<Vec<Vec<ArrayRef>>> {
+            batches
+                .iter()
+                .map(|batch| {
+                    self.user
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            let c = batch.column(batch.schema().index_of(field.name())?);
+                            if c.data_type() == field.data_type() {
+                                Ok(c.clone())
+                            } else {
+                                Ok(cast_with_options(
+                                    c,
+                                    field.data_type(),
+                                    &CastOptions {
+                                        safe: false,
+                                        ..Default::default()
+                                    },
+                                )?)
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let left = project(old)?;
+        let right = project(new)?;
+        let mut a = self.positions(old)?.into_iter().peekable();
+        let mut b = self.positions(new)?.into_iter().peekable();
+        loop {
+            let order = match (a.peek(), b.peek()) {
+                (None, None) => break,
+                (Some((x, ..)), Some((y, ..))) => x.cmp(y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+            };
+            let before = if order != Ordering::Greater {
+                a.next()
+            } else {
+                None
+            };
+            let after = if order != Ordering::Less {
+                b.next()
+            } else {
+                None
+            };
+            if let (Some((_, p, i)), Some((_, q, j))) = (before, after) {
+                let mut same = true;
+                for (x, y) in left[p].iter().zip(&right[q]) {
+                    let eq = if let (Some(x), Some(y)) = (
+                        x.as_any().downcast_ref::<Int64Array>(),
+                        y.as_any().downcast_ref::<Int64Array>(),
+                    ) {
+                        x.is_null(i) == y.is_null(j) && (x.is_null(i) || x.value(i) == y.value(j))
+                    } else {
+                        ScalarValue::try_from_array(x, i)? == ScalarValue::try_from_array(y, j)?
+                    };
+                    if !eq {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    continue;
+                }
+            }
+            for (pos, cols, action) in [(before, &left, "DELETE"), (after, &right, "INSERT")] {
+                if let Some((id, p, i)) = pos {
+                    let values = cols[p]
+                        .iter()
+                        .map(|c| ScalarValue::try_from_array(c, i))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    out.push(OutputRow {
+                        row_id: id.into(),
+                        values,
+                        action,
+                        is_update: order == Ordering::Equal,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn decode(&self, batches: Vec<RecordBatch>) -> Result<SnapshotRows> {
@@ -290,6 +444,23 @@ struct OutputRow {
     row_id: String,
 }
 
+// Summary hints are local to one snapshot edge. A missing or malformed
+// hint, a delete file or a different projection requires full comparison.
+fn update_range(summary: &iceberg::spec::Summary) -> Option<(usize, usize, usize)> {
+    let props = &summary.additional_properties;
+    if !props
+        .iter()
+        .any(|(k, v)| v == "update" && crate::physical::Evidence::parse_key(k).is_some())
+    {
+        return None;
+    }
+    let mut parts = props.get("shirokuma.update-range.v2")?.split(':');
+    let lo = parts.next()?.parse().ok()?;
+    let hi = parts.next()?.parse().ok()?;
+    let n = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && lo < hi && hi <= n).then_some((lo, hi, n))
+}
+
 // Only a managed, row-preserving COMPACT can bypass the physical diff.
 // Unknown writers, mixed histories and delete-count mismatches fall back.
 fn managed_compaction(summary: &iceberg::spec::Summary) -> bool {
@@ -310,6 +481,7 @@ pub(crate) async fn evaluate(
     policies: &crate::policy::ResolvedPolicies,
     security: &SecurityContext,
 ) -> Result<StreamOutput> {
+    let timer = std::time::Instant::now();
     let metadata = table.metadata();
     if metadata.uuid().to_string() != stream.source_table_uuid {
         return Err(EngineError::new(
@@ -412,57 +584,96 @@ pub(crate) async fn evaluate(
         if policies.is_empty() {
             prune_shared(&mut old, &mut new);
         }
-        let initial = reader.read_tasks(old).await?;
-        let end_rows = reader.read_tasks(new).await?;
-        let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
-        ids.extend(end_rows.raw.keys().cloned());
-        for row_id in ids {
-            match (
-                initial.raw.get(&row_id),
-                end_rows.raw.get(&row_id),
-                initial.visible.get(&row_id),
-                end_rows.visible.get(&row_id),
-            ) {
-                (None, Some(_), _, Some(new)) => out.push(OutputRow {
-                    values: new.clone(),
-                    action: "INSERT",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(_), None, Some(old), _) => out.push(OutputRow {
-                    values: old.clone(),
-                    action: "DELETE",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(old_raw), Some(new_raw), Some(old), Some(new)) if old_raw != new_raw => {
-                    out.push(OutputRow {
-                        values: old.clone(),
-                        action: "DELETE",
-                        is_update: true,
-                        row_id: row_id.clone(),
-                    });
-                    out.push(OutputRow {
+        let hint = match (chain.as_slice(), old.as_slice(), new.as_slice()) {
+            ([id], [a], [b])
+                if policies.is_empty()
+                    && source.timestamp_zones.is_empty()
+                    && a.deletes().is_empty()
+                    && b.deletes().is_empty()
+                    && a.key_metadata().is_none()
+                    && b.key_metadata().is_none()
+                    && a.project_field_ids() == b.project_field_ids()
+                    && a.schema() == b.schema()
+                    && a.record_count() == b.record_count() =>
+            {
+                metadata
+                    .snapshot_by_id(*id)
+                    .and_then(|s| update_range(s.summary()))
+            }
+            _ => None,
+        };
+        let (initial, end_rows) = if let Some((lo, hi, n)) = hint
+            && old[0].record_count() == Some(n as u64)
+            && hi - lo < n
+        {
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream rows=indexed positions={} end={hi} total={n}",
+                    hi - lo
+                );
+            }
+            futures::try_join!(
+                reader.read_interval(old.remove(0), lo, hi),
+                reader.read_interval(new.remove(0), lo, hi)
+            )?
+        } else {
+            (reader.read_tasks(old).await?, reader.read_tasks(new).await?)
+        };
+        if policies.is_empty() && source.timestamp_zones.is_empty() {
+            reader.indexed_diff(&initial, &end_rows, &mut out)?;
+        } else {
+            let initial = reader.decode(initial).await?;
+            let end_rows = reader.decode(end_rows).await?;
+            let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
+            ids.extend(end_rows.raw.keys().cloned());
+            for row_id in ids {
+                match (
+                    initial.raw.get(&row_id),
+                    end_rows.raw.get(&row_id),
+                    initial.visible.get(&row_id),
+                    end_rows.visible.get(&row_id),
+                ) {
+                    (None, Some(_), _, Some(new)) => out.push(OutputRow {
                         values: new.clone(),
                         action: "INSERT",
-                        is_update: true,
+                        is_update: false,
                         row_id,
-                    });
+                    }),
+                    (Some(_), None, Some(old), _) => out.push(OutputRow {
+                        values: old.clone(),
+                        action: "DELETE",
+                        is_update: false,
+                        row_id,
+                    }),
+                    (Some(old_raw), Some(new_raw), Some(old), Some(new)) if old_raw != new_raw => {
+                        out.push(OutputRow {
+                            values: old.clone(),
+                            action: "DELETE",
+                            is_update: true,
+                            row_id: row_id.clone(),
+                        });
+                        out.push(OutputRow {
+                            values: new.clone(),
+                            action: "INSERT",
+                            is_update: true,
+                            row_id,
+                        });
+                    }
+                    // Only one side is visible: do not reveal the invisible side's existence.
+                    (Some(_), Some(_), Some(old), None) => out.push(OutputRow {
+                        values: old.clone(),
+                        action: "DELETE",
+                        is_update: false,
+                        row_id,
+                    }),
+                    (Some(_), Some(_), None, Some(new)) => out.push(OutputRow {
+                        values: new.clone(),
+                        action: "INSERT",
+                        is_update: false,
+                        row_id,
+                    }),
+                    _ => {}
                 }
-                // Only one side is visible: do not reveal the invisible side's existence.
-                (Some(_), Some(_), Some(old), None) => out.push(OutputRow {
-                    values: old.clone(),
-                    action: "DELETE",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(_), Some(_), None, Some(new)) => out.push(OutputRow {
-                    values: new.clone(),
-                    action: "INSERT",
-                    is_update: false,
-                    row_id,
-                }),
-                _ => {}
             }
         }
     }
@@ -504,6 +715,13 @@ pub(crate) async fn evaluate(
         )));
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
+    if std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!(
+            "stream rows={} us={}",
+            batch.num_rows(),
+            timer.elapsed().as_micros()
+        );
+    }
     Ok(StreamOutput {
         schema,
         batches: vec![batch],

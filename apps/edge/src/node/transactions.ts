@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { dynamicPlan, executeDynamic } from "./dynamic";
 import { captureSource } from "./transaction-source";
 import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
@@ -10,11 +11,14 @@ import type { StatementActor } from "../core/wasm";
 import type { Capability, SessionInfo } from "../core/types";
 
 interface Batch {
+  input?: Awaited<ReturnType<AccountService["streamBoundary"]>>;
   context: string;
   statements: string[];
   locks: string[];
   pending?: string;
+  releaseInterval?: string;
   prepared?: string;
+  outputs?: Record<string,string>;
   confirmed?: import("../core/types").AtomicChange[];
   aborted?: boolean;
   touched?: number;
@@ -40,9 +44,10 @@ function groups(core: CoreWasm, statements: string[]) {
   return result;
 }
 
-export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic) {
+export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic, dynamic = false) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
+  db.exec("CREATE TABLE IF NOT EXISTS interval_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, outputs TEXT NOT NULL, PRIMARY KEY(id,operation))");
   db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
   const directBusy = new Set<string>();
   // Point increments share the durable UPDATE queue (including its preview
@@ -57,7 +62,21 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
+    const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
+    if (!row && !allowed && !operation && cmd === "SHOW LAST STREAM COMMIT") {
+      const receipt=db.prepare("SELECT outputs FROM interval_receipts WHERE id=? AND context=? ORDER BY rowid DESC LIMIT 1").get(key,context);
+      const columns=["OPERATION","STREAM","START_SNAPSHOT","END_SNAPSHOT","TARGET","TARGET_SNAPSHOT"].map(name=>({name,type:"text"}));
+      return Response.json({columns,rows:receipt?JSON.parse(String(receipt.outputs)):[]});
+    }
     if (!row && !begin && !(cmd === "COMMIT" && operation)) {
+      const plan = dynamic && dynamicPlan(sql);
+      if (plan) {
+        if (allowed || operation) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular Native SQL session without an operation ID.");
+        busy.add(key);
+        try {
+          return await executeDynamic(db,plan,run,readInput);
+        } finally { busy.delete(key); }
+      }
       const c = core.call({op:"classify", sql});
       if (/^SHOW\s+OPERATIONS\s+ID\s*=/i.test(cmd)) {
         const result=await run(sql,operation);
@@ -108,7 +127,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       db.prepare("INSERT OR REPLACE INTO point_batches VALUES (?,?)").run(key, JSON.stringify({ ...batch, touched: clock() }));
     };
     const clear = () => db.prepare("DELETE FROM point_batches WHERE id=?").run(key);
-    const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
+
     try {
       // Reuse the ledger path (including its authorization checks) on lost replies.
       if (cmd === "COMMIT" && !operation && row)
@@ -132,6 +151,15 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         return result;
       }
       const state: Batch = JSON.parse(String(row.payload));
+      // No request can be in flight while this marker exists. A crash on
+      // either side of reserve/release leaves an idempotent cleanup, never
+      // an ambiguous COMMIT requiring the old Stream boundary.
+      if (state.releaseInterval) {
+        if (!atomic || !state.input || state.pending) throw edgeError("INTERNAL_ERROR","Invalid interval cleanup.");
+        atomic.account.atomicStream(state.releaseInterval,state.input,true);
+        delete state.releaseInterval;
+        save(state);
+      }
       if (state.pending) state.pending = state.pending.toLowerCase();
       if (cmd === "ROLLBACK" && !state.pending) {
         const result = await run("ROLLBACK");
@@ -146,7 +174,25 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         throw edgeError("COMMIT_CONFLICT", "Restore original session context and retry COMMIT.");
       if (state.context !== context || state.aborted)
         throw edgeError("COMMIT_CONFLICT", "Transaction aborted. Issue ROLLBACK.");
+      const consume = /^CONSUME STREAM ([A-Z_][A-Z0-9_]*)$/.exec(cmd);
+      if (consume) {
+        if (!atomic || state.input || state.pending || state.statements.length)
+          throw edgeError("FEATURE_NOT_SUPPORTED","Consume one Stream first in a Native transaction.");
+        const boundary = () => atomic.account.streamBoundary(key,consume[1]!,allowed,actor);
+        const input = await boundary();
+        if(input.start===input.end) throw edgeError("COMMIT_CONFLICT","No new Stream interval.");
+        const result=await run("SELECT * FROM "+input.name);
+        if(!result.ok) return result;
+        if(JSON.stringify(input)!==JSON.stringify(await boundary())){
+          await result.body?.cancel();
+          throw edgeError("COMMIT_CONFLICT","Stream changed during read.");
+        }
+        save({...state,input});
+        return result;
+      }
       if (cmd === "COMMIT") {
+        if(state.input && (!state.statements.length || groups(core,state.statements).size<2))
+          throw edgeError("FEATURE_NOT_SUPPORTED","Stream consumption requires multiple output tables.");
         if (state.pending && operation && operation !== state.pending)
           throw edgeError("INVALID_PARAMETER_VALUE", "Retry COMMIT with the original operation.");
         let result: Response;
@@ -181,16 +227,35 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                   bindings.push({...binding,name:table});
                 }
                 const lines = ["BEGIN",...state.statements,"COMMIT"];
-                const body = JSON.stringify({scope:{bindings,security},lines});
+                // The engine journals the complete scope. Bind the original
+                // interval there as well as in the local retry digest.
+                const scope={bindings,security,...(state.input?{streams:[state.input.binding]}:{})};
+                const body = JSON.stringify({scope,lines});
                 const digest = createHash("sha256").update(body).digest("hex");
                 if (state.pending && state.prepared !== digest)
                   throw edgeError("COMMIT_CONFLICT","Restore original table bindings before retry.");
+                const retry=!!state.pending;
+                if(state.input){
+                  const current=await atomic.account.streamBoundary(key,state.input.name,allowed,actor);
+                  if(current.stream!==state.input.stream || current.start!==state.input.start)
+                    throw edgeError("COMMIT_CONFLICT","Stream interval already consumed or replaced.");
+                }
+                if(state.input){
+                  // An interval is owned by operation ID. A second session
+                  // must never release an unresolved owner's reservation.
+                  if (db.prepare(`SELECT 1 FROM point_batches WHERE id<>? AND
+                    (json_extract(payload,'$.pending')=? COLLATE NOCASE OR
+                     json_extract(payload,'$.releaseInterval')=? COLLATE NOCASE) LIMIT 1`).get(key,id,id))
+                    throw edgeError("COMMIT_CONFLICT","Another session owns this operation.");
+                  if(!retry) save({...state,releaseInterval:id});
+                  atomic.account.atomicStream(id,state.input,false);
+                }
                 state.prepared = digest;
                 state.pending = id;
                 save(state);
                 const response = await fetch(new URL("/v1/operations/atomic",atomic.url),{
                   method:"POST",headers:{"content-type":"application/json"},
-                  body:JSON.stringify({operation:id,scope:{bindings,security},lines}),
+                  body:JSON.stringify({operation:id,scope,lines}),
                   signal:AbortSignal.timeout(120000)
                 }).catch(()=>{throw unknown()});
                 const ack = await response.json().catch(()=>{throw unknown()}) as {changes?:import("../core/types").AtomicChange[];operation?:string;tables?:number;sqlstate?:string;code?:string;message?:string};
@@ -198,6 +263,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                   if (!ack.code || !["FEATURE_NOT_SUPPORTED","COMMIT_CONFLICT","INVALID_PARAMETER_VALUE","OBJECT_NOT_FOUND","INVALID_VALUE_FOR_TYPE","NUMERIC_VALUE_OUT_OF_RANGE"].includes(ack.code))
                     throw unknown();
                   delete state.pending;
+                  if(state.input) {
+                    save({...state,aborted:true,releaseInterval:id});
+                    atomic.account.atomicStream(id,state.input,true);
+                  }
                   save({...state,aborted:true});
                   throw new CoreFailure({code:ack.code,sqlstate:ack.sqlstate ?? "HY000",status:response.status,message:ack.message ?? "Atomic commit rejected"});
                 }
@@ -206,10 +275,16 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                     !bindings.every(b=>ack.changes!.some(c=>"t_"+c.table===(b as Record<string,unknown>).table))) throw unknown();
                 // A crash after publishing the pins must not require rebinding
                 // the old version. Only a verified engine reply reaches here.
+                if(state.input) state.outputs=Object.fromEntries(bindings.map(b=>[String((b as Record<string,unknown>).table),b.name]));
                 state.confirmed = ack.changes;
                 save(state);
               }
-              try { atomic.account.publishAtomic(id,state.confirmed); } catch { throw unknown(); }
+              try { atomic.account.publishAtomic(id,state.confirmed,state.input?.stream); } catch { throw unknown(); }
+              if(state.input && state.outputs){
+                const {name,start,end}=state.input;
+                const rows=state.confirmed.map(c=>[id,name,start,end,state.outputs!["t_"+c.table],c.snapshot]);
+                db.prepare("INSERT OR IGNORE INTO interval_receipts VALUES (?,?,?,?)").run(key,id,context,JSON.stringify(rows));
+              }
               db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)").run(key,id,context,"ATOMIC");
               clear();
               return await run("COMMIT");

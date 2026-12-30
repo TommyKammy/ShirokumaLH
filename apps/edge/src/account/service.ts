@@ -157,6 +157,7 @@ export interface AccountConfig {
   limits?: Limits;
   /** 開発・試験用の Task の1分（ミリ秒）。省くと既定の60秒。 */
   taskMinuteMs?: number;
+  taskTiming?: (start: number, end: number) => void;
   /** 保守停止中（ACCOUNT_MAINTENANCE_FROZEN=1）。新しい記録・背景処理を止める。 */
   maintenanceFrozen?: boolean | (() => boolean);
   /** AI の配備設定と正本の台帳（未設定でも起動できる。設定は初回利用時に検証する）。 */
@@ -907,6 +908,7 @@ export class AccountService {
       return;
     }
     const session = `task:${hex}`;
+    const taskStart = Date.now();
     try {
       const outcome = await this.durableWrite(
         session,
@@ -916,6 +918,7 @@ export class AccountService {
         undefined,
         typeof info.query_id === "string" ? info.query_id : crypto.randomUUID(),
       );
+      if (outcome.state === "COMMITTED") this.config.taskTiming?.(taskStart, Date.now());
       if (outcome.state === "FAILED") {
         this.failTask(hex, outcome.error.code);
       }
@@ -2788,8 +2791,27 @@ export class AccountService {
 
   /** 実行中の主体が変わっていないことと、トークンの範囲を現在も満たすことを確かめる。 */
   /** Local Edge only: use the canonical session, not the query replica. */
-  publishAtomic(operation:string,changes: import("../core/types").AtomicChange[]) {
-    this.apply({type:"atomic_published",operation,changes});
+  async streamBoundary(session:string,name:string,allowed?:Capability[],actor?:StatementActor) {
+    const {bound}=this.checkTransactionInput(session,"SELECT * FROM "+name,allowed,actor);
+    if (bound.kind!=="request" || bound.request.streams?.length!==1 || bound.request.views?.length || !this.physical.streamSource)
+      throw edgeError("FEATURE_NOT_SUPPORTED","Expected one direct Stream.");
+    const input=bound.request.streams[0] as {stream_id:string;source_table_uuid:string;start_snapshot:string|null;source:{namespace:string;table:string}};
+    const {warehouse}=this.checkedState().call({op:"usable_warehouse", session});
+    const {namespace,table}=input.source;
+    const proof=await this.physical.streamSource(warehouse,{namespace,table});
+    if(proof.table_uuid!==input.source_table_uuid || proof.snapshot_id===null)
+      throw edgeError("COMMIT_CONFLICT","Missing or replaced Stream source.");
+    return {name,stream:input.stream_id,start:input.start_snapshot,end:proof.snapshot_id,
+      binding:{...input,end_fixed:true,end_snapshot:proof.snapshot_id}};
+  }
+
+  atomicStream(operation:string,input:{stream:string;start:string|null;end:string},release:boolean) {
+    const {stream,start,end}=input;
+    this.apply({type:"atomic_stream",operation,stream,start,end,release});
+  }
+
+  publishAtomic(operation:string,changes: import("../core/types").AtomicChange[],stream?:string) {
+    this.apply({type:"atomic_published",operation,changes,...(stream?{stream}:{})});
   }
 
   checkTransactionInput(session: string, sql: string, allowed?: Capability[], actor?: StatementActor) {

@@ -967,7 +967,7 @@ impl Account {
                     let counts: [u64; 3] = serde_json::from_str(result).map_err(|_| conflict())?;
                     if result.bytes().any(|b| b.is_ascii_whitespace())
                         || counts.iter().any(|&n| n > i64::MAX as u64)
-                        || body.is_none() != (counts == [0; 3])
+                        || body.is_none() != (counts == [0; 3] && saved.streams.is_empty())
                     {
                         return Err(conflict());
                     }

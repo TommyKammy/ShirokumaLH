@@ -3436,19 +3436,19 @@ fn validate_pipe_body(body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Task の本文は単一の INSERT ... SELECT または INSERT ... VALUES だけ。
+/// Task の本文は単一の INSERT または MERGE。
 fn validate_task_body(body: &str) -> Result<()> {
     let analysis = crate::parse(body)?;
     if analysis.route != shirokuma_contracts::capability::Route::Warehouse {
         return Err(Error::new(
             ErrorCode::FeatureNotSupported,
-            "A task body must be a single INSERT statement.",
+            "A task body must be a single INSERT or MERGE statement.",
         ));
     }
-    if !analysis.is_insert_select() && !analysis.is_insert_values() {
+    if !analysis.task_write(body)? {
         return Err(Error::new(
             ErrorCode::FeatureNotSupported,
-            "A task body must be INSERT INTO ... SELECT or INSERT INTO ... VALUES.",
+            "A task body must be INSERT INTO ... SELECT, INSERT INTO ... VALUES or MERGE INTO.",
         ));
     }
     Ok(())

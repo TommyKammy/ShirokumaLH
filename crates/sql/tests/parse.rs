@@ -1722,6 +1722,13 @@ fn copy_into_parses_paths_and_requires_write() {
 
 #[test]
 fn task_commands_and_validation() {
+    assert!(matches!(
+        command(
+            "CREATE TASK sync WAREHOUSE = wh AS MERGE INTO dst t USING changes s ON t.id=s.id WHEN MATCHED THEN DELETE"
+        ),
+        Command::CreateTask { .. }
+    ));
+    assert!(shirokuma_sql::parse("CREATE TASK sync WAREHOUSE = wh AS DELETE FROM dst USING changes WHERE dst.id=changes.id").is_err());
     assert_eq!(
         command(
             "CREATE TASK collect WAREHOUSE = wh SCHEDULE = '5 MINUTES' WHEN SYSTEM$STREAM_HAS_DATA('changes') AS INSERT INTO dst SELECT id FROM changes"

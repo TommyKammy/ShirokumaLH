@@ -1,0 +1,41 @@
+"""Monthly routing tests, without dbt or a running warehouse."""
+
+import unittest
+from unittest.mock import Mock
+
+from clients.dbt import monthly
+
+
+class MonthlyTests(unittest.TestCase):
+    def test_boundary(self):
+        for images, expected in [
+            (0, "reuse"),
+            (1, "incremental"),
+            (99_999, "incremental"),
+            (100_000, "rebuild"),
+            (10_000_001, "rebuild"),
+        ]:
+            self.assertEqual(monthly.strategy(images, 10_000_000), expected)
+        for images, rows in [(-1, 10), (1, 0)]:
+            with self.assertRaises(ValueError):
+                monthly.strategy(images, rows)
+
+    def test_no_change_skips_dbt(self):
+        cur, build = Mock(), Mock()
+        cur.execute.return_value.fetchone.return_value = (0,)
+        self.assertEqual(monthly.refresh(cur, 10, build), "reuse")
+        build.assert_not_called()
+
+    def test_change_during_read_discards_old_totals(self):
+        cur = Mock()
+        cur.execute.return_value.fetchone.side_effect = [(False,), (True,)]
+        cur.execute.return_value.fetchall.side_effect = [[(1, 10)], [(1, 20)]]
+        self.assertEqual(monthly.read(cur), ("raw", [(1, 20)]))
+        self.assertEqual(cur.execute.call_args.args, (monthly.RAW,))
+
+    def test_dirty_skips_ledger(self):
+        cur = Mock()
+        cur.execute.return_value.fetchone.return_value = (True,)
+        cur.execute.return_value.fetchall.return_value = [(None, None)]
+        self.assertEqual(monthly.read(cur), ("raw", [(None, None)]))
+        self.assertEqual(cur.execute.call_count, 2)

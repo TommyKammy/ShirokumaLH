@@ -136,6 +136,10 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3l-publish ]]; then
+  export LH_3L_PUBLISH=1
+  set -- --atomic-edge "${2:?before or after}"
+fi
 if [[ "${1:-}" == --atomic-edge ]]; then
   export LH_CLIENT_KILL=1 LH_EDGE_PAIR="${2:-after}"
   set -- --merge-crash "$LH_EDGE_PAIR"
@@ -152,6 +156,14 @@ if [[ "${1:-}" == --eight ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_EIGHT="$2"
   set -- --merge-crash after
+fi
+if [[ "${1:-}" == --3l-dynamic ]]; then
+  export LH_DYNAMIC_CRASH=1
+  set -- --merge-crash "${2:?before or after}"
+fi
+if [[ "${1:-}" == --3l-crash ]]; then
+  export LH_STREAM_MERGE_CRASH=1
+  set -- --merge-crash "${2:?before or after}"
 fi
 if [[ "${1:-}" == --merge-crash ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
@@ -214,6 +226,11 @@ fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_TASK_TIMING=1
+  export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
+fi
 run_edge() {
   cd apps/edge
   exec env ENGINE_COMMAND="" ENGINE_URL="http://127.0.0.1:$engine" \
@@ -295,6 +312,34 @@ if [[ "${1:-}" == --3k-json ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --3l-native ]]; then
+  PYTHONPATH=clients/python python3 -B scripts/stage3l_native.py "$edge"
+  exit 0
+fi
+if [[ "${1:-}" == --3l-live ]]; then
+  export LH_3L_LIVE=1 LH_TASK_TIMING=1
+  : "${LH_BI_PYTHON:?Superset environment required}"
+  set -- --3l-mart
+fi
+if [[ "${1:-}" == --3l-mart ]]; then
+  [[ -n "$project" ]] || exit 2
+  result=0
+  LH_ENGINE_PID="$engine_pid" PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work" || result=$?
+  grep -E '^(stream rows=|merge_join us=)' "$work/engine.log" || true
+  if [[ "$result" == 0 && -s "$work/oracle.json" ]]; then
+    # Restart only the disposable engine. Preserve the Edge and Iceberg catalog.
+    edge_pid=${pids[1]}
+    for route in ledger raw; do
+      kill "$engine_pid"
+      wait "$engine_pid" || true
+      pids=("$edge_pid")
+      start "engine-$route" "$engine" run_engine
+      engine_pid=${pids[1]}
+      LH_ENGINE_PID="$engine_pid" PYTHONPATH=clients/python:clients/dbt python3 -B scripts/stage3l_mart.py "$edge" "$work" "$route"
+    done
+  fi
+  exit "$result"
+fi
 if [[ "${1:-}" == --type-contract ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3f_types.py "$edge" "$work"
@@ -368,8 +413,11 @@ if [[ "${1:-}" == --merge-crash ]]; then
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
   probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_DYNAMIC_CRASH:-}" ]]; then probe_script=scripts/stage3l_dynamic.py; fi
+  if [[ -n "${LH_STREAM_MERGE_CRASH:-}" ]]; then probe_script=scripts/stage3l_crash.py; fi
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
+  if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
   python3 -B "$probe_script" "$edge" start "$work/op" &
   worker=$!
   for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done

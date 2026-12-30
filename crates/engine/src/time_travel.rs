@@ -233,7 +233,41 @@ impl Tables {
 /// The same table can be read at a past point by SQL and at the current
 /// snapshot by a policy. Neither selector is allowed to affect the other.
 pub(crate) async fn capture(engine: &Engine, scope: &StatementScope) -> Result<Option<Tables>> {
-    if !scope.bindings.iter().any(|b| b.history.is_some()) {
+    // A fully frozen DML plan already pins the statement-start version
+    // of every input, including policy mappings. Keep those pins and the
+    // commit-time mapping check instead of treating them as user AT clauses.
+    fn frozen(b: &Binding) -> bool {
+        b.frozen.is_some()
+            && b.history.is_none()
+            && b.snapshot_id.is_none()
+            && b.policies
+                .as_ref()
+                .is_none_or(|p| p.mapping.iter().all(frozen))
+    }
+    fn frozen_view(v: &ViewBinding) -> bool {
+        v.bindings.iter().all(frozen)
+            && v.row_access_mapping.iter().all(frozen)
+            && v.views.iter().all(frozen_view)
+    }
+    if !scope.bindings.is_empty()
+        && scope.bindings.iter().all(frozen)
+        && scope.views.iter().all(frozen_view)
+        && scope
+            .streams
+            .iter()
+            .all(|s| s.end_fixed && frozen(&s.source))
+    {
+        return Ok(None);
+    }
+    // A refresh may join changed keys back to the live source. Both reads
+    // must use the same end snapshot even if another writer commits.
+    // An atomic catalog publish can fall between two metadata loads, even
+    // for ordinary SELECTs. Include view dependencies in the same stable set.
+    if scope.bindings.len() < 2
+        && scope.views.is_empty()
+        && scope.streams.is_empty()
+        && !scope.bindings.iter().any(|b| b.history.is_some())
+    {
         return Ok(None);
     }
     fn collect(b: &Binding, keys: &mut BTreeSet<Key>, mapping: bool) -> Result<()> {
@@ -266,6 +300,9 @@ pub(crate) async fn capture(engine: &Engine, scope: &StatementScope) -> Result<O
     let mut keys = BTreeSet::new();
     for b in &scope.bindings {
         collect(b, &mut keys, false)?;
+    }
+    for stream in &scope.streams {
+        collect(&stream.source, &mut keys, false)?;
     }
     for v in &scope.views {
         view(v, &mut keys)?;
@@ -308,7 +345,7 @@ async fn stable_set<'a, T, F: Future<Output = Result<T>>>(
     }
     Err(EngineError::new(
         ErrorCode::CatalogVersionChanged,
-        "Time Travel dependencies changed during statement preparation.",
+        "Table dependencies changed during statement preparation.",
     ))
 }
 

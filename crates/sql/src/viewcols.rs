@@ -683,7 +683,8 @@ impl<'a> ExprTypes<'a> {
                         Some("VARCHAR".to_string())
                     }
                     "BITSHIFTLEFT" | "BITSHIFTRIGHT" | "BIT_SHIFTLEFT" | "BIT_SHIFTRIGHT"
-                    | "BITAND" | "BITOR" | "BITXOR" | "BITNOT" => Some("NUMBER(38,0)".to_string()),
+                    | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "BIT_NOT" | "BITAND" | "BITOR"
+                    | "BITXOR" | "BITNOT" => Some("NUMBER(38,0)".to_string()),
                     "RTRIMMED_LENGTH" | "GETBIT" | "BIT_LENGTH" | "UNICODE" | "BITAND_AGG"
                     | "BITOR_AGG" | "BITXOR_AGG" => Some("BIGINT".to_string()),
                     "BOOLAND" | "BOOLOR" | "BOOLXOR" | "BOOLNOT" | "BOOLAND_AGG" | "BOOLOR_AGG"

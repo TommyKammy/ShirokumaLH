@@ -64,6 +64,8 @@ impl CommitBody {
 /// スナップショットで行う変更。
 #[derive(Debug, Default)]
 pub struct SnapshotChange {
+    /// One contiguous, order-preserving UPDATE interval [start,end).
+    pub update_range: Option<(u64, u64)>,
     pub added_data: Vec<DataFile>,
     pub added_deletes: Vec<DataFile>,
     /// 取り除くデータファイルのパス。
@@ -476,6 +478,20 @@ async fn build_commit_inner(
         ("deleted-data-files".to_string(), deleted_files.to_string()),
         ("deleted-records".to_string(), deleted_records.to_string()),
     ]);
+    if let Some((lo, hi)) = change.update_range
+        && statement == "update"
+        && deleted_files == 1
+        && change.added_data.len() == 1
+        && change.added_deletes.is_empty()
+        && deleted_records == added_records
+        && lo < hi
+        && hi <= added_records
+    {
+        props.insert(
+            "shirokuma.update-range.v2".into(),
+            format!("{lo}:{hi}:{added_records}"),
+        );
+    }
     if !change.added_deletes.is_empty() {
         props.insert(
             "added-delete-files".to_string(),
