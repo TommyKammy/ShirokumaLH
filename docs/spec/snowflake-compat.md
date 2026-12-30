@@ -1173,6 +1173,13 @@ DROP TASK collect_changes;
 - Cloudflare 版は [Cron Triggers から Workflows を起動](https://developers.cloudflare.com/workflows/build/trigger-workflows/)し、ネイティブ版は tokio のタイマーで起動する。どちらも同じアカウント台帳で起動権を確保する。GC の起動周期とは分ける。
 - Task の実行 ID を出力 DML の操作 ID にも使い、送信前に永続化する。再配信・再起動時に同じ実行を特定し、§3.6 と §9.13.1 の予約・確定・失敗処理を共有する。出力コミット直後に停止した場合、結果不明の間は区間を保持し、送信済みの証跡と照合する。成立時は不足している消費位置・履歴・子の起動だけを補い、同じ出力を再度書き込まない。失敗が確定した場合は未消費のまま解放する。
 
+##### Native SQL の Dynamic Table 限定対応（3L-03）
+
+- 単一Node Edge、共有エンジン、`SHIROKUMA_SESSION_TX=1`、`SHIROKUMA_TASK_COMMAND` 指定時の通常SQLセッションで提供する。明示トランザクション外、操作ID指定なし、引用符なしの完全修飾名。初回DDLとその対象の変更を並行させない。
+- `CREATE DYNAMIC TABLE GD.S.TOTALS TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS SELECT ID,COUNT(*) AS LINES,SUM(CENTS) AS NET FROM GD.S.ORDERS GROUP BY ID` は標準Stream、CTAS、定期MERGE Taskを順に作る。1〜1440分または整数分相当の秒指定（数字は最大4桁）。Stream名は出力名に `_LH_CHANGES` を付け、Task名は `LH_DT_` を前置する。定期処理は入力の変更を確認し、原本集約と変更キーを結合して置換する。
+- `SHOW DYNAMIC TABLES` は登録したTask名とIDが一致し、利用者から見えるTaskの状態をTask列形式で返す。`ALTER DYNAMIC TABLE GD.S.TOTALS REFRESH` はそのTaskを実行する。登録はEdgeのSQLiteに保存する。
+- **Snowflakeとの差異**　目標遅延は実行間隔に変換する。鮮度保証、依存グラフ、専用オブジェクトとしての権限・DROP、一括DDLの原子性は対象外。作成失敗時は作成済みの要素を逆順で削除するが、途中停止・削除失敗時には残ることがある。出力や内部Task・Streamを直接変更しない。Workers・Rust単体のSQL入口は非対応。
+
 #### 9.13.3 Resource Monitor の契約（2-03）
 
 [CREATE RESOURCE MONITOR](https://docs.snowflake.com/en/sql-reference/sql/create-resource-monitor) と [ALTER WAREHOUSE](https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse) のうち、ウェアハウス単位の割り当てと 3 種類の動作を扱う。費用の単位と通知先は ShirokumaLH 独自のものとする。
