@@ -1,0 +1,115 @@
+"""Replay the same stream MERGE after killing both local processes."""
+
+import os
+import sys
+from pathlib import Path
+
+import shirokumalh as lh
+from stage3f_publish import operation
+from stage3f_restart import admin_token
+
+SQL = """MERGE INTO monthly t USING (SELECT id, amount FROM changes) s ON t.id=s.id
+WHEN MATCHED THEN UPDATE SET amount=t.amount+s.amount
+WHEN NOT MATCHED THEN INSERT(id,amount) VALUES(s.id,s.amount)"""
+
+
+def merge(port, project, op):
+    from run import DuckDBAdapter, Plugin, dbtRunner
+
+    os.environ.update(
+        LH_PORT=str(port),
+        LH_TOKEN=os.environ["LH_MERGE_SESSION"],
+        LH_DBT_OPERATION=op,
+        LH_DBT_WAREHOUSE="CW",
+    )
+    Plugin.adapter = DuckDBAdapter
+    result = dbtRunner().invoke(
+        [
+            "run",
+            "--quiet",
+            "--project-dir",
+            str(project),
+            "--profiles-dir",
+            str(Path("clients/dbt").resolve()),
+        ]
+    )
+    assert result.success and len(result.result) == 1, result.exception
+
+
+def run(port, phase, path):
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    origin = f"http://localhost:{port}"
+    with lh.connect(origin, token=os.environ["LH_MERGE_SESSION"]) as writer:
+        c = writer.cursor()
+        project = path.parent / "recovery"
+        if phase == "start":
+            for sql in (
+                "CREATE WAREHOUSE cw",
+                "USE WAREHOUSE cw",
+                "CREATE DATABASE cd",
+                "CREATE SCHEMA cd.s",
+                "USE SCHEMA cd.s",
+                "CREATE TABLE items(id BIGINT,amount BIGINT)",
+                "CREATE TABLE monthly(id BIGINT,amount BIGINT)",
+                "INSERT INTO monthly VALUES(1,10)",
+                "CREATE STREAM changes ON TABLE items",
+                "INSERT INTO items VALUES(1,2)",
+            ):
+                c.execute(sql)
+            op = operation()
+            path.write_text(op)
+            for folder in ("models", "macros"):
+                (project / folder).mkdir(parents=True)
+            (project / "dbt_project.yml").write_text(
+                "name: recovery\nversion: '1.0'\nprofile: lh_sales\n"
+            )
+            (
+                project / "macros/apply.sql"
+            ).write_text("""{% materialization apply_changes, adapter='duckdb' %}
+{% call statement('main') %}/*lh*/
+{{ sql }}
+{% endcall %}
+{{ return({'relations':[this]}) }}
+{% endmaterialization %}""")
+            (project / "models/monthly.sql").write_text(
+                "{{ config(materialized='apply_changes') }}\n" + SQL
+            )
+            Path(os.environ["LH_ARM"]).touch()
+            merge(port, project, op)
+            raise AssertionError("unexpected acknowledgement")
+        with lh.connect(origin, token=admin_token(port)) as reader:
+            r = reader.cursor()
+            r.execute("USE WAREHOUSE cw")
+            r.execute("USE SCHEMA cd.s")
+
+            def check(value, pending):
+                assert r.execute("SELECT id,amount FROM monthly").fetchall() == [
+                    (1, value)
+                ]
+                assert r.execute("SELECT COUNT(*) FROM changes").fetchone() == (
+                    pending,
+                )
+
+            before = bool(os.getenv("LH_BEFORE"))
+            op = path.read_text()
+            try:
+                c.execute(SQL, operation_id=op)
+            except lh.Error as e:
+                assert before and e.code == "COMMIT_CONFLICT", e
+                check(10, 1)
+                op = operation()
+            else:
+                assert not before, "uncommitted operation reported success"
+            merge(port, project, op)
+            check(12, 0)
+            r.execute("INSERT INTO items VALUES(1,3)")
+            merge(port, project, op)
+            check(12, 1)
+            merge(port, project, operation())
+            check(15, 0)
+            print("OK stream MERGE recovery", "before" if before else "after")
+
+
+if __name__ == "__main__":
+    run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))

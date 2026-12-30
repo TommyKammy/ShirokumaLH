@@ -130,6 +130,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
 fi
 unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
 n3=""
+if [[ "${1:-}" == --3n-dbt ]]; then
+  n3=dbt
+  export LH_CLIENT_KILL=1
+  set -- --merge-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3n-compact ]]; then
   n3=compact
   set -- --3i-crash "${2:?before or after}"
@@ -500,6 +505,10 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
   probe() {
+    if [[ "$n3" == dbt ]]; then
+      export PYTHONPATH=clients/python:scripts:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false
+      exec python3 -B scripts/stage3n_dbt.py "$edge" "$1" "$work/op"
+    fi
     if [[ "$n3" == compact ]]; then
       source deploy/native/env.sh
       export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
