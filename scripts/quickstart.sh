@@ -54,7 +54,7 @@ case "${1:-}" in
     pnpm --dir apps/edge build:node
     exit 0 ;;
   demo-python|demo-python-tlc)
-    runner+=(--with ./clients/python --with ./clients/bi --with pandas==3.1.2 --with polars==2.2.0 --with SQLAlchemy==1.4.54 --with nbclient==0.11.0 --with nbformat==5.11.1 --with ipykernel==7.4.0)
+    runner+=(--with './clients/python[frames,notebook]' --with ./clients/bi --with pandas==3.1.2 --with polars==2.2.0 --with SQLAlchemy==1.4.54 --with nbclient==0.11.0 --with nbformat==5.11.1 --with ipykernel==7.4.0)
     ;;
   demo|demo-test|demo-tlc|ci-test) ;;
   *) exit 2 ;;

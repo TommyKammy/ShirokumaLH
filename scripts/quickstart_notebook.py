@@ -50,6 +50,10 @@ def run_notebook(port, tlc):
                 env=dict(
                     os.environ,
                     PYTHONPATH=str(root / "scripts"),
+                    IPYTHONDIR=str(Path(tmp) / "ipython"),
+                    JUPYTER_RUNTIME_DIR=str(Path(tmp) / "runtime"),
+                    JUPYTER_CONFIG_DIR=str(Path(tmp) / "config"),
+                    JUPYTER_DATA_DIR=str(Path(tmp) / "data"),
                     DEMO_PORT=str(port),
                     DEMO_DATA=name,
                 ),

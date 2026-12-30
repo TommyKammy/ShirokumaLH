@@ -46,7 +46,7 @@ FROM sales GROUP BY category ORDER BY category NULLS LAST;
 [共通の分析ノート](analysis.ipynb)を専用カーネルで実行します。実行後は出力ファイルを VS Code や Jupyter で開き、カテゴリ別または支払方法別の件数、欠損件数、合計・平均金額（セント）を確認できます。TLC はファイル内の標本です。月全体の推計には使えません。
 
 - `PASS detail`、`PASS category`、`PASS boundary` は各 SQL の値、列型、NULL 位置が DuckDB と一致したことを示します。[検査コード](../../scripts/quickstart_analysis.py)では列名の大文字小文字を揃え、Arrow の列型と SQLAlchemy の DB-API 型・Python 値を別々に検査します。
-- `PASS frames` は Pandas と Polars で明細から計算した集計値の一致です。ページ取得後は全明細をメモリに保持する小規模な例です。
+- `PASS frames` は Pandas と Polars で明細から計算した集計値・Arrow 論理型・NULL 位置の一致です。ページ取得後は全明細をメモリに保持する小規模な例です。
 - 接続先はコマンド終了時に破棄されます。分析を変更するときは共通ノートを編集し、同じ make コマンドで再実行します。出力は成功時に置換され、失敗時には前回分が残るため終了コードを確認してください。`make demo-clean` 後も出力は残ります。
 
 [段階4-02 のローカル照合結果](../../docs/measurements/stage-4-02.md)
