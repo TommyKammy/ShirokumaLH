@@ -827,7 +827,7 @@ impl ScalarUDFImpl for OffsetAware {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct PairCast(DataType, Signature);
+struct PairCast(DataType, Signature, String);
 impl ScalarUDFImpl for PairCast {
     fn name(&self) -> &str {
         "__lh_pair_cast"
@@ -844,7 +844,7 @@ impl ScalarUDFImpl for PairCast {
         let a = input
             .clone()
             .into_array(if scalar { 1 } else { args.number_rows })?;
-        let out = crate::formats::native_pairs(&a, &self.0)?;
+        let out = crate::formats::session_pairs(&a, &self.0, &self.2)?;
         if scalar {
             Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
         } else {
@@ -853,7 +853,12 @@ impl ScalarUDFImpl for PairCast {
     }
 }
 
-fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) -> Result<bool> {
+fn align_branches(
+    branches: Vec<&mut Expr>,
+    schema: &DFSchema,
+    extreme: bool,
+    zone: &str,
+) -> Result<bool> {
     let types = branches
         .iter()
         .map(|e| e.get_type(schema))
@@ -924,6 +929,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
             *branch = ScalarUDF::new_from_impl(PairCast(
                 target.clone(),
                 Signature::any(1, Volatility::Immutable),
+                zone.to_owned(),
             ))
             .call(vec![branch.clone()]);
             changed = true;
@@ -941,6 +947,7 @@ fn rewrite_with_formats(
     schema: &DFSchema,
     formats: &std::collections::BTreeMap<String, String>,
 ) -> Result<Transformed<Expr>> {
+    let zone = formats.get("TIMEZONE").map_or("UTC", String::as_str);
     expr.transform_up(|e| {
         // SQL planning can see an AVG before the aggregate analyzer replaces
         // it. Recompute wide products using the analyzed child scales.
@@ -1036,6 +1043,7 @@ fn rewrite_with_formats(
                     .collect(),
                 schema,
                 false,
+                zone,
             )?,
             Expr::ScalarFunction(f)
                 if matches!(
@@ -1048,7 +1056,7 @@ fn rewrite_with_formats(
                 ) =>
             {
                 let extreme = f.name() != "coalesce";
-                align_branches(f.args.iter_mut().collect(), schema, extreme)?
+                align_branches(f.args.iter_mut().collect(), schema, extreme, zone)?
             }
             _ => false,
         };
@@ -1083,6 +1091,7 @@ fn rewrite_with_formats(
                 ScalarUDF::new_from_impl(PairCast(
                     c.field.data_type().clone(),
                     Signature::any(1, Volatility::Immutable),
+                    zone.to_owned(),
                 ))
                 .call(vec![*c.expr.clone()]),
             ));
@@ -1121,7 +1130,7 @@ fn rewrite_with_formats(
             if matches!(w.fun.name(), "lag" | "lead")
                 && let [value, _, fallback] = w.params.args.as_mut_slice()
             {
-                changed |= align_branches(vec![value, fallback], schema, false)?;
+                changed |= align_branches(vec![value, fallback], schema, false, zone)?;
             }
             for key in w
                 .params
@@ -1611,6 +1620,11 @@ fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<L
                             ScalarUDF::new_from_impl(PairCast(
                                 target.clone(),
                                 Signature::any(1, Volatility::Immutable),
+                                rules
+                                    .0
+                                    .get("TIMEZONE")
+                                    .cloned()
+                                    .unwrap_or_else(|| "UTC".into()),
                             ))
                             .call(vec![e])
                             .alias(col.name),

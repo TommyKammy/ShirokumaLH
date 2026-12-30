@@ -216,11 +216,19 @@ pub(crate) fn native_pairs(
     input: &datafusion::arrow::array::ArrayRef,
     target: &DataType,
 ) -> Result<datafusion::arrow::array::ArrayRef> {
+    session_pairs(input, target, "UTC")
+}
+
+pub(crate) fn session_pairs(
+    input: &datafusion::arrow::array::ArrayRef,
+    target: &DataType,
+    zone: &str,
+) -> Result<datafusion::arrow::array::ArrayRef> {
     let conv = Conversion {
         try_mode: false,
         name: "to_timestamp_tz",
         aliases: vec![],
-        params: BTreeMap::new(),
+        params: BTreeMap::from([("TIMEZONE".into(), zone.to_owned())]),
         signature: Signature::any(1, Volatility::Stable),
     };
     store_pairs(&conv, input, target)
