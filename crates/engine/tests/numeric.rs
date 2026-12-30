@@ -850,3 +850,23 @@ async fn trunc_date_promotes_for_subday_interval() {
             .value(0)
     );
 }
+
+#[tokio::test]
+async fn dynamic_interval_preserves_time_in_both_orders() {
+    let batches=run("SELECT d+i = timestamp '2024-02-01 01:00:00',
+        i+d = timestamp '2024-02-01 01:00:00' AS reversed,
+        d-i = timestamp '2024-01-31 23:00:00',
+        d+interval '1 day'
+        FROM (SELECT date_trunc('month',date '2024-02-29') AS d,i FROM (VALUES (interval '1 hour'),(NULL)) AS v(i)) AS x").await.unwrap();
+    for col in &batches[0].columns()[..3] {
+        assert_eq!(
+            col.as_any()
+                .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(true), None]
+        );
+    }
+    assert_eq!(batches[0].column(3).data_type(), &DataType::Date32);
+}

@@ -2125,14 +2125,25 @@ impl ExprPlanner for WideProduct {
         {
             let subtract = expr.op == BinaryOperator::Minus;
             // Date32 interval arithmetic discards the sub-day component.
-            let subday = |e: &Expr| matches!(e,Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)),_) if v.nanoseconds!=0);
+            // Dynamic intervals need one result type even when only some rows carry time.
+            let subday = |e: &Expr, ty: &DataType| match e {
+                Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds != 0,
+                Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds != 0,
+                _ => matches!(
+                    ty,
+                    DataType::Interval(
+                        datafusion::arrow::datatypes::IntervalUnit::DayTime
+                            | datafusion::arrow::datatypes::IntervalUnit::MonthDayNano
+                    )
+                ),
+            };
             let midnight = |e: Expr| {
                 Expr::Cast(datafusion::logical_expr::expr::Cast::new(
                     Box::new(e),
                     DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
                 ))
             };
-            if left == DataType::Date32 && subday(&expr.right) {
+            if left == DataType::Date32 && subday(&expr.right, &right) {
                 let date = midnight(expr.left);
                 return Ok(PlannerResult::Planned(if subtract {
                     date - expr.right
@@ -2140,7 +2151,7 @@ impl ExprPlanner for WideProduct {
                     date + expr.right
                 }));
             }
-            if !subtract && right == DataType::Date32 && subday(&expr.left) {
+            if !subtract && right == DataType::Date32 && subday(&expr.left, &left) {
                 return Ok(PlannerResult::Planned(midnight(expr.right) + expr.left));
             }
             let reverse = !subtract && matches!(left, DataType::Interval(_));
