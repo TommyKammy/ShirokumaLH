@@ -336,9 +336,12 @@ for (const table of ["POPULATED", "NO_ROWS"]) {
   assert.deepEqual(await sql("SELECT id,renamed FROM " + table + " AT(OFFSET => 0)"), expected);
   await sql("CREATE TABLE OLD_" + table + " CLONE " + table + " AT(TIMESTAMP => '" + oldTime + "')");
   assert.deepEqual((await sql("DESC TABLE OLD_" + table)).rows.map((r) => r[0]), ["ID"]);
+  // A historical clone keeps the names at that instant. Time Travel projects today's columns.
+  await sql("CREATE TABLE MID_" + table + " CLONE " + table + " AT(TIMESTAMP => '" + middle + "')");
+  assert.deepEqual(await sql("SELECT id,v FROM MID_" + table), expected);
   const next = (await sql("INSERT INTO " + table + " VALUES (2,9)", operation())).query;
-  assert.deepEqual(await sql("SELECT id,v FROM " + table + " AT(TIMESTAMP => '" + middle + "')"), expected);
+  assert.deepEqual(await sql("SELECT id,renamed FROM " + table + " AT(TIMESTAMP => '" + middle + "')"), expected);
   assert.deepEqual(await sql("SELECT id,renamed FROM " + table + " BEFORE(STATEMENT => '" + next + "')"), expected);
-  if (filled) assert.deepEqual(await sql("SELECT * FROM POPULATED AT(STATEMENT => '" + before + "')"), [[1]]);
+  if (filled) assert.deepEqual(await sql("SELECT * FROM POPULATED AT(STATEMENT => '" + before + "')"), expected);
 }
 console.log("OK", target, "published schema at ADD, RENAME, empty and populated CLONE, before and after DML");
