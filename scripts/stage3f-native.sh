@@ -127,6 +127,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   set -- --lost-commit "$@"
 fi
 unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+n3=""
+if [[ "${1:-}" == --3n-compact ]]; then
+  n3=compact
+  set -- --3i-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3i-crash ]]; then
   unset LH_EDGE_PAIR LH_ATOMIC_ARM LH_TRACE_FILES
   export LH_COMPACT_CRASH=1
@@ -487,9 +492,17 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
-  python3 -B "$probe_script" "$edge" start "$work/op" &
+  probe() {
+    if [[ "$n3" == compact ]]; then
+      source deploy/native/env.sh
+      export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+      exec "${LH_EXTERNAL_PYTHON:?}" -B scripts/stage3n_compact.py "$edge" "$1" "$work/op"
+    fi
+    exec python3 -B "$probe_script" "$edge" "$1" "$work/op"
+  }
+  probe start &
   worker=$!
-  for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
+  for _ in {1..6000}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
   [[ -f "$work/arm.lost" ]] || exit 1
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
@@ -513,7 +526,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   fi
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  python3 -B "$probe_script" "$edge" retry "$work/op"
+  (probe retry)
   if [[ -n "${external_catalog:-}" ]]; then external_probe 9; fi
   exit 0
 fi
