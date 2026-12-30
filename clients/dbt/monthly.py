@@ -17,26 +17,55 @@ def strategy(events, rows):
     return "rebuild" if events * 100 >= rows else "incremental"
 
 
-def refresh(cur, baseline, build):
+def dirty(cur):
+    return cur.execute("SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')").fetchone()[0]
+
+
+def refresh(cur, baseline, build, *, images=None):
+    """Writer estimates only affect cost. Only the pinned MERGE consumes changes."""
     start = monotonic()
-    events = cur.execute("SELECT COUNT(*) FROM GD.S.changes").fetchone()[0]
-    mode = strategy(events, baseline)
-    if mode != "reuse":
+    mode = strategy(images or 1, baseline)
+    if not dirty(cur):
+        mode = "reuse"
+    else:
         build("ledger", True, mode == "rebuild")
-    print("AUTO", mode, events, monotonic() - start, flush=True)
+    print("AUTO", mode, images, monotonic() - start, flush=True)
     return mode
 
 
-def read(cur):
-    """Never serve a known dirty ledger. Use an uncached connection."""
+def queries(*, by_sku=False, start=None, stop=None, sku=None, counts=False):
+    """Generate equivalent SQL for the supported monthly shapes only."""
+    dims = "period,sku" if by_sku else "period"
+    order = "period NULLS LAST" + (",sku NULLS LAST" if by_sku else "")
+    conditions = []
+    for predicate, value in (("period>=", start), ("period<", stop), ("sku=", sku)):
+        if value is not None:
+            if type(value) is not int or not -(2**63) <= value < 2**63:
+                raise ValueError("expected BIGINT filter")
+            conditions.append(predicate + str(value))
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
 
-    def dirty():
-        return cur.execute("SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')").fetchone()[
-            0
-        ]
+    def query(table, amount, extra):
+        return (
+            f"SELECT {dims}, SUM({amount}) AS net{extra if counts else ''} FROM GD.S.{table}{where}\n"
+            f"GROUP BY {dims} ORDER BY {order}"
+        )
 
-    if not dirty():
-        rows = cur.execute(MONTHLY).fetchall()
-        if not dirty():
+    return (
+        query("raw_orders", "cents", ", COUNT(*) AS lines, COUNT(cents) AS priced"),
+        query(
+            "ledger",
+            "net",
+            ", CAST(SUM(lines) AS BIGINT) AS lines, CAST(SUM(priced) AS BIGINT) AS priced",
+        ),
+    )
+
+
+def read(cur, **options):
+    """Single refresh writer. Use an uncached connection and check twice."""
+    raw, ledger = queries(**options)
+    if not dirty(cur):
+        rows = cur.execute(ledger).fetchall()
+        if not dirty(cur):
             return "ledger", rows
-    return "raw", cur.execute(RAW).fetchall()
+    return "raw", cur.execute(raw).fetchall()

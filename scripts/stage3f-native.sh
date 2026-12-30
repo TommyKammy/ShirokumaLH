@@ -136,6 +136,17 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3m-visible ]]; then
+  [[ -n "$project" ]] || exit 2
+  export LH_EXTERNAL_MARKER=1
+  external_catalog=$catalog
+  external_probe() (
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$external_catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+    python3 -B scripts/stage3m_visible.py "$work/pins" "$1"
+  )
+  set -- --3l-publish "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3l-publish ]]; then
   export LH_3L_PUBLISH=1
   set -- --atomic-edge "${2:?before or after}"
@@ -207,7 +218,11 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
+if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
+  if [[ "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
+    export LH_DELTA_COST=1 LH_METER=1
+    unset SHIROKUMA_DECODED_CACHE_MIB
+  fi
   export SHIROKUMA_TRACE_REWRITES=1
   export SHIROKUMA_SPILL_DIR="$work/spill"
   [[ -n "$project" ]] || exit 2
@@ -226,7 +241,7 @@ fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -310,6 +325,51 @@ fi
 if [[ "${1:-}" == --3k-json ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-distributed && "${LH_FINAL_RUN:-}" == 1 ]]; then
+  LH_FINAL_PHASE=start PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
+  kill -KILL "${pids[1]}" "${pids[0]}"
+  wait "${pids[1]}" 2>/dev/null || true
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=()
+  start engine "$engine" run_engine
+  start edge "$edge" run_edge
+  LH_FINAL_PHASE=resume PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_final.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-distributed ]]; then
+  PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-chain ]]; then
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" start
+  kill -KILL "${pids[1]}" "${pids[0]}"
+  wait "${pids[1]}" 2>/dev/null || true
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=()
+  start engine "$engine" run_engine
+  start edge "$edge" run_edge
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" resume
+  exit 0
+fi
+if [[ "${1:-}" == --3m-span ]]; then
+  PYTHONPATH=clients/python:clients/dbt python3 -B scripts/stage3m_span.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-profile ]]; then
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-marts ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_marts.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-clients ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_clients.py "$edge"
   exit 0
 fi
 if [[ "${1:-}" == --3l-native ]]; then
@@ -437,9 +497,15 @@ if [[ "${1:-}" == --merge-crash ]]; then
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
+  if [[ -n "${external_catalog:-}" ]]; then
+    version=0
+    if [[ "$LH_EDGE_PAIR" == after ]]; then version=1; fi
+    external_probe "$version"
+  fi
   start engine "$engine" run_engine
   start edge "$edge" run_edge
   python3 -B "$probe_script" "$edge" retry "$work/op"
+  if [[ -n "${external_catalog:-}" ]]; then external_probe 9; fi
   exit 0
 fi
 if [[ "${1:-}" == --restart ]]; then

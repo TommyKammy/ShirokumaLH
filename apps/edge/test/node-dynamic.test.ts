@@ -1,3 +1,4 @@
+import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { dynamicPlan, executeDynamic } from "../src/node/dynamic";
@@ -38,4 +39,31 @@ it("does not operate a replacement Task or drop pre-existing objects", async () 
   } finally {
     db.close();
   }
+});
+
+const pair = "CREATE DYNAMIC TABLE D.S.J TARGET_LAG='1 MINUTE' WAREHOUSE=W AS SELECT a.k, COUNT(*) AS lines, SUM(a.net-b.net) AS net FROM D.S.X a JOIN D.S.Y b ON a.k=b.k GROUP BY a.k";
+
+it("tracks both parents, rejects indirect cycles before DDL and unwinds both streams", async () => {
+  const db = new DatabaseSync(":memory:");
+  const calls:string[]=[];
+  const run=async (sql:string)=>{
+    calls.push(sql);
+    if (sql.startsWith("SELECT (SYSTEM$")) return new Response(Uint8Array.from(tableToIPC(tableFromArrays({pending:[false]}))));
+    return Response.json({rows:["X","Y","J"].map(k=>["LH_DT_"+k,"D","S",...Array(9).fill(null),k])});
+  };
+  const execute=(sql:string)=>executeDynamic(db,dynamicPlan(sql)!,run,run);
+  try {
+    expect(()=>dynamicPlan(pair.replace("b.k","b.other"))).toThrow();
+    expect(()=>dynamicPlan(pair.replace("D.S.Y","D.S.J"))).toThrow();
+    await execute(ddl.replace("D.S.DT","D.S.X"));
+    await execute(ddl.replace("D.S.DT","D.S.Y").replace("D.S.SRC","D.S.OTHER"));
+    await execute(pair);
+    expect(calls.some(s=>s.includes("J_LH_LEFT UNION SELECT K FROM D.S.J_LH_RIGHT"))).toBe(true);
+    const count=calls.length;
+    await expect(execute(ddl.replace("D.S.DT","D.S.OTHER").replace("D.S.SRC","D.S.J"))).rejects.toThrow("cycle");
+    expect(calls.length).toBe(count);
+    const failed=async(sql:string)=>sql.startsWith("CREATE TABLE")?new Response(null,{status:409}):run(sql);
+    expect((await executeDynamic(db,dynamicPlan(pair.replace("D.S.J","D.S.BAD"))!,run,failed)).status).toBe(409);
+    expect(calls.slice(-2)).toEqual(["DROP STREAM IF EXISTS D.S.BAD_LH_RIGHT","DROP STREAM IF EXISTS D.S.BAD_LH_LEFT"]);
+  } finally {db.close();}
 });

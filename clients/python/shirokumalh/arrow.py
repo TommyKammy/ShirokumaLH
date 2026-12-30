@@ -261,3 +261,32 @@ def compute_rowcount(table: pa.Table) -> int:
             if isinstance(value, int) and not isinstance(value, bool):
                 return value
     return int(table.num_rows)
+
+
+def polars_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Represent top-level fixed offsets using the mixed-offset transport.
+
+    Polars cannot import all Arrow fixed-offset timezone names. Reinterpret
+    the timestamp as UTC without shifting the epoch or truncating precision.
+    """
+    import re
+
+    columns = []
+    for column in batch.columns:
+        dtype = column.type
+        if pa.types.is_timestamp(dtype) and dtype.tz:
+            match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", dtype.tz)
+            if match:
+                minutes = int(match[2]) * 60 + int(match[3])
+                if match[1] == "-":
+                    minutes = -minutes
+                column = pa.StructArray.from_arrays(
+                    [
+                        column.cast(pa.timestamp(dtype.unit, tz="UTC")),
+                        pa.repeat(pa.scalar(minutes, type=pa.int16()), len(column)),
+                    ],
+                    names=["__lh_utc_us", "__lh_offset_minutes"],
+                    mask=column.is_null(),
+                )
+        columns.append(column)
+    return pa.RecordBatch.from_arrays(columns, names=batch.schema.names)

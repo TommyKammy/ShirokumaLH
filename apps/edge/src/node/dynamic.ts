@@ -1,5 +1,6 @@
 // Native single-Edge subset. The durable Task owns execution and retries;
 // no session token or SQL supplied by a caller is saved by the scheduler.
+import { tableFromIPC } from "apache-arrow";
 import { edgeError } from "../core/wasm";
 
 const id = "[A-Z_][A-Z0-9_]{0,62}";
@@ -11,12 +12,38 @@ function task(target: string) {
   return `${db}.${schema}.LH_DT_${name}`;
 }
 
+// Two independently scheduled parents. Each child owns a cursor per parent;
+// consuming both in one MERGE also covers a deletion on either side.
+const joined = new RegExp(String.raw`^CREATE DYNAMIC TABLE (${table}) TARGET_LAG *= *'([1-9][0-9]{0,3}) (MINUTES?|SECONDS?)' WAREHOUSE *= *(${id}) AS SELECT A\.(${id}) *, *COUNT\(\*\) AS LINES *, *SUM\(A\.(${id}) *([+-]) *B\.(${id})\) AS NET FROM (${table}) A (?:INNER )?JOIN (${table}) B ON A\.\5 *= *B\.\5 GROUP BY A\.\5$`);
+function joinPlan(m: RegExpExecArray) {
+  const [,target,lag,unit,warehouse,key,x,op,y,left,right] = m;
+  const minutes = Number(lag)/(unit!.startsWith("SECOND") ? 60 : 1);
+  const l = target+"_LH_LEFT", r = target+"_LH_RIGHT";
+  if (!Number.isInteger(minutes) || minutes > 1440 || ["LINES","NET"].includes(key!) ||
+      new Set([target,left,right,l,r]).size !== 5)
+    throw edgeError("INVALID_PARAMETER_VALUE","Expected two distinct sources and a separate target.");
+  const aggregate = `SELECT A.${key} AS ${key}, COUNT(*) AS lines, SUM(A.${x}${op}B.${y}) AS net FROM ${left} A JOIN ${right} B ON A.${key}=B.${key} GROUP BY A.${key}`;
+  const name = task(target!);
+  return [
+    `CREATE STREAM ${l} ON TABLE ${left}`,
+    `CREATE STREAM ${r} ON TABLE ${right}`,
+    `CREATE TABLE ${target} AS ${aggregate}`,
+    `CREATE TASK ${name} WAREHOUSE = ${warehouse} SCHEDULE = '${minutes} MINUTES' AS MERGE INTO ${target} t USING (SELECT k.${key},o.lines,o.net FROM (SELECT ${key} FROM ${l} UNION SELECT ${key} FROM ${r}) k LEFT JOIN (${aggregate}) o ON k.${key}=o.${key}) s ON t.${key}=s.${key}
+     WHEN MATCHED AND s.lines IS NULL THEN DELETE
+     WHEN MATCHED THEN UPDATE SET lines=s.lines,net=s.net
+     WHEN NOT MATCHED AND s.lines IS NOT NULL THEN INSERT (${key},lines,net) VALUES (s.${key},s.lines,s.net)`,
+    `ALTER TASK ${name} RESUME`,
+  ];
+}
+
 export function dynamicPlan(sql: string): string[] | undefined {
   if (!/^\s*(?:CREATE|ALTER|SHOW)\s+DYNAMIC\s+TABLES?\b/i.test(sql)) return;
   const cmd = sql.trim().replace(/;$/, "").trim().replace(/\s+/g, " ").toUpperCase();
   if (cmd === "SHOW DYNAMIC TABLES") return ["SHOW TASKS IN ACCOUNT STARTS WITH 'LH_DT_'"];
   const manual = refresh.exec(cmd);
   if (manual) return [`EXECUTE TASK ${task(manual[1]!)}`];
+  const pair = joined.exec(cmd);
+  if (pair) return joinPlan(pair);
   const parts = create.exec(cmd);
   if (!parts) throw edgeError("FEATURE_NOT_SUPPORTED", "Expected a single grouped COUNT and SUM with fully qualified names.");
   const [,target,lag,unit,warehouse,key,amount,source] = parts;
@@ -77,25 +104,59 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
       throw edgeError("OBJECT_NOT_FOUND", "Dynamic table not found.");
     return run(plan[0]!);
   }
-  // Only the canonical grouped plan is accepted. Record direct edges, so
-  // traversal needs no information about ancestors the caller cannot see.
-  const source = plan[0]!.split(" ").at(-1)!;
-  const parent = task(source);
-  const parentId = lookup.get(parent)?.task_id;
-  const minutes = Number(/SCHEDULE = '(\d+) MINUTES'/.exec(plan[2]!)![1]);
-  if (parentId) {
-    if (inputs.get(parentId)?.minutes !== minutes)
+  const sources = plan.slice(0,-3).map(sql => sql.split(" ").at(-1)!);
+  const source = sources[0]!;
+  const target = plan.at(-1)!.split(" ")[2]!;
+  const minutes = Number(/SCHEDULE = '(\d+) MINUTES'/.exec(plan.at(-2)!)![1]);
+  const seen = new Set<string>();
+  const cursors = new Set<string>();
+  const active = new Set([target]);
+  function visit(tableName:string) {
+    const parent = task(tableName);
+    if (active.has(parent)) throw edgeError("INVALID_PARAMETER_VALUE","Dynamic dependency cycle.");
+    if (seen.has(parent)) return;
+    const parentId = lookup.get(parent)?.task_id;
+    if (!parentId) return;
+    active.add(parent);
+    const input = inputs.get(parentId);
+    if (input?.minutes !== minutes || typeof input.source !== "string")
       throw edgeError("FEATURE_NOT_SUPPORTED","Chained models must use the same TARGET_LAG.");
-    if (!(await tasks()).rows.some(r => name(r)===parent && registered(r)))
-      throw edgeError("OBJECT_NOT_FOUND","Dynamic source task was removed or replaced.");
-    plan = [...plan];
-    plan[2] = plan[2]!.replace(/SCHEDULE = '[^']+'/, "AFTER "+parent);
+    const ancestors = input.source.split(",");
+    for (const suffix of ancestors.length === 1 ? ["_LH_CHANGES"] : ["_LH_LEFT","_LH_RIGHT"])
+      cursors.add(tableName + suffix);
+    for (const next of ancestors) visit(next);
+    active.delete(parent);
+    seen.add(parent);
   }
-  const [,key,amount] = /SELECT (\w+), COUNT\(\*\) AS lines, SUM\((\w+)\)/.exec(plan[1]!)!;
+  sources.forEach(visit);
+  if (seen.size) {
+    const rows = (await tasks()).rows;
+    for (const parent of seen) {
+      if (!rows.some(r => name(r)===parent && registered(r)))
+        throw edgeError("OBJECT_NOT_FOUND","Dynamic source task was removed or replaced.");
+    }
+    if (sources.length === 2) {
+      const guard = [...cursors].map(s => `SYSTEM$STREAM_HAS_DATA('${s}')`).join(" OR ");
+      // Do not materialize an already stale pair, even on the first CTAS.
+      const response = await child(`SELECT (${guard}) AS LH_PARENT_PENDING`);
+      if (!response.ok) return response;
+      const state = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
+      if (state.numRows !== 1 || state.getChildAt(0)?.get(0) !== false)
+        throw edgeError("COMMIT_CONFLICT", "Refresh the dynamic parents before creating this join.");
+      plan = [...plan];
+      plan[3] = plan[3]!.replace("o.net FROM", `o.net, (${guard}) AS LH_PARENT_PENDING FROM`);
+    }
+    if (sources.length === 1) {
+      plan = [...plan];
+      plan[2] = plan[2]!.replace(/SCHEDULE = '[^']+'/, "AFTER "+task(source));
+    }
+  }
+  const [,key,amount,rightAmount] = /SELECT (?:A\.)?(\w+)(?: AS \w+)?, COUNT\(\*\) AS lines, SUM\((?:A\.)?(\w+)(?:[+-]B\.(\w+))?\)/.exec(plan.at(-3)!)!;
+  const keys = sources.map(s=>s+"."+key);
   const lineage = JSON.stringify({
-    [key!]: [source+"."+key],
-    LINES: [source+".*",source+"."+key],
-    NET: [...new Set([source+"."+amount,source+"."+key])],
+    [key!]: keys,
+    LINES: [...sources.map(s=>s+".*"),...keys],
+    NET: [...new Set([source+"."+amount,...(rightAmount?[sources[1]+"."+rightAmount]:[]),...keys])],
   });
   const created: string[] = [];
   const rollback = async () => {
@@ -111,12 +172,11 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
       created.push(`DROP ${kind} IF EXISTS ${object}`);
       await reply.body?.cancel();
     }
-    const target = plan[3]!.split(" ")[2]!;
     const row = (await tasks()).rows.find(r => name(r) === target);
     if (typeof row?.[12] !== "string") throw edgeError("OBJECT_NOT_FOUND","Missing refresh task.");
-    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?,?)").run(row[12],source,lineage,minutes);
+    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?,?)").run(row[12],sources.join(","),lineage,minutes);
     db.prepare("INSERT OR REPLACE INTO dynamic_tasks VALUES(?,?)").run(target,row[12]);
-    const result = await run(plan[3]!);
+    const result = await run(plan.at(-1)!);
     if (!result.ok) await rollback();
     return result;
   } catch (error) {

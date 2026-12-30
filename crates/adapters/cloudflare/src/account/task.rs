@@ -282,21 +282,27 @@ impl Account {
                 "A task body must be INSERT INTO ... SELECT, INSERT INTO ... VALUES or MERGE INTO.",
             ));
         }
-        if !matches!(
-            shirokuma_sql::bind::bind(
-                catalog,
-                &session,
-                &analysis.statement,
-                Some(uuid_string(id.0)),
-            )?,
-            Bound::Request(_)
-        ) {
+        let Bound::Request(request) = shirokuma_sql::bind::bind(
+            catalog,
+            &session,
+            &analysis.statement,
+            Some(uuid_string(id.0)),
+        )?
+        else {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
                 "A task body must be a single write statement.",
             ));
-        }
+        };
+        // The Native join planner emits non-consuming HAS_DATA references
+        // for every upstream cursor. Skip before claiming the child write.
+        let parents_pending =
+            r.body.contains(" AS LH_PARENT_PENDING")
+                && request.streams.iter().filter(|s| !s.from).any(|s| {
+                    catalog.source_snapshot(&s.source_table_uuid) != Some(s.start_snapshot)
+                });
         Ok(json!({
+            "parents_pending": parents_pending,
             "warehouse": format!("{:032x}", r.warehouse.0),
             "body": r.body,
             "when": when,

@@ -1,0 +1,95 @@
+"""Native two-parent refresh across a stopped child and hard restart."""
+
+import json
+import sys
+import time
+
+import shirokumalh as lh
+from stage3f_restart import admin_token
+from stage3l_native import wait
+
+JOIN = """CREATE DYNAMIC TABLE GD.S.MART_SALES TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS
+SELECT a.category,COUNT(*) AS lines,SUM(a.net-b.net) AS net FROM GD.S.GROSS a
+JOIN GD.S.RETURNS_DT b ON a.category=b.category GROUP BY a.category"""
+PARENT = """CREATE DYNAMIC TABLE GD.S.{target} TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS
+SELECT category,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.{source} GROUP BY category"""
+
+
+def run(port, phase):
+    with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
+        c = conn.cursor()
+        if phase == "start":
+            for sql in (
+                "CREATE WAREHOUSE WH",
+                "USE WAREHOUSE WH",
+                "CREATE DATABASE GD",
+                "CREATE SCHEMA GD.S",
+                "USE SCHEMA GD.S",
+                "CREATE TABLE orders(category VARCHAR,cents BIGINT)",
+                "CREATE TABLE refunds(category VARCHAR,cents BIGINT)",
+                "INSERT INTO orders VALUES('A',100),('B',90)",
+                "INSERT INTO refunds VALUES('A',1),('B',2)",
+                PARENT.format(target="GROSS", source="ORDERS"),
+                PARENT.format(target="RETURNS_DT", source="REFUNDS"),
+                JOIN,
+            ):
+                c.execute(sql)
+            wait(
+                c,
+                "SELECT category,net FROM mart_sales ORDER BY category",
+                [("A", 99), ("B", 88)],
+            )
+            c.execute("ALTER TASK GD.S.LH_DT_RETURNS_DT SUSPEND")
+            c.execute("DELETE FROM refunds WHERE category='B'")
+            c.execute("INSERT INTO orders VALUES('A',20)")
+            wait(c, "SELECT net FROM gross WHERE category='A'", [(120,)])
+            try:
+                c.execute(JOIN.replace("MART_SALES", "BLOCKED"))
+            except lh.Error as exc:
+                assert exc.code == "COMMIT_CONFLICT",exc
+            else:
+                raise AssertionError("materialized a stale parent pair")
+            history = "SELECT NAME,STATE FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())"
+            start = time.monotonic()
+            while True:
+                wait_rows = c.execute(history).fetchall()
+                assert c.execute(
+                    "SELECT net FROM mart_sales WHERE category='A'"
+                ).fetchone() == (99,), wait_rows
+                if (
+                    time.monotonic() - start > 3
+                    and ("LH_DT_MART_SALES", "SKIPPED") in wait_rows
+                ):
+                    break
+                assert time.monotonic() - start < 15, wait_rows
+                time.sleep(0.2)
+            c.execute("ALTER TASK GD.S.LH_DT_MART_SALES SUSPEND")
+            c.execute("ALTER TASK GD.S.LH_DT_RETURNS_DT RESUME")
+            wait(c, "SELECT COUNT(*) FROM returns_dt", [(1,)])
+            print("parents committed", flush=True)
+            return
+        c.execute("USE WAREHOUSE WH")
+        c.execute("USE SCHEMA GD.S")
+        rows = c.execute("SHOW DYNAMIC TABLES").fetchall()
+        assert set(
+            json.loads(next(r[-1] for r in rows if r[0] == "LH_DT_MART_SALES"))["NET"]
+        ) == {
+            "GD.S.GROSS.NET",
+            "GD.S.RETURNS_DT.NET",
+            "GD.S.GROSS.CATEGORY",
+            "GD.S.RETURNS_DT.CATEGORY",
+        }
+        c.execute("ALTER TASK GD.S.LH_DT_MART_SALES RESUME")
+        query = "SELECT category,net FROM mart_sales ORDER BY category"
+        wait(c, query, [("A", 119)])
+        c.execute("INSERT INTO refunds VALUES('A',3),('B',5)")
+        wait(c, query, [("A", 116), ("B", 85)])
+        for side in ("left", "right"):
+            wait(c, "SELECT COUNT(*) FROM mart_sales_lh_" + side, [(0,)])
+        print("MATCH chain", flush=True)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    run(int(sys.argv[1]), sys.argv[2])

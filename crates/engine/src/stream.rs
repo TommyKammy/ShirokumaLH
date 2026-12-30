@@ -209,6 +209,88 @@ impl SnapshotRead<'_> {
 
     // As in rewrite_file, positions are relative to the physical file,
     // not the batch. Stop polling once the changed span has been read.
+    // A managed, order-preserving UPDATE supplies physical row positions.
+    // Never decode evolved types or missing fields outside the Iceberg reader.
+    async fn projected_span(
+        &self,
+        task: &FileScanTask,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        use datafusion::parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+        use futures::TryStreamExt;
+        use iceberg::{arrow::ArrowFileReader, io::FileMetadata};
+        if task.start() != 0 || task.length() != task.file_size_in_bytes() {
+            return Ok(None);
+        }
+        let input = self.table.file_io().new_input(task.data_file_path())?;
+        let reader = ArrowFileReader::new(
+            FileMetadata {
+                size: task.file_size_in_bytes(),
+            },
+            input.reader().await?,
+        );
+        let err = |_| EngineError::internal("Cannot read Stream Parquet span");
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(err)?;
+        if Some(builder.metadata().file_metadata().num_rows() as u64) != task.record_count() {
+            return Ok(None);
+        }
+        let mut roots = Vec::new();
+        for field in self.physical_schema.fields() {
+            let Some(id) = field.metadata().get(FIELD_ID_KEY) else {
+                return Ok(None);
+            };
+            let Some(pos) = builder.schema().fields().iter().position(|f| {
+                f.metadata().get(FIELD_ID_KEY) == Some(id)
+                    && f.data_type() == field.data_type()
+                    && !f.data_type().is_nested()
+            }) else {
+                return Ok(None);
+            };
+            roots.push(pos);
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        let mut start = 0;
+        let mut skip = 0;
+        let mut groups = vec![];
+        for (i, group) in builder.metadata().row_groups().iter().enumerate() {
+            let end = start + group.num_rows() as usize;
+            if end > lo && start < hi {
+                if groups.is_empty() {
+                    skip = lo - start;
+                }
+                groups.push(i);
+            }
+            start = end;
+        }
+        if std::env::var_os("LH_DELTA_COST").is_some() {
+            eprintln!(
+                "stream span groups={}/{} columns={}/{}",
+                groups.len(),
+                builder.metadata().num_row_groups(),
+                self.physical_schema.fields().len(),
+                builder.schema().fields().len()
+            );
+        }
+        let mut batches = builder
+            .with_projection(mask)
+            .with_row_groups(groups)
+            .with_offset(skip)
+            .with_limit(hi - lo)
+            .build()
+            .map_err(err)?;
+        let mut out = vec![];
+        while let Some(batch) = batches.try_next().await.map_err(err)? {
+            out.push(dml::align(&batch, self.physical_schema)?);
+        }
+        if out.iter().map(RecordBatch::num_rows).sum::<usize>() != hi - lo {
+            return Err(EngineError::internal("Incomplete projected Stream span"));
+        }
+        Ok(Some(out))
+    }
+
     async fn read_interval(
         &self,
         task: FileScanTask,
@@ -216,6 +298,9 @@ impl SnapshotRead<'_> {
         hi: usize,
     ) -> Result<Vec<RecordBatch>> {
         use futures::StreamExt;
+        if let Some(rows) = self.projected_span(&task, lo, hi).await? {
+            return Ok(rows);
+        }
         let mut stream = dml::read_task(task, self.table.file_io().clone())?;
         let mut start = 0;
         let mut result = vec![];
@@ -461,6 +546,65 @@ fn update_range(summary: &iceberg::spec::Summary) -> Option<(usize, usize, usize
     (parts.next().is_none() && lo < hi && hi <= n).then_some((lo, hi, n))
 }
 
+fn compatible_pair(a: &FileScanTask, b: &FileScanTask) -> bool {
+    a.deletes().is_empty()
+        && b.deletes().is_empty()
+        && a.key_metadata().is_none()
+        && b.key_metadata().is_none()
+        // Older files can still contain dropped fields. Restrict
+        // positional reads to unchanged live field IDs and types.
+        && b.project_field_ids().iter().all(|id| {
+            a.project_field_ids().contains(id)
+                && a.schema().field_by_id(*id).is_some()
+                && a.schema().field_by_id(*id) == b.schema().field_by_id(*id)
+        })
+        && a.record_count() == b.record_count()
+}
+
+// Require a bijection over the complete physical diff. Never apply a
+// partial mapping, even if only one of the two file lists has changed.
+fn file_ranges(
+    summary: &iceberg::spec::Summary,
+    old: &[FileScanTask],
+    new: &[FileScanTask],
+) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let props = &summary.additional_properties;
+    if !(2..=128).contains(&old.len())
+        || old.len() != new.len()
+        || !props
+            .iter()
+            .any(|(k, v)| v == "update" && crate::physical::Evidence::parse_key(k).is_some())
+    {
+        return None;
+    }
+    let json = props.get("shirokuma.file-ranges.v1")?;
+    if json.len() > 65536
+        || props.get("shirokuma.file-ranges.check")? != &crate::snapshot::range_checksum(json)
+    {
+        return None;
+    }
+    let spans: Vec<(String, String, usize, usize, u64)> = serde_json::from_str(json).ok()?;
+    if spans.len() != old.len() {
+        return None;
+    }
+    let mut before = BTreeSet::new();
+    let mut after = BTreeSet::new();
+    spans
+        .into_iter()
+        .map(|(src, dst, lo, hi, n)| {
+            let i = old.iter().position(|a| a.data_file_path() == src)?;
+            let j = new.iter().position(|b| b.data_file_path() == dst)?;
+            (before.insert(i)
+                && after.insert(j)
+                && lo < hi
+                && hi as u64 <= n
+                && old[i].record_count() == Some(n)
+                && compatible_pair(&old[i], &new[j]))
+            .then_some((i, j, lo, hi))
+        })
+        .collect()
+}
+
 // Only a managed, row-preserving COMPACT can bypass the physical diff.
 // Unknown writers, mixed histories and delete-count mismatches fall back.
 fn managed_compaction(summary: &iceberg::spec::Summary) -> bool {
@@ -588,13 +732,7 @@ pub(crate) async fn evaluate(
             ([id], [a], [b])
                 if policies.is_empty()
                     && source.timestamp_zones.is_empty()
-                    && a.deletes().is_empty()
-                    && b.deletes().is_empty()
-                    && a.key_metadata().is_none()
-                    && b.key_metadata().is_none()
-                    && a.project_field_ids() == b.project_field_ids()
-                    && a.schema() == b.schema()
-                    && a.record_count() == b.record_count() =>
+                    && compatible_pair(a, b) =>
             {
                 metadata
                     .snapshot_by_id(*id)
@@ -616,6 +754,30 @@ pub(crate) async fn evaluate(
                 reader.read_interval(old.remove(0), lo, hi),
                 reader.read_interval(new.remove(0), lo, hi)
             )?
+        } else if policies.is_empty()
+            && source.timestamp_zones.is_empty()
+            && let [id] = chain.as_slice()
+            && let Some(ranges) = metadata
+                .snapshot_by_id(*id)
+                .and_then(|s| file_ranges(s.summary(), &old, &new))
+        {
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream indexed files={} positions={}",
+                    ranges.len(),
+                    ranges.iter().map(|(_, _, lo, hi)| hi - lo).sum::<usize>()
+                );
+            }
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            for (i, j, lo, hi) in ranges {
+                let (a, b) = futures::try_join!(
+                    reader.read_interval(old[i].clone(), lo, hi),
+                    reader.read_interval(new[j].clone(), lo, hi)
+                )?;
+                before.extend(a);
+                after.extend(b);
+            }
+            (before, after)
         } else {
             (reader.read_tasks(old).await?, reader.read_tasks(new).await?)
         };
@@ -823,6 +985,49 @@ mod tests {
         assert!(!managed_compaction(&s));
         s.additional_properties.clear();
         assert!(!managed_compaction(&s));
+    }
+
+    #[test]
+    fn modified_file_ranges_fall_back() {
+        use iceberg::spec::{Operation, Summary};
+        let task = |path: &str| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(42)
+                .with_start(0)
+                .with_length(42)
+                .with_record_count(Some(10))
+                .with_data_file_path(path.to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::new(Schema::builder().build().unwrap()))
+                .with_project_field_ids(vec![])
+                .with_case_sensitive(true)
+                .build()
+                .unwrap()
+        };
+        let old = [task("a"), task("b")];
+        let new = [task("d"), task("c")];
+        let json = r#"[["a","c",1,2,10],["b","d",3,4,10]]"#;
+        let mut s = Summary {
+            operation: Operation::Overwrite,
+            additional_properties: [
+                (format!("shirokuma.op.{:032x}.0", 4), "update".into()),
+                ("shirokuma.file-ranges.v1".into(), json.into()),
+                (
+                    "shirokuma.file-ranges.check".into(),
+                    crate::snapshot::range_checksum(json),
+                ),
+            ]
+            .into(),
+        };
+        assert_eq!(
+            file_ranges(&s, &old, &new),
+            Some(vec![(0, 1, 1, 2), (1, 0, 3, 4)])
+        );
+        s.additional_properties.insert(
+            "shirokuma.file-ranges.v1".into(),
+            json.replace("1,2", "2,3"),
+        );
+        assert!(file_ranges(&s, &old, &new).is_none());
     }
 
     #[test]

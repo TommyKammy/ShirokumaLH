@@ -865,6 +865,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                       ? {
                           warehouse: string;
                           body: string;
+                          parents_pending?: boolean;
                           when: null | {
                             stream_id: string;
                             consumed_snapshot: string | null;

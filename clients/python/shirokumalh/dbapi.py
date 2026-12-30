@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -387,22 +387,13 @@ class Connection:
             query_id=query_id,
         )
 
-    def _follow_pages(self, initial_link: Any, query_id: str, first: pa.Table) -> pa.Table:
-        tables = [first]
+    def _follow_pages(self, initial_link: Any, query_id: str, schema: pa.Schema) -> Iterator[pa.Table]:
         link = initial_link
         expected_index = 1
-        seen: set[str] = set()
         while True:
             path = _validate_page_link(link, query_id, expected_index)
-            if path in seen:
-                raise client_error(
-                    OperationalError,
-                    "Result page link loops.",
-                    code="INVALID_RESPONSE",
-                    query_id=query_id,
-                )
-            seen.add(path)
-            if len(seen) > 1_000_000:
+            # The validated index increases strictly; no retained link set.
+            if expected_index > 1_000_000:
                 raise client_error(
                     OperationalError,
                     "Result page count exceeds the limit.",
@@ -438,10 +429,16 @@ class Connection:
                     query_id=query_id,
                 )
             page = _arrow.decode_arrow(response.body, query_id=query_id)
-            tables.append(page)
-            if "x-shirokuma-next-page" not in response.headers:
+            if not schema.equals(page.schema, check_metadata=False):
+                raise client_error(OperationalError, "Result pages have inconsistent schemas.",
+                                   code="INVALID_RESPONSE", query_id=query_id)
+            headers = response.headers
+            del response
+            yield page
+            del page
+            if "x-shirokuma-next-page" not in headers:
                 break
-            next_link = response.headers.get("x-shirokuma-next-page")
+            next_link = headers.get("x-shirokuma-next-page")
             if not isinstance(next_link, str) or not next_link:
                 raise client_error(
                     OperationalError,
@@ -451,7 +448,6 @@ class Connection:
                 )
             expected_index += 1
             link = next_link
-        return _arrow.combine_tables(tables, query_id=query_id)
 
     def _run_sql(
         self,
@@ -463,6 +459,7 @@ class Connection:
         warehouse_id: str | None = None,
         on_query_id: Callable[[str], None] | None = None,
         client_request_id: str | None = None,
+        deferred: list[Iterator[pa.Table]] | None = None,
     ) -> tuple[pa.Table, str | None]:
         request_id = client_request_id if client_request_id is not None else str(uuid.uuid4())
         body: dict[str, Any] = {"sql": sql, "client_request_id": request_id}
@@ -537,7 +534,11 @@ class Connection:
                     "A paged result did not include a query ID.",
                     code="INVALID_RESPONSE",
                 )
-            table = self._follow_pages(next_link, query_id, table)
+            pages = self._follow_pages(next_link, query_id, table.schema)
+            if deferred is None:
+                table = _arrow.combine_tables([table, *pages], query_id=query_id)
+            else:
+                deferred.append(pages)
         return table, query_id
 
     def _active_queries(self) -> list[dict[str, Any]]:
@@ -676,6 +677,8 @@ class Cursor:
         self._query_id: str | None = None
         self._client_request_id: str | None = None
         self._table: pa.Table | None = None
+        self._pages: Iterator[pa.Table] | None = None
+        self._mode: str | None = None
         self._description: tuple[tuple[Any, ...], ...] | None = None
         self._rowcount = -1
         self._row_iter: Any = None
@@ -726,7 +729,7 @@ class Cursor:
     @property
     def arrow_table(self) -> pa.Table | None:
         with self._lock:
-            return self._table
+            return None if self._pages is not None else self._table
 
     def __repr__(self) -> str:
         return (
@@ -760,6 +763,8 @@ class Cursor:
         self._query_id = None
         self._client_request_id = None
         self._table = None
+        self._pages = None
+        self._mode = None
         self._description = None
         self._rowcount = -1
         self._row_iter = None
@@ -772,12 +777,21 @@ class Cursor:
         if query_id is not None:
             self._query_id = query_id
 
+    def execute_batches(
+        self, operation: str, parameters: Any = None, *, page_size: int = 65536
+    ) -> Cursor:
+        """Request paged output and defer subsequent GETs until consumption."""
+        if _validate_page_size(page_size) is None:
+            raise client_error(ProgrammingError, "A batch page size is required.")
+        return self.execute(operation, parameters, page_size=page_size, _stream=True)
+
     def execute(
         self,
         operation: str,
         parameters: Any = None,
         *,
         page_size: int | None = None,
+        _stream: bool = False,
         operation_id: str | None = None,
         expected_version: int | None = None,
         warehouse_id: str | None = None,
@@ -809,8 +823,10 @@ class Cursor:
                     operation_id = self._connection.transaction_id
                 else:
                     self._connection.transaction_id = operation_id
+            deferred: list[Iterator[pa.Table]] = []
             table, query_id = self._connection._run_sql(
                 bound_sql,
+                deferred=deferred if _stream else None,
                 page_size=chosen_page_size,
                 operation_id=operation_id,
                 expected_version=expected_version,
@@ -829,6 +845,9 @@ class Cursor:
             with self._lock:
                 self._ensure_open_locked()
                 self._set_result_locked(table, query_id)
+                if _stream:
+                    self._pages = deferred[0] if deferred else iter(())
+                    self._rowcount = -1
                 self._executing = False
             return self
         except Error as exc:
@@ -894,11 +913,72 @@ class Cursor:
             )
         return self._table
 
+    def _next_page_locked(self) -> pa.Table | None:
+        table = self._ensure_result_locked()
+        if self._pages is None:
+            raise client_error(ProgrammingError, "Use execute_batches first.")
+        self._table = pa.Table.from_batches([], schema=table.schema)
+        if table.num_rows:
+            return table
+        try:
+            return next(self._pages, None)
+        except Exception:
+            self._table = None
+            self._pages = None
+            raise
+
+    def _stream_rows(self) -> Iterator[tuple[Any, ...]]:
+        while (page := self._next_page_locked()) is not None:
+            yield from _arrow.iter_table_rows(page)
+            del page
+
     def _rows_locked(self) -> Any:
         table = self._ensure_result_locked()
+        if self._mode == "batches":
+            raise client_error(ProgrammingError, "Cannot mix batch and row fetches.")
         if self._row_iter is None:
-            self._row_iter = _arrow.iter_table_rows(table)
+            self._mode = "rows"
+            self._row_iter = self._stream_rows() if self._pages is not None else _arrow.iter_table_rows(table)
         return self._row_iter
+
+    def fetch_arrow_batches(self) -> Iterator[pa.RecordBatch]:
+        """Consume a paged result once. Closing or reusing the cursor invalidates it."""
+        with self._lock:
+            self._ensure_result_locked()
+            if self._pages is None or self._mode is not None:
+                raise client_error(ProgrammingError, "Expected a fresh execute_batches result.")
+            self._mode = "batches"
+            return self._batches(self._client_request_id)
+
+    def fetch_pandas_batches(self) -> Iterator[Any]:
+        """Yield Arrow-backed pandas frames without converting decimals to float."""
+        import pandas as pd
+
+        return map(lambda batch: batch.to_pandas(types_mapper=pd.ArrowDtype), self.fetch_arrow_batches())
+
+    def fetch_polars_batches(self) -> Iterator[Any]:
+        """Yield Polars frames and retain the UTC/offset pair for zoned values."""
+        import polars as pl
+
+        return map(lambda batch: pl.from_arrow(_arrow.polars_batch(batch), rechunk=False), self.fetch_arrow_batches())
+
+    def _batches(self, request: str | None) -> Iterator[pa.RecordBatch]:
+        while True:
+            with self._lock:
+                self._ensure_open_locked()
+                if self._client_request_id != request:
+                    raise client_error(ProgrammingError, "Result was replaced.")
+                page = self._next_page_locked()
+            if page is None:
+                return
+            for batch in page.to_batches():
+                with self._lock:
+                    self._ensure_open_locked()
+                    if self._client_request_id != request:
+                        raise client_error(ProgrammingError, "Result was replaced.")
+                yield batch
+                del batch
+            del page
 
     def fetchone(self) -> tuple[Any, ...] | None:
         with self._lock:
@@ -936,6 +1016,8 @@ class Cursor:
     def fetch_arrow_table(self) -> pa.Table:
         with self._lock:
             table = self._ensure_result_locked()
+            if self._pages is not None:
+                raise client_error(ProgrammingError, "Use fetch_arrow_batches for paged results.")
             return table
 
     def fetch_arrow_all(self) -> pa.Table:
@@ -974,6 +1056,7 @@ class Cursor:
                 return
             self._closed = True
             self._table = None
+            self._pages = None
             self._description = None
             self._row_iter = None
             self._rowcount = -1

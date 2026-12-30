@@ -346,3 +346,65 @@ def test_mixed_offsets_preserve_instants_and_nulls():
     assert decoded[0][0][0]["ts"][0].isoformat() == "1969-12-31T20:30:00.000001-03:30"
     assert decoded[0][0][0]["ts"][1] is None
     assert decoded[1:] == [(None,), ([],)]
+
+
+def test_deferred_pages_and_early_close(server):
+    server.state.paged_rows = 25
+    with connect(server) as conn:
+        cur = conn.cursor().execute_batches("SELECT paged", page_size=7)
+        assert cur.rowcount == -1 and cur.arrow_table is None
+        assert not server.state.page_requests
+        batches = cur.fetch_arrow_batches()
+        assert next(batches).column(0).to_pylist() == list(range(7))
+        assert not server.state.page_requests
+        with pytest.raises(lh.ProgrammingError):
+            cur.fetchone()
+        cur.close()
+        with pytest.raises(lh.InterfaceError):
+            next(batches)
+        assert not server.state.page_requests
+        cur = conn.cursor().execute_batches("SELECT paged", page_size=7)
+        assert [r[0] for r in cur.fetchmany(10)] == list(range(10))
+        assert len(server.state.page_requests) == 1
+        assert [r[0] for r in cur] == list(range(10, 25))
+
+
+def test_batch_iterator_is_bound_to_original_request(server):
+    server.state.paged_rows = 25
+    with connect(server) as conn:
+        cur = conn.cursor().execute_batches("SELECT paged", page_size=7)
+        batches = cur.fetch_arrow_batches()
+        cur.execute_batches("SELECT paged", page_size=8)
+        with pytest.raises(lh.ProgrammingError):
+            next(batches)
+        with pytest.raises(lh.ProgrammingError):
+            cur.fetch_arrow_table()
+        assert sum(b.num_rows for b in cur.fetch_arrow_batches()) == 25
+
+
+def test_lazy_result_rejects_changed_schema(server):
+    pages = [pa.table({"n": [1]}), pa.table({"n": ["oops"]})]
+    server.state.pages[PAGED_QID] = pages
+    server.state.error_routes["SELECT changed"] = arrow_reply(
+        200, pages[0], headers={
+            "x-shirokuma-query-id": PAGED_QID,
+            "x-shirokuma-next-page": f"/v1/query-results/{WAREHOUSE_ID}/{PAGED_QID}/pages/1",
+        },
+    )
+    with connect(server) as conn:
+        cur = conn.cursor().execute_batches("SELECT changed")
+        assert cur.fetchone() == (1,)
+        with pytest.raises(lh.OperationalError, match="inconsistent schemas"):
+            cur.fetchone()
+        with pytest.raises(lh.ProgrammingError):
+            cur.fetchone()
+
+
+def test_polars_fixed_offset_transport():
+    from shirokumalh.arrow import polars_batch
+
+    stamp = pa.array([0, None], type=pa.timestamp("us", tz="-03:30"))
+    batch = polars_batch(pa.record_batch([stamp], names=["stamp"]))
+    assert batch.column(0).field(0).cast(pa.int64()).to_pylist() == [0, None]
+    assert batch.column(0)[0].as_py()["__lh_offset_minutes"] == -210
+    assert batch.column(0)[1].as_py() is None

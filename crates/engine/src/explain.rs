@@ -9,8 +9,10 @@ use std::sync::Arc;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use datafusion::prelude::SessionContext;
+
+use futures::TryStreamExt;
 
 use crate::barrier::{Barrier, BarrierExec};
 use crate::error::Result;
@@ -56,12 +58,21 @@ fn walk_physical(plan: &Arc<dyn ExecutionPlan>, depth: usize, out: &mut Vec<Stri
         }
     } else {
         let line = displayable(plan.as_ref()).one_line().to_string();
-        let rows = plan
-            .metrics()
-            .and_then(|m| m.output_rows())
-            .map(|r| format!(", output_rows={r}"))
-            .unwrap_or_default();
-        out.push(format!("{indent}{}{rows}", line.trim_end()));
+        let mut detail = line.trim_end().to_owned();
+        if let Some(metrics) = plan.metrics() {
+            for (name, value) in [
+                ("output_rows", metrics.output_rows()),
+                ("elapsed_compute_ns", metrics.elapsed_compute()),
+                ("spill_count", metrics.spill_count()),
+                ("spilled_bytes", metrics.spilled_bytes()),
+                ("spilled_rows", metrics.spilled_rows()),
+            ] {
+                if let Some(n) = value {
+                    detail.push_str(&format!(", {name}={n}"));
+                }
+            }
+        }
+        out.push(format!("{indent}{detail}"));
     }
     for child in plan.children() {
         walk_physical(child, depth + 1, out);
@@ -96,7 +107,9 @@ pub(crate) async fn explain_prepared(
     let df = ctx.sql(inner_sql).await?;
     let lines = if analyze {
         let plan = df.create_physical_plan().await?;
-        collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        // Drain without retaining the complete query result for profiling.
+        let mut stream = execute_stream(Arc::clone(&plan), ctx.task_ctx())?;
+        while stream.try_next().await?.is_some() {}
         render_physical(&plan)
     } else {
         let optimized = ctx.state().optimize(df.logical_plan())?;

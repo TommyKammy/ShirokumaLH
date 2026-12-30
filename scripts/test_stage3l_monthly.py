@@ -39,3 +39,22 @@ class MonthlyTests(unittest.TestCase):
         cur.execute.return_value.fetchall.return_value = [(None, None)]
         self.assertEqual(monthly.read(cur), ("raw", [(None, None)]))
         self.assertEqual(cur.execute.call_count, 2)
+
+    def test_no_stream_count_even_when_hint_stale(self):
+        for images, full in [(None, False), (0, False), (9, False), (10, True)]:
+            cur, build = Mock(), Mock()
+            cur.execute.return_value.fetchone.return_value = (True,)
+            monthly.refresh(cur, 1000, build, images=images)
+            cur.execute.assert_called_once_with(
+                "SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')"
+            )
+            build.assert_called_once_with("ledger", True, full)
+
+    def test_filtered_shapes(self):
+        for value in (True, 1.2, "1", 2**63):
+            with self.assertRaises(ValueError):
+                monthly.queries(sku=value)
+        raw, ledger = monthly.queries(start=1, stop=5, sku=0, counts=True, by_sku=True)
+        for sql in (raw, ledger):
+            self.assertIn("period>=1 AND period<5 AND sku=0", sql)
+            self.assertIn("GROUP BY period,sku", sql)

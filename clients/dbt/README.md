@@ -55,3 +55,16 @@ SHIROKUMA_SESSION_TX=1 bash scripts/stage3f-native.sh --isolated --lost-commit -
 既定1,000万件。20万件以上で2セッションが別のIDを予約し、未確定中にdbt testを実行後、同時にCOMMITを要求する。1回目にID 23へ+1、2回目に一方が23と60023へ+1、他方が120023へ−1。3行の最終値と同じ月・分類への純増1を別々に照合する。PythonとSupersetの参照先は公開済みのreleased。元表で2つのCOMMITが同時に可視化される保証はない。
 
 専用ディレクトリのextract2.jsonとextract3.jsonは各回の前後のスナップショットを指す文ID、連番と操作IDを送信前に保存する。第2増分で応答喪失後に抽出プロセスを停止し、同じ操作IDで再開する。Stream残件0を確認して件数を追記する。抽出中は元表を固定し、抽出者は1つに限る。境界が変われば停止する。試験全体の途中再起動には対応しない。
+
+## 3M-03 月次台帳の読取りと更新
+
+`monthly.py` は単一書込みジョブ専用。初期集計の直後に原表の専用Streamを作成し、原表の変更と台帳更新を直列化する。結果キャッシュは無効にする。月はこの検証モデルの整数キー。
+
+```python
+# 売上の確定件数から変更前後のイメージ数を見積もる
+images = inserted + deleted + 2 * updated
+mode = monthly.refresh(cur, initial_rows, build, images=images)
+source, rows = monthly.read(cur, start=2, stop=9, by_sku=True, counts=True)
+```
+
+`build` は [実行例](../../scripts/stage3l_mart.py) のdbt呼出し。見積もりは更新方式だけに使う。未消費変更の判定を省略せず、件数が不明でも更新を落とさない。更新成功後は見積もりをリセットする。`read` は期間の下限を含み上限を除く。商品を1つに限定する場合は `sku` を指定する。`counts=True` では行数と金額がNULLでない件数も返す。未消費の変更があれば原表から再集計する。

@@ -50,8 +50,9 @@ def run(port, phase, path):
             ):
                 a.execute(sql)
             for table, value in zip(TABLES, expected(0)):
-                a.execute(f"CREATE TABLE {table}(id BIGINT,val BIGINT)")
-                a.execute(f"INSERT INTO {table} VALUES(1,{value})")
+                marker = f",marker_{table} BIGINT" if os.getenv("LH_EXTERNAL_MARKER") else ""
+                a.execute(f"CREATE TABLE {table}(id BIGINT,val BIGINT{marker})")
+                a.execute(f"INSERT INTO {table}(id,val) VALUES(1,{value})")
         b.execute("USE WAREHOUSE wh")
         b.execute("USE SCHEMA gd.s")
         b.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")

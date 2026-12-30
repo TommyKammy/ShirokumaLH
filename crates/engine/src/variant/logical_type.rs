@@ -1032,7 +1032,9 @@ impl<'a> ScopeCastPass<'a> {
                             Some("BIGINT")
                         }
                         "__LH_TEXT_FROM_HEX" => Some("VARCHAR"),
-                        "__LH_FLAT_VALUE" | "__LH_FLAT_THIS" => Some("VARIANT"),
+                        "__LH_FLAT_VALUE" | "__LH_FLAT_THIS" | "__LH_FLAT_PARENT" => {
+                            Some("VARIANT")
+                        }
                         "__LH_FLAT_KEY" | "__LH_FLAT_PATH" => Some("VARCHAR"),
                         "__LH_FLAT_SEQ" | "__LH_FLAT_INDEX" => Some("BIGINT"),
                         "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN"),

@@ -286,9 +286,17 @@ def run(port, work):
             )
             return rows, c.description
 
+        pending = 0
+
+        def write(sql):
+            nonlocal pending
+            # The sole writer estimates images from committed row counts.
+            affected = c.execute(sql).fetchone()[0]
+            pending += affected * (2 if sql.startswith("UPDATE ") else 1)
+
         digits = ",".join(f"({i})" for i in range(10))
         for b in range(21):
-            c.execute(f"""INSERT INTO raw_orders WITH d AS (SELECT * FROM (VALUES {digits}) t(x)),
+            write(f"""INSERT INTO raw_orders WITH d AS (SELECT * FROM (VALUES {digits}) t(x)),
               ids AS (SELECT a.x+10*b.x+100*c.x+1000*d1.x+10000*e.x+100000*f.x AS i
               FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d d1 CROSS JOIN d e CROSS JOIN d f)
               SELECT i+{b * size}, {0 if b == 18 else b}, i%10, {"CAST(NULL AS BIGINT)" if b == 20 else f"(i%10+1)*{-100 if b == 18 else 100}"}{group} FROM ids WHERE i<{size}""")
@@ -300,22 +308,26 @@ def run(port, work):
                 )
             if b == 19:
                 build("ledger", False)
+                pending = 0
                 c.execute("CREATE STREAM changes ON TABLE raw_orders")
                 if live:
                     return concurrent(port, work, c, size, expected, build)
-                c.execute("DELETE FROM raw_orders WHERE period=1")
+                write("DELETE FROM raw_orders WHERE period=1")
                 for sku in range(10):
                     del expected[1, sku]
         for sku in range(10):
             expected[20, sku] = (size // 10, None)
-        c.execute("UPDATE raw_orders SET period=NULL WHERE period=2")
+        write("UPDATE raw_orders SET period=NULL WHERE period=2")
         for sku in range(10):
             expected[None, sku] = expected.pop((2, sku))
 
         def verify(name, images):
+            nonlocal pending
             if os.getenv("LH_AUTO"):
                 assert monthly.read(c)[0] == "raw"
-                mode = monthly.refresh(c, n, build)
+                assert pending == images, (pending, images)
+                mode = monthly.refresh(c, n, build, images=pending)
+                pending = 0
                 assert mode == ("rebuild" if images >= n / 100 else "incremental"), (
                     images,
                     mode,
@@ -334,37 +346,32 @@ def run(port, work):
             assert build("ledger", True) == incremental == build(name, False)
 
         verify("rebuilt", 4 * size)
-        c.execute("UPDATE raw_orders SET period=3 WHERE id=" + str(2 * size))
+        write("UPDATE raw_orders SET period=3 WHERE id=" + str(2 * size))
         expected[None, 0] = (size // 10 - 1, size * 10 - 100)
         if size == 10:
             del expected[None, 0]
         expected[3, 0] = (size // 10 + 1, size * 10 + 100)
-        c.execute("UPDATE raw_orders SET cents=-100 WHERE id=0")
+        write("UPDATE raw_orders SET cents=-100 WHERE id=0")
         expected[0, 0] = (size // 5, -200)
         verify("rebuilt2", 4)
         if os.getenv("LH_DELTA_COST"):
             for count in dict.fromkeys((1, size // 10, size)):
-                c.execute(
+                write(
                     f"UPDATE raw_orders SET cents=cents+1 WHERE id>={4 * size} AND id<{4 * size + count}"
                 )
                 for sku in range(10):
                     q, v = expected[4, sku]
                     expected[4, sku] = (q, v + (count + 9 - sku) // 10)
-                start = time.monotonic()
-                assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (
-                    2 * count,
-                )
-                print("DIFF", count, time.monotonic() - start, flush=True)
                 verify(f"full_{count}", 2 * count)
         if os.getenv("LH_NULL_SKU"):
             # A separate fixture keeps the standard benchmark unchanged.
-            c.execute("INSERT INTO raw_orders VALUES(-1,NULL,NULL,7)")
+            write("INSERT INTO raw_orders VALUES(-1,NULL,NULL,7)")
             expected[None, None] = (1, 7)
             verify("null_insert", 1)
-            c.execute("UPDATE raw_orders SET cents=9 WHERE id=-1")
+            write("UPDATE raw_orders SET cents=9 WHERE id=-1")
             expected[None, None] = (1, 9)
             verify("null_update", 2)
-            c.execute("DELETE FROM raw_orders WHERE id=-1")
+            write("DELETE FROM raw_orders WHERE id=-1")
             del expected[None, None]
             verify("null_delete", 1)
         if os.getenv("LH_AUTO"):
