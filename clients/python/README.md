@@ -9,6 +9,21 @@ Python 標準ライブラリと `pyarrow` だけで動く DB-API 2.0 クライ�
 のように接頭辞をオリジンと分けて指定します。SQL・後続ページ・認証の各リクエストに適用されます。
 接頭辞は英数字と `._~-` からなるパス要素を `/` で区切り、単独の `.` や `..` は使えません。
 
+## ローカルインストール
+
+リポジトリのルートでPython 3.11以上の仮想環境を有効にして実行します。PyPIへの公開は不要です。
+
+```sh
+python -m pip install ./clients/python
+# DataFrame・NotebookとSQLAlchemy 1.4の方言も使う場合
+python -m pip install './clients/python[frames,notebook]' ./clients/bi
+```
+
+インストール後は PYTHONPATH の設定は不要です。フレーム取得は
+`cursor.execute_batches(sql, page_size=256)` の後に
+`fetch_arrow_batches()`、`fetch_pandas_batches()`、`fetch_polars_batches()` のいずれかで行います。結果を別の形式でも読むときはクエリを再実行してください。
+[Nativeの分析例](../../samples/quickstart/README.md)では一時環境に両パッケージを導入します。
+
 ## 使い方
 
 ```python
