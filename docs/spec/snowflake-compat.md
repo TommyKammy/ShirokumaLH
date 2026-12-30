@@ -1443,6 +1443,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | 監査のデータベース | `SNOWFLAKE.ACCOUNT_USAGE` | `SHIROKUMA.ACCOUNT_USAGE` | 他社の製品名を使わない |
 | 外部エンジンからの直接読み取り | Iceberg・カタログ連携で外部エンジンから読める | 初版では管理テーブルのデータファイルを読む資格情報を発行しない | マスク前の値と見えない行がファイルに含まれるため（§1の7） |
 | スキーマ変更をまたぐ過去照会 | 現在の表定義 | 管理表の公開済み列を列IDで解決。過去にないポリシー入力は拒否 | DEFAULTの補完は未対応。§7.1 |
+| 英語名の照合と末尾空白 | [SOUNDEX](https://docs.snowflake.com/en/sql-reference/functions/soundex)、[SOUNDEX_P123](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123)、[RTRIMMED_LENGTH](https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length) | 第十五次で先頭文字と同じ符号を抑制する方式と保持する方式を区別。末尾の空白類を除く文字数も検査 | 発音符号はASCII英字に限定。多言語の音写は対象外。[検証と制約](../measurements/stage-3i-05.md) |
 | Unicode文字の相互変換 | [CHR / CHAR](https://docs.snowflake.com/en/sql-reference/functions/chr)、[UNICODE](https://docs.snowflake.com/en/sql-reference/functions/unicode) | 第十四次でCHARをCHRの別名として登録。整数・NUMBER(p,0)はコードポイントからVARCHARへ変換。NULLを保持し、サロゲートや範囲外は拒否 | 小数スケールの暗黙変換は対象外。[外部読取り試験と19式](../measurements/stage-3i-04.md) |
 | 数値のビット論理演算 | [BITAND](https://docs.snowflake.com/en/sql-reference/functions/bitand)、[BITOR](https://docs.snowflake.com/en/sql-reference/functions/bitor)、[BITXOR](https://docs.snowflake.com/en/sql-reference/functions/bitxor)、[BITNOT](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | 第十三次でスカラー4関数の出力をBIGINTからNUMBER(38,0)に変更。PythonはDecimal、Arrowはdecimal128(38,0)。不正文字列はNULL、有効な数値の入力・結果が38桁を超えるとNUMERIC_VALUE_OUT_OF_RANGE | BINARYと左右のパディングは未対応。ビット集計の整数範囲は従来どおり |
 | 過去の時点のCLONE | データベース・スキーマも可 | 段階1Bではテーブル単体だけ | 名前と定義の履歴が要る（§7.2） |
