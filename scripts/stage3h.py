@@ -204,7 +204,7 @@ def run(port, token, cur, db, wh, local_api, directory):
         )
         assert worker.returncode == -signal.SIGKILL, worker.returncode
         assert {r[0] for r in published()} == {2}
-        snapshots = "SELECT COUNT(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_RELEASE'))"
+        snapshots = "SELECT COUNT(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_FILES'))"
         count_before = cur.execute(snapshots).fetchone()
         publish(cur, orders, refunds + [refunds[0]], opening, 2)
         assert cur.execute(snapshots).fetchone() == count_before

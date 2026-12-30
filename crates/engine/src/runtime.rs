@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `SHIROKUMA_MEMORY_LIMIT` | クエリが使うメモリの上限（`8G`、`512M`、バイト数）。なければ上限なし（従来どおり） |
 //! | `SHIROKUMA_SPILL_DIR` | 退避の置き場所。なければOSの一時ディレクトリ |
+//! | `SHIROKUMA_SPILL_COMPRESSION` | 退避データの圧縮（uncompressed、lz4_frame、zstd）。既定は無圧縮 |
 //! | `SHIROKUMA_SPILL_LIMIT` | 退避の上限（同じ書き方）。なければDataFusionの既定（100 GiB） |
 //! | `SHIROKUMA_TARGET_PARTITIONS` | 並列度。なければCPUの数。Containerでは、割り当てより多いホストのCPUの数が見えることがある |
 //! | `SHIROKUMA_MAX_CONCURRENT_STATEMENTS` | 同時に実行する文の数の上限。超えた文は順に待つ（[`admit`]）。なければ上限なし |
@@ -145,6 +146,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
 }
 
 struct Runtime {
+    compression: datafusion::config::SpillCompression,
     env: Arc<RuntimeEnv>,
     pool: Arc<PeakPool>,
     settings: RuntimeSettings,
@@ -280,6 +282,7 @@ fn build(settings: RuntimeSettings) -> Result<Runtime> {
         ..Default::default()
     });
     Ok(Runtime {
+        compression: Default::default(),
         env,
         pool,
         settings,
@@ -287,14 +290,26 @@ fn build(settings: RuntimeSettings) -> Result<Runtime> {
     })
 }
 
+fn build_env() -> std::result::Result<Runtime, String> {
+    let mut rt = build(RuntimeSettings::from_env()?).map_err(|e| e.to_string())?;
+    let value = match std::env::var("SHIROKUMA_SPILL_COMPRESSION") {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(_) => return Err("SHIROKUMA_SPILL_COMPRESSION: invalid encoding".into()),
+    };
+    rt.compression = value
+        .trim()
+        .parse::<datafusion::config::SpillCompression>()
+        .map_err(|e| format!("SHIROKUMA_SPILL_COMPRESSION: {e}"))?;
+    Ok(rt)
+}
+
 fn runtime() -> &'static Runtime {
-    RUNTIME.get_or_init(|| {
-        let settings = RuntimeSettings::from_env().unwrap_or_else(|e| {
-            // 設定の誤りで黙って上限なしにしない。起動の時点で気付けるように止める。
-            panic!("shirokuma-engine: {e}")
-        });
-        build(settings).unwrap_or_else(|e| panic!("shirokuma-engine: runtime: {e}"))
-    })
+    RUNTIME.get_or_init(|| build_env().unwrap_or_else(|e| panic!("shirokuma-engine: runtime: {e}")))
+}
+
+pub(crate) fn spill_compression() -> datafusion::config::SpillCompression {
+    runtime().compression
 }
 
 /// すべてのセッションで共有する実行の資源。
@@ -317,12 +332,15 @@ pub fn init() -> std::result::Result<(), String> {
     if RUNTIME.get().is_some() {
         return Ok(());
     }
-    init_with(RuntimeSettings::from_env()?)
+    install(build_env()?)
 }
 
 /// 環境変数を読まずに設定する（テスト用）。すでに設定されていれば、何もせず誤りを返す。
 pub fn init_with(settings: RuntimeSettings) -> std::result::Result<(), String> {
-    let rt = build(settings).map_err(|e| e.to_string())?;
+    install(build(settings).map_err(|e| e.to_string())?)
+}
+
+fn install(rt: Runtime) -> std::result::Result<(), String> {
     RUNTIME
         .set(rt)
         .map_err(|_| "the runtime is already initialized".to_string())

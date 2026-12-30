@@ -244,7 +244,7 @@ pub struct RawFiles {
     candidates: Option<crate::pinned::PinnedTable>,
     complete: Option<Arc<CompleteFiles>>,
     pub(crate) preview: bool,
-    pub(crate) recent: Option<staged::Recent>,
+    pub(crate) recent: Option<staged::Admission>,
 }
 
 impl RawFiles {
@@ -412,10 +412,10 @@ impl TableProvider for RawFiles {
             return Err(DataFusionError::Plan("Skip speculative rewrite".into()));
         }
         if let Some(recent) = &self.recent
-            && selected.len() <= 2
             && !recent.admit(
                 &selected
                     .iter()
+                    .take(33)
                     .map(|p| p.task.data_file_path())
                     .collect::<Vec<_>>(),
                 self.preview,
@@ -937,8 +937,20 @@ fn sampled_properties(props: WriterProperties, batches: &[RecordBatch]) -> Write
             .len()
             >= 1000
         {
-            builder = builder
-                .set_column_dictionary_enabled(ColumnPath::new(vec![field.name().clone()]), false);
+            let path = ColumnPath::new(vec![field.name().clone()]);
+            builder = builder.set_column_dictionary_enabled(path.clone(), false);
+            // Narrow deltas on clustered integer keys avoid transferring
+            // eight bytes per row. Leave sparse/random keys on PLAIN.
+            if ids.values()[..1024]
+                .windows(2)
+                .all(|v| v[0].abs_diff(v[1]) < (1 << 20))
+                && ids.slice(0, 1024).null_count() == 0
+            {
+                builder = builder.set_column_encoding(
+                    path,
+                    datafusion::parquet::basic::Encoding::DELTA_BINARY_PACKED,
+                );
+            }
         }
     }
     builder.build()

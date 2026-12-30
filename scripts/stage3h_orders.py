@@ -144,27 +144,30 @@ def publish(cur, orders, events, opening, version, *, after_commit=None, before_
     cur.execute(f"""INSERT INTO candidate_release SELECT {version}, 'STOCK', sku AS oid, CAST(NULL AS BIGINT) AS customer_id, sku,
         CAST(NULL AS BIGINT) AS paid, CAST(NULL AS BIGINT) AS refund, available, CAST(NULL AS BIGINT) AS net,
         CAST(NULL AS VARCHAR) AS segment, CAST(NULL AS DATE) AS valid_from, CAST(NULL AS DATE) AS valid_to, CAST(NULL AS VARCHAR) AS receipt FROM inventory_stage""")
-    cur.execute(f"""INSERT INTO candidate_release SELECT {version}, 'HISTORY', customer_id AS oid,
+    # Replays compare both multisets without materializing the history in staging.
+    history = f"""SELECT CAST({version} AS BIGINT) AS batch, 'HISTORY' AS kind, customer_id AS oid,
         customer_id,CAST(NULL AS BIGINT) AS sku,CAST(NULL AS BIGINT) AS paid,CAST(NULL AS BIGINT) AS refund,
-        CAST(NULL AS BIGINT) AS remaining,CAST(NULL AS BIGINT) AS net,segment,valid_from,valid_to,CAST(NULL AS VARCHAR) AS receipt FROM customer_history""")
+        CAST(NULL AS BIGINT) AS remaining,CAST(NULL AS BIGINT) AS net,segment,valid_from,valid_to,CAST(NULL AS VARCHAR) AS receipt FROM customer_history"""
     if monthly is not None:
         # The single publisher owns both staging tables until the final swap.
         monthly(cur, version, rows)
     if current == version:
+        expected = "(SELECT * FROM candidate_release UNION ALL " + history + ") expected_rows"
         for a, b in [
-            ("candidate_release", "commerce_release"),
-            ("commerce_release", "candidate_release"),
+            (expected, "commerce_release"),
+            ("commerce_release", expected),
         ]:
             if cur.execute(
                 f"SELECT COUNT(*) FROM (SELECT * FROM {a} EXCEPT ALL SELECT * FROM {b}) diff"
             ).fetchone()[0]:
                 raise ValueError("conflicting release")
         return
+    from stage3j_release import prepare
+
+    sql = prepare(cur, current, version, history)
     if before_commit:
         before_commit()
-    cur.execute(
-        "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release"
-    )
+    cur.execute(sql)
     if after_commit:
         after_commit()
 
@@ -174,7 +177,15 @@ def setup_release(cur):
         "CREATE TABLE order_stage (oid BIGINT,customer_id BIGINT,sku BIGINT,sold DATE,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,receipt VARCHAR)"
     )
     cur.execute("CREATE TABLE inventory_stage (sku BIGINT,available BIGINT)")
-    cur.execute("""CREATE TABLE commerce_release (batch BIGINT,kind VARCHAR,oid BIGINT,
+    target = "commerce_files"
+    cur.execute(f"""CREATE TABLE {target} (batch BIGINT,kind VARCHAR,oid BIGINT,
         customer_id BIGINT,sku BIGINT,paid BIGINT,refund BIGINT,remaining BIGINT,net BIGINT,
         segment VARCHAR,valid_from DATE,valid_to DATE,receipt VARCHAR)""")
-    cur.execute("CREATE TABLE candidate_release AS SELECT * FROM commerce_release")
+    from stage3j_release import COLUMNS
+    cur.execute("ALTER TABLE commerce_files CLUSTER BY (oid)")
+    # Physical batch tracks last change. Resolve the logical release from
+    # the same pinned scan, including for unchanged historical records.
+    cur.execute("CREATE VIEW commerce_release AS SELECT MAX(batch) OVER () AS batch," +
+                COLUMNS.split(",", 1)[1] + " FROM commerce_files")
+    cur.execute("CREATE TABLE release_deletes AS SELECT * FROM commerce_files")
+    cur.execute(f"CREATE TABLE candidate_release AS SELECT * FROM {target}")

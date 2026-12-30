@@ -4465,3 +4465,14 @@ fn describe_permissions_and_secret_bodies_are_redacted() {
     let r = fx.rows("DESCRIBE ROW ACCESS POLICY rap_secret");
     assert_ne!(texts(&r, "body")[0], "Null");
 }
+
+#[test]
+fn extrema_and_calendar_view_metadata() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE VIEW typed_extrema AS SELECT GREATEST_IGNORE_NULLS(1.25,NULL,2.50) AS amount, DATE_TRUNC('month','2024-02-29') AS implicit_date, DATE_TRUNC('month',DATE '2024-02-29') AS explicit_date");
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW typed_extrema"), "type"),
+        ["UNKNOWN", "UNKNOWN", "DATE"]
+    );
+}

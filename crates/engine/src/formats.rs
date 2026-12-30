@@ -302,6 +302,10 @@ fn store_pairs(
 }
 
 pub(crate) fn offset_type() -> DataType {
+    pair_type(DataType::Int16)
+}
+
+pub(crate) fn pair_type(minutes: DataType) -> DataType {
     use datafusion::arrow::datatypes::Field;
     DataType::Struct(
         vec![
@@ -310,7 +314,7 @@ pub(crate) fn offset_type() -> DataType {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 true,
             ),
-            Field::new("__lh_offset_minutes", DataType::Int16, true),
+            Field::new("__lh_offset_minutes", minutes, true),
         ]
         .into(),
     )
@@ -323,6 +327,25 @@ struct Conversion {
     aliases: Vec<String>,
     signature: Signature,
     params: BTreeMap<String, String>,
+}
+
+// Keep the session format and timezone while parsing text with per-row offsets.
+pub(crate) fn paired_conversion(
+    udf: &datafusion::logical_expr::ScalarUDF,
+) -> Option<datafusion::logical_expr::ScalarUDF> {
+    let c = udf.inner().downcast_ref::<Conversion>()?;
+    if c.name != "to_timestamp_tz" || c.try_mode {
+        return None;
+    }
+    Some(datafusion::logical_expr::ScalarUDF::new_from_impl(
+        Conversion {
+            name: "__lh_tz_store",
+            aliases: vec![],
+            signature: c.signature.clone(),
+            params: c.params.clone(),
+            try_mode: false,
+        },
+    ))
 }
 
 impl Conversion {

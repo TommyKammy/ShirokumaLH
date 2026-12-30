@@ -2342,6 +2342,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         config = config.with_target_partitions(n);
     }
     let opts = config.options_mut();
+    opts.execution.spill_compression = crate::runtime::spill_compression();
     opts.sql_parser.dialect = datafusion::config::Dialect::Snowflake;
     // 識別子の正規化（引用符なしは大文字。仕様書 §3.4）は計画11の crates/sql で入れる。ここでは書いたまま扱う。
     opts.sql_parser.enable_ident_normalization = false;
@@ -4563,7 +4564,13 @@ fn prepare_rewrite<'a>(
             .collect::<Result<Vec<_>>>()?;
         crate::access::record_modified(&target.name, modified);
         raw.recent = match mode {
-            dml::staged::Mode::Preview(c) | dml::staged::Mode::Write(Some(c)) => Some(c.1.clone()),
+            dml::staged::Mode::Preview(c) | dml::staged::Mode::Write(Some(c)) => {
+                Some(c.1.register(
+                    table.metadata().uuid(),
+                    target.pinned.version().snapshot_id,
+                    matches!(mode, dml::staged::Mode::Preview(_)),
+                ))
+            }
             _ => None,
         };
         raw.preview = matches!(mode, dml::staged::Mode::Preview(_));

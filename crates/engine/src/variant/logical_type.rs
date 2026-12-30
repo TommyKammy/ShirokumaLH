@@ -836,7 +836,8 @@ impl<'a> ScopeCastPass<'a> {
                 let ty = match &value.value {
                     ast::Value::Null => "NULL",
                     ast::Value::Boolean(_) => "BOOLEAN",
-                    ast::Value::Number(..) => "BIGINT",
+                    ast::Value::Number(n, _) if n.parse::<i64>().is_ok() => "BIGINT",
+                    ast::Value::Number(..) => "UNKNOWN",
                     ast::Value::SingleQuotedString(_)
                     | ast::Value::DollarQuotedString(_)
                     | ast::Value::TripleSingleQuotedString(_)
@@ -1044,8 +1045,31 @@ impl<'a> ScopeCastPass<'a> {
                     {
                         return (self.expr_type(first).0, true);
                     }
-                    if matches!(name.as_str(), "COALESCE" | "IFNULL" | "NVL")
+                    if name.as_str() == "DATE_TRUNC"
                         && let FunctionArguments::List(list) = &f.args
+                        && list.args.len() == 2
+                        && let Some(value) = unnamed_function_arg(&list.args[1])
+                    {
+                        let ty = self.expr_type(value).0;
+                        return (
+                            if temporal_type_of(&ty).is_some() {
+                                ty
+                            } else {
+                                "UNKNOWN".into()
+                            },
+                            true,
+                        );
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "COALESCE"
+                            | "IFNULL"
+                            | "NVL"
+                            | "GREATEST"
+                            | "LEAST"
+                            | "GREATEST_IGNORE_NULLS"
+                            | "LEAST_IGNORE_NULLS"
+                    ) && let FunctionArguments::List(list) = &f.args
                     {
                         let mut types = Vec::with_capacity(list.args.len());
                         for arg in &list.args {

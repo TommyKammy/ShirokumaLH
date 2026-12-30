@@ -63,12 +63,27 @@ class DuckDBAdapter(BaseAdapter):
             return AdapterResponse(_message="LH OK", query_id=cursor.query_id, rows_affected=affected), data
 
 
-if __name__ == "__main__":
-    Plugin.adapter = DuckDBAdapter
-    result = dbtRunner().invoke(sys.argv[1:])
+def invoke(args):
+    result = dbtRunner().invoke(args)
     if result.exception:
         raise result.exception
-    if "--target-path" in sys.argv:
+    if "--target-path" in args:
         from trace_model import record
-        record(sys.argv[sys.argv.index("--target-path") + 1])
-    sys.exit(0 if result.success else 1)
+        record(args[args.index("--target-path") + 1])
+    if not result.success:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    Plugin.adapter = DuckDBAdapter
+    if sys.argv[1:] == ["--history-worker"]:
+        import json
+
+        # One local project and session. Each request still parses its own
+        # vars, creates fresh artifacts and executes the actual dbt model.
+        print("LH_HISTORY_READY", flush=True)
+        for request in sys.stdin:
+            invoke(json.loads(request))
+            print("LH_HISTORY_COMPLETE", flush=True)
+    else:
+        invoke(sys.argv[1:])

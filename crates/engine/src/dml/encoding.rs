@@ -113,6 +113,33 @@ fn high_cardinality_sample_preserves_values() {
     let group = reader.metadata().row_group(0);
     assert!(group.column(0).dictionary_page_offset().is_some());
     assert!(group.column(2).dictionary_page_offset().is_none());
+    assert!(group.column(2).compressed_size() < 4096);
+    let decoded = reader
+        .with_batch_size(data.num_rows())
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.columns(), data.columns());
+}
+
+#[test]
+fn clustered_sample_does_not_assume_the_tail_is_sorted() {
+    let base = batch(4096);
+    let mut columns = base.columns().to_vec();
+    columns[2] = Arc::new(Int64Array::from_iter_values((0..4096).map(|i| match i {
+        1024 => i64::MAX,
+        1025 => i64::MIN,
+        _ => i,
+    })));
+    let data = RecordBatch::try_new(base.schema(), columns).unwrap();
+    let props = sampled_properties(
+        parquet_properties(&schema(), Some(2)),
+        std::slice::from_ref(&data),
+    );
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(encode(&data, props))).unwrap();
     let decoded = reader
         .with_batch_size(data.num_rows())
         .build()

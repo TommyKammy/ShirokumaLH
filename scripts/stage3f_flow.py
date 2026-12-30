@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def dbt_runner(port, token, directory, *, events=False):
+def dbt_runner(port, token, directory, *, events=False, history_stack=None):
     root = Path(__file__).resolve().parents[1]
     project = root / "clients/dbt"
     dest = Path(directory).resolve()
@@ -25,8 +25,10 @@ def dbt_runner(port, token, directory, *, events=False):
         DBT_SEND_ANONYMOUS_USAGE_STATS="false",
     )
     timings = {}
+    worker = None
 
     def invoke(name, command, low, high, *, op=None, interrupt=None, stage="monthly", files=False, history_only=False):
+        nonlocal worker
         started = time.perf_counter()
         folder = dest / name
         args = [
@@ -74,9 +76,33 @@ def dbt_runner(port, token, directory, *, events=False):
                 assert status == -signal.SIGKILL
             timings[name] = round(time.perf_counter() - started, 3)
             return
-        subprocess.run(args, cwd=project / "mart", env=child, check=True)
+        if history_stack is not None and history_only and command == "run" and not op:
+            if worker is None:
+                worker = history_stack.enter_context(subprocess.Popen(
+                    [*args[:2], "--history-worker"], cwd=project / "mart", env=child,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                ))
+                for line in worker.stdout:
+                    if line.strip() == "LH_HISTORY_READY":
+                        break
+                    print(line, end="")
+                else:
+                    raise RuntimeError("dbt worker not ready")
+                timings["worker_startup"] = round(time.perf_counter() - started, 3)
+                started = time.perf_counter()
+            print(json.dumps(args[2:]), file=worker.stdin, flush=True)
+            for line in worker.stdout:
+                if line.strip() == "LH_HISTORY_COMPLETE":
+                    break
+                print(line, end="")
+            else:
+                raise RuntimeError("dbt history worker exited before acknowledgement")
+        else:
+            subprocess.run(args, cwd=project / "mart", env=child, check=True)
         result = json.loads((folder / "run_results.json").read_text())
         timings[name] = round(time.perf_counter() - started, 3)
+        if history_only and history_stack is not None:
+            timings[name + "_model"] = result["results"][0]["execution_time"]
         expected = {
             "seed": ["category_map"],
             "run": (["customer_history"] if events else []) + ["delta_months", "monthly"],

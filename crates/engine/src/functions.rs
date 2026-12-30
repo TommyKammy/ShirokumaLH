@@ -2755,7 +2755,10 @@ pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) 
         datafusion::functions::datetime::date_part(),
         datafusion::functions::datetime::date_trunc(),
     ] {
-        ctx.register_udf(crate::numeric::OffsetAware::wrap(udf));
+        if matches!(udf.name(), "greatest" | "least") {
+            ctx.register_udf(crate::numeric::OffsetAware::wrap(udf.clone(), true));
+        }
+        ctx.register_udf(crate::numeric::OffsetAware::wrap(udf, false));
     }
     ctx.register_udf(datafusion::logical_expr::create_udf(
         "__lh_substr_re",
