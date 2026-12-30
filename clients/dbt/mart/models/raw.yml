@@ -4,3 +4,4 @@ sources:
     tables:
       - name: mart_sales
       - name: changed_groups
+      - name: sale_events
