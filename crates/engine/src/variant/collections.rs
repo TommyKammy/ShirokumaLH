@@ -40,11 +40,11 @@ fn build(name: &str, cells: &[Option<&str>]) -> DFResult<Option<Json>> {
         {
             let mut entries = Vec::new();
             let mut keys = HashSet::new();
-            for kv in cells.chunks_exact(2) {
-                let Some(k) = kv[0] else {
+            for &[key, raw] in cells.as_chunks::<2>().0 {
+                let Some(k) = key else {
                     continue;
                 };
-                let value = match kv[1] {
+                let value = match raw {
                     Some(s) => decode(s)?,
                     None if name == "__lh_object_construct" => continue,
                     None => Json::Null,
