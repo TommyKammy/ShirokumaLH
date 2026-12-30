@@ -316,12 +316,19 @@ await run("INSERT INTO SRC VALUES (13,'new',13)");
 assert.deepEqual(await admin("SELECT ID, V FROM SA ORDER BY ID"), [[13, "new"]]);
 await admin("DROP STREAM SA");
 
-// Only INSERT consuming a stream is supported; views/policies/CTAS cannot reference streams.
-await run("INSERT INTO SRC VALUES (14,'merge',14)");
-await assert.rejects(
-  admin("MERGE INTO DST USING S ON DST.ID = S.ID WHEN MATCHED THEN DELETE"),
-  /FEATURE_NOT_SUPPORTED/,
+// MERGE consumes only its input Stream. Views and CTAS remain unsupported.
+await run(
+  "CREATE TABLE MERGE_DST (ID BIGINT)",
+  "INSERT INTO MERGE_DST VALUES (14),(15)",
+  "CREATE STREAM MERGE_INPUT ON TABLE SRC",
+  "INSERT INTO SRC VALUES (14,'merge',14)",
 );
+const consumeMerge = operation();
+const mergeSql = "MERGE INTO MERGE_DST USING MERGE_INPUT ON MERGE_DST.ID = MERGE_INPUT.ID WHEN MATCHED THEN DELETE";
+await admin(mergeSql, consumeMerge);
+assert.deepEqual(await admin("SELECT ID FROM MERGE_DST"), [[15]]);
+assert.deepEqual(await admin("SELECT ID FROM MERGE_INPUT"), []);
+await run("DROP STREAM MERGE_INPUT", "DROP TABLE MERGE_DST");
 await assert.rejects(
   admin("CREATE VIEW STREAM_VIEW AS SELECT * FROM S"),
   /FEATURE_NOT_SUPPORTED|OBJECT_NOT_FOUND/,
