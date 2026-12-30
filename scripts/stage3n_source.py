@@ -3,8 +3,8 @@
 import hashlib
 import sys
 from pathlib import Path
-from urllib.request import urlopen
 from tempfile import NamedTemporaryFile
+from urllib.request import urlopen
 
 
 def inputs(root, fetch=False):

@@ -1,56 +1,16 @@
 """Compare two Stream MERGEs against the same source snapshots on isolated Native."""
 
-import http.client
 import json
 import os
 import sys
-import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import monthly
 import shirokumalh as lh
 from run import DuckDBAdapter, Plugin, dbtRunner
 from stage3f_restart import admin_token
-from stage3j_scan import monitor
+from stage3j_scan import measure
 from stage3l_mart import MACRO, MODEL
-
-
-@contextmanager
-def measure(work, pid, label):
-    log = work / "io"
-
-    def boundary():
-        port = int((work / "io.port").read_text().split(":")[-1])
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        try:
-            conn.request("GET", "/__lh_meter_boundary")
-            assert conn.getresponse().status == 204
-            return log.stat().st_size
-        finally:
-            conn.close()
-
-    offset = boundary()
-    with monitor(pid) as rss:
-        t = time.perf_counter()
-        yield
-        elapsed = time.perf_counter() - t
-    end = boundary()
-    counts = {"data": [0, 0], "metadata": [0, 0]}
-    with log.open("rb") as f:
-        f.seek(offset)
-        for line in f.read(end - offset).decode().splitlines():
-            kind, size, _ = line.split()
-            counts[kind][0] += 1
-            counts[kind][1] += int(size)
-    print(
-        "PROFILE",
-        label,
-        round(elapsed, 4),
-        [round(x / 1024, 1) for x in (rss[0], max(rss), max(rss) - rss[0])],
-        counts,
-        flush=True,
-    )
 
 
 def run(port, pid, work, n):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import shirokumalh as lh
 from stage3f_restart import admin_token
-from stage3m_profile import measure
+from stage3j_scan import measure
 
 
 def run(port, pid, work):
