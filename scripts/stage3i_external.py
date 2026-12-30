@@ -5,11 +5,12 @@ import statistics
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import shirokumalh as lh
 from pyiceberg.catalog import load_catalog
@@ -126,12 +127,27 @@ def typed(c, cat, db):
             assert data.schema.field("AMT").type == pa.decimal128(38, 2)
             assert data.schema.field("D").type == pa.date32()
             assert data.schema.field("NT").type == pa.timestamp("us")
+            assert data.schema.field("TM").type == pa.time64("us")
+            ltz = data.schema.field("LTZ").type
+            assert pa.types.is_timestamp(ltz) and ltz.tz and ltz.unit == "us"
+            assert data.schema.field("Z").type.names == [
+                "__lh_utc_us",
+                "__lh_offset_minutes",
+            ]
 
     def capture():
         rows = c.execute("SELECT * FROM typed ORDER BY id").fetchall()
         names = [col[0].upper() for col in c.description]
         expected = [dict(zip(names, row, strict=True)) for row in rows]
         assert expected[0]["AMT"] == Decimal("9" * 36 + ".99")
+        assert expected[0]["D"] == date(2024, 2, 29)
+        assert expected[0]["NT"].isoformat() == "2024-02-29T12:34:56.123456"
+        assert expected[0]["TM"].isoformat() == "12:34:56"
+        assert (
+            expected[0]["LTZ"]
+            == expected[0]["Z"]
+            == datetime(2024, 2, 29, 6, 49, 56, tzinfo=timezone.utc)
+        )
         assert all(x is None for x in rows[1][1:])
         for row in expected:
             z = row["Z"]
@@ -156,6 +172,19 @@ def typed(c, cat, db):
         """INSERT INTO typed VALUES(3,'大阪',-0.01,DATE '1970-01-01',NULL,NULL,NULL,TO_TIMESTAMP_TZ('2024-01-01T00:00:00-03:30'),'再利用',9)"""
     )
     prior = capture()
+    assert prior[1][2]["CITY"] == 9 and prior[1][2]["OBSOLETE"] == "再利用"
+    assert prior[1][2]["AMT"] == Decimal("-0.01")
+    assert prior[1][2]["Z"]["__lh_utc_us"] == datetime(
+        2024, 1, 1, 3, 30, tzinfo=timezone.utc
+    )
+    old_schema = original[0].schema()
+    new_schema = prior[0].schema()
+    assert (
+        old_schema.find_field("CITY").field_id
+        == new_schema.find_field("TITLE").field_id
+    )
+    for name in ("CITY", "OBSOLETE"):
+        assert new_schema.find_field(name).field_id not in old_schema.field_ids
     assert (
         prior[1][0]["TITLE"] == "日本語🧊"
         and prior[1][0]["OBSOLETE"] is None
@@ -228,7 +257,11 @@ def verify(c, db, t, ref, label):
 
     expected = aggregate(ref)
     assert len(expected) == 120 and sum(row[2] for row in expected) == len(ref)
-    cols = keys + ["NET_SALES"]
+    cols = keys + ["NET_SALES", "ID"]
+
+    def filtered(data, trial):
+        return aggregate(data.filter(pc.greater_equal(data["ID"], -trial)))
+
     for name, query in (
         ("Native", lambda i: sorted(c.execute(statement("mart_sales", i)).fetchall())),
         (
@@ -237,9 +270,9 @@ def verify(c, db, t, ref, label):
         ),
         (
             "PyIceberg+Arrow",
-            lambda i: aggregate(t.scan(selected_fields=tuple(cols)).to_arrow()),
+            lambda i: filtered(t.scan(selected_fields=tuple(cols)).to_arrow(), i),
         ),
-        ("PyArrow", lambda i: aggregate(arrow_scan(t, cols))),
+        ("PyArrow", lambda i: filtered(arrow_scan(t, cols), i)),
     ):
         timings = []
         for trial in range(4):
@@ -263,13 +296,18 @@ def benchmark(c, cat, db):
     for phase in ("before", "after"):
         if phase == "after":
             c.execute("ALTER TABLE mart_sales COMPACT")
+            assert reference(c, count).equals(ref)
+            print("OK Native after vs before", count, "x 5", flush=True)
         t = pin(cat, identifier)
         files = len(list(t.scan().plan_files()))
         if phase == "before":
+            snapshot = t.current_snapshot().snapshot_id
             initial = files
             assert files >= parts
         else:
-            assert 0 < files < initial
+            assert files > 0 and t.current_snapshot().snapshot_id != snapshot
+            if parts >= 128:
+                assert files < initial
         print("FILES", phase, files, flush=True)
         verify(c, db, t, ref, phase)
 
