@@ -327,6 +327,18 @@ if [[ "${1:-}" == --3k-json ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --3m-distributed && "${LH_FINAL_RUN:-}" == 1 ]]; then
+  LH_FINAL_PHASE=start PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
+  kill -KILL "${pids[1]}" "${pids[0]}"
+  wait "${pids[1]}" 2>/dev/null || true
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=()
+  start engine "$engine" run_engine
+  start edge "$edge" run_edge
+  LH_FINAL_PHASE=resume PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_final.py "$edge" "$work"
+  exit 0
+fi
 if [[ "${1:-}" == --3m-distributed ]]; then
   PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
   exit 0

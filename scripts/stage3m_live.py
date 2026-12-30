@@ -21,32 +21,69 @@ def run(port, n):
     origin = f"http://localhost:{port}"
     with lh.connect(origin, token=token) as admin:
         c = admin.cursor()
-        for sql in (
-            "CREATE WAREHOUSE WH",
-            "USE WAREHOUSE WH",
-            "CREATE DATABASE GD",
-            "CREATE SCHEMA GD.S",
-            "USE SCHEMA GD.S",
-            "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
-            "CREATE TABLE orders(id BIGINT NOT NULL,category VARCHAR,cents BIGINT)",
-            "CREATE TABLE refunds(category VARCHAR,cents BIGINT)",
-            "INSERT INTO refunds VALUES('0',10),('1',10)",
-        ):
-            c.execute(sql)
-        for b in range(n // 1000000):
-            c.execute(f"""INSERT INTO orders WITH d AS (SELECT * FROM (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) t(x)),
-            ids AS (SELECT a.x+10*b.x+100*c.x+1000*d1.x+10000*e.x+100000*f.x AS i
-            FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d d1 CROSS JOIN d e CROSS JOIN d f)
-            SELECT i+{b * 1000000},CAST(i%2 AS VARCHAR),100 FROM ids""")
-            if b % 10 == 0:
-                print("LOADED", b + 1, flush=True)
-        for sql in (
-            PARENT.format(target="GROSS", source="ORDERS"),
-            PARENT.format(target="RETURNS_DT", source="REFUNDS"),
-            JOIN,
-        ):
-            c.execute(sql.replace("1 MINUTE", "1440 MINUTES"))
+        phase = os.getenv("LH_FINAL_PHASE")
+        if phase != "resume":
+            for sql in (
+                "CREATE WAREHOUSE WH",
+                "USE WAREHOUSE WH",
+                "CREATE DATABASE GD",
+                "CREATE SCHEMA GD.S",
+                "USE SCHEMA GD.S",
+                "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
+                "CREATE TABLE orders(id BIGINT NOT NULL,category VARCHAR,cents BIGINT)",
+                "CREATE TABLE refunds(category VARCHAR,cents BIGINT)",
+                "INSERT INTO refunds VALUES('0',10),('1',10)",
+            ):
+                c.execute(sql)
+            for b in range(n // 1000000):
+                c.execute(f"""INSERT INTO orders WITH d AS (SELECT * FROM (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) t(x)),
+                ids AS (SELECT a.x+10*b.x+100*c.x+1000*d1.x+10000*e.x+100000*f.x AS i
+                FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d d1 CROSS JOIN d e CROSS JOIN d f)
+                SELECT i+{b * 1000000},CAST(i%2 AS VARCHAR),100 FROM ids""")
+                if b % 10 == 0:
+                    print("LOADED", b + 1, flush=True)
+            for sql in (
+                PARENT.format(target="GROSS", source="ORDERS"),
+                PARENT.format(target="RETURNS_DT", source="REFUNDS"),
+                JOIN,
+            ):
+                c.execute(sql.replace("1 MINUTE", "1440 MINUTES"))
+        else:
+            for sql in (
+                "USE WAREHOUSE WH",
+                "USE SCHEMA GD.S",
+                "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
+            ):
+                c.execute(sql)
         base = n * 50 - 10
+        if phase:
+            query = "SELECT category,net FROM mart_sales ORDER BY category"
+            gross = "SELECT category,net FROM gross ORDER BY category"
+
+            def pair(amount):
+                return [("0", amount), ("1", amount)]
+
+            if phase == "start":
+                wait(c, query, pair(base))
+                c.execute("ALTER TASK GD.S.LH_DT_MART_SALES SUSPEND")
+                assert (
+                    c.execute(
+                        "UPDATE orders SET cents=cents+1 WHERE id BETWEEN 999950 AND 1000049"
+                    ).fetchone()[0]
+                    == 100
+                )
+                c.execute("ALTER DYNAMIC TABLE GD.S.GROSS REFRESH")
+                wait(c, gross, pair(base + 60))
+                assert c.execute(query).fetchall() == pair(base)
+                print("PARENT COMMITTED", n, flush=True)
+                return
+            assert c.execute(query).fetchall() == pair(base)
+            assert c.execute(gross).fetchall() == pair(base + 60)
+            c.execute("ALTER TASK GD.S.LH_DT_MART_SALES RESUME")
+            c.execute("ALTER DYNAMIC TABLE GD.S.MART_SALES REFRESH")
+            base += 50
+            wait(c, query, pair(base))
+            print("RECOVERED", n, flush=True)
         starts = list(range(500000, n, max(1000000, n // 4)))
         delta = 50 * len(starts)
 
