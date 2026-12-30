@@ -72,7 +72,7 @@ def dbt_runner(port, token, directory, *, events=False):
         timings[name] = round(time.perf_counter() - started, 3)
         expected = {
             "seed": ["category_map"],
-            "run": ["delta_months", "monthly"],
+            "run": (["customer_history"] if events else []) + ["delta_months", "monthly"],
             "test": ["keys", "reconcile"],
         }[command]
         if sorted(r["unique_id"].split(".")[-1] for r in result["results"]) != expected:

@@ -40,6 +40,23 @@ def run(port, token, cur, db, wh, local_api, directory):
     cur.execute("""CREATE TABLE sale_events (event_id BIGINT, seq BIGINT,
         sold_month DATE, category VARCHAR, kind VARCHAR, amount NUMBER(12,2))""")
 
+    cur.execute("""CREATE TABLE customer_changes (customer_id BIGINT, seq BIGINT,
+        valid_from DATE, segment VARCHAR)""")
+    cur.execute("""INSERT INTO customer_changes VALUES
+        (1,1,DATE '2023-01-01','basic'), (1,1,DATE '2025-01-01','gold'),
+        (2,1,DATE '2023-01-01','basic'), (2,1,DATE '2024-01-01','basic'),
+        (1,2,DATE '2024-02-01','silver'), (1,3,DATE '2024-02-01','plus')""")
+
+    def history(mid=None):
+        start, split, end = date(2023,1,1), date(2024,2,1), date(2025,1,1)
+        expected = [(1, "basic", start, split if mid else end)]
+        if mid:
+            expected.append((1, mid, split, end))
+        expected.extend([(1, "gold", end, None), (2, "basic", start, None)])
+        rows = cur.execute("SELECT customer_id,segment,valid_from,valid_to FROM customer_history ORDER BY customer_id,valid_from").fetchall()
+        assert rows == expected, rows
+        return rows
+
     def verify(expected):
         rows = cur.execute("SELECT sold_month, category, code, lines, net_sales FROM monthly").fetchall()
         wanted = sorted((m, c, CATEGORIES.index(c)+1, n, v) for (m,c),(n,v) in expected[0].items())
@@ -49,12 +66,14 @@ def run(port, token, cur, db, wh, local_api, directory):
     invoke("seed", "seed", 0, 1)
     invoke("initial", "run", 0, 1)
     verify(old)
+    history()
     cur.execute("""INSERT INTO sale_events VALUES
         (11,2,DATE '2025-12-01','Home','RETURN',0.10),
         (12,2,DATE '2024-02-01','Food','CANCEL',0.02),
         (13,2,DATE '2024-01-01','Books','SALE',3.45),
         (11,3,DATE '2025-12-01','Home','RETURN',0.10)""")
     invoke("delta", "run", 1, 2)
+    history("silver")
     incremental = verify(new)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (3,)
     invoke("retry", "run", 1, 2)
@@ -62,9 +81,16 @@ def run(port, token, cur, db, wh, local_api, directory):
     invoke("duplicate", "run", 2, 3)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (0,)
     verify(new)
+    scd = history("plus")
+    matches = cur.execute("""SELECT e.event_id, h.segment FROM sale_events e JOIN customer_history h
+        ON h.customer_id=1 AND e.sold_month>=h.valid_from
+        AND (h.valid_to IS NULL OR e.sold_month<h.valid_to)
+        WHERE e.seq=2 ORDER BY e.event_id""").fetchall()
+    assert matches == [(11,"gold"), (12,"plus"), (13,"basic")], matches
     invoke("quality", "test", 0, 3)
-    for name in ("monthly", "delta_months"):
+    for name in ("monthly", "delta_months", "customer_history"):
         cur.execute(f"DROP TABLE {name}")
     invoke("clean", "run", 0, 3)
+    assert scd == history("plus")
     assert incremental == verify(new)
     print("OK exact rebuild", count, len(incremental), json.dumps(timings), flush=True)

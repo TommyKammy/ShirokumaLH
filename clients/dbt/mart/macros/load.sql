@@ -21,6 +21,8 @@
       {% else %}
         {{ sql }}
       {% endif %}
+    {% elif this.identifier == 'customer_history' %}
+      insert overwrite into customer_history {{ sql }}
     {% elif this.identifier == 'delta_months' %}
       insert overwrite into delta_months {{ sql }}
     {% else %}
