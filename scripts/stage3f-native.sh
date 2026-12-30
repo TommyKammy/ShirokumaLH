@@ -7,11 +7,13 @@ pids=()
 project=""
 proxy=""
 worker=""
+observer=""
 bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM
+  if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; fi
   if [[ -n "$worker" ]]; then kill "$worker" 2>/dev/null || true; fi
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
@@ -141,6 +143,11 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3n-visible ]]; then
+  export LH_N3_OBSERVE="$work"
+  n3=visible
+  set -- --3m-visible "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3m-visible ]]; then
   [[ -n "$project" ]] || exit 2
   export LH_EXTERNAL_MARKER=1
@@ -148,7 +155,7 @@ if [[ "${1:-}" == --3m-visible ]]; then
   external_probe() (
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$external_catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
-    python3 -B scripts/stage3m_visible.py "$work/pins" "$1"
+    "${LH_EXTERNAL_PYTHON:-python3}" -B scripts/stage3m_visible.py "$work/pins" "$1"
   )
   set -- --3l-publish "${2:?before or after}"
 fi
@@ -500,10 +507,19 @@ if [[ "${1:-}" == --merge-crash ]]; then
     fi
     exec python3 -B "$probe_script" "$edge" "$1" "$work/op"
   }
+  if [[ "$n3" == visible ]]; then
+    PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?}" -B scripts/stage3n_observe.py "$edge" "$work" &
+    observer=$!
+  fi
   probe start &
   worker=$!
   for _ in {1..6000}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
-  [[ -f "$work/arm.lost" ]] || exit 1
+  if [[ ! -f "$work/arm.lost" ]]; then
+    echo "Fault point not reached" >&2
+    tail -10 "$work/engine.log" >&2
+    exit 1
+  fi
+  echo "Catalog fault reached: $2"
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
   pids=("${pids[1]}")
@@ -522,11 +538,25 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${external_catalog:-}" ]]; then
     version=0
     if [[ "$LH_EDGE_PAIR" == after ]]; then version=1; fi
+    if [[ "$n3" == visible ]]; then touch "$work/down"; fi
     external_probe "$version"
+    if [[ "$n3" == visible ]]; then
+      for _ in {1..200}; do
+        [[ -f "$work/python.failed" && -f "$work/bi.failed" ]] && break
+        kill -0 "$observer" || exit 1
+        sleep .1
+      done
+      [[ -f "$work/python.failed" && -f "$work/bi.failed" ]] || exit 1
+    fi
   fi
   start engine "$engine" run_engine
   start edge "$edge" run_edge
   (probe retry)
+  if [[ "$n3" == visible ]]; then
+    touch "$work/finished"
+    wait "$observer"
+    observer=""
+  fi
   if [[ -n "${external_catalog:-}" ]]; then external_probe 9; fi
   exit 0
 fi
