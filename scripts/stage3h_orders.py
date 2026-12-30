@@ -82,7 +82,7 @@ def allocate(orders, events, opening):
     )
 
 
-def publish(cur, orders, events, opening, version):
+def publish(cur, orders, events, opening, version, *, after_commit=None):
     """Keep all four domains behind a single Iceberg snapshot."""
     orders, events = list(orders), list(events)
     rows, stock, seen = allocate(orders, events, opening)
@@ -160,6 +160,8 @@ def publish(cur, orders, events, opening, version):
     cur.execute(
         "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release"
     )
+    if after_commit:
+        after_commit()
 
 
 def setup_release(cur):

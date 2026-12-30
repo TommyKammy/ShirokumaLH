@@ -2,10 +2,14 @@
 
 import json
 import os
+import signal
+import subprocess
+import sys
 import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 from stage3f_dashboard import reference
 from stage3f_flow import dbt_runner
@@ -81,15 +85,51 @@ def run(port, token, cur, db, wh, local_api, directory):
     invoke("initial", "run", 0, 1)
     verify(old)
     history()
+    # The Home and Food lines share an order. Their adjustments correspond
+    # to physical base facts 23 and 1. The late Books sale is a separate order.
+    from stage3f_publish import operation
+    from stage3h_orders import allocate, publish, setup_release
+
+    setup_release(cur)
+    orders = [
+        (101, 1, 23, date(2025, 12, 1), 3, 24),
+        (101, 1, 1, date(2024, 2, 1), 2, 2),
+    ]
+    opening = {23: 10, 1: 10, 5: 10}
+    refunds = [(11, 101, 23, "RETURN", 1, 10), (12, 101, 1, "CANCEL", 2, 2)]
+    publish(cur, orders, [], opening, 1)
+
+    def published():
+        return cur.execute(
+            "SELECT batch,sku,remaining,net,refund FROM commerce_release WHERE kind='ORDER' ORDER BY sku"
+        ).fetchall()
+
+    original = [(1, 1, 2, 2, 0), (1, 23, 3, 24, 0)]
+    assert published() == original
     # Base facts stay immutable. Consume appended event files once into a
     # durable buffer; retries never need to rewind the Iceberg stream.
     cur.execute("CREATE TABLE base_months AS SELECT * FROM monthly")
     cur.execute("CREATE TABLE event_files AS SELECT * FROM sale_events")
     cur.execute("CREATE STREAM event_delta ON TABLE sale_events")
-    cur.execute("""INSERT INTO sale_events VALUES
-        (11,1,2,DATE '2025-12-01','Home','RETURN',0.10),
-        (12,1,2,DATE '2024-02-01','Food','CANCEL',0.02),
-        (13,2,2,DATE '2024-01-01','Books','SALE',3.45)""")
+    late = (102, 2, 5, date(2024, 1, 1), 1, 345)
+    orders.append(late)
+    # Derive the dbt inputs from the same accepted order lines as the release.
+    refunds.append(refunds[0])
+    _, _, accepted = allocate(orders, refunds, opening)
+    assert set(accepted) == {11, 12}
+    lines = {(oid, sku): (customer, sold) for oid, customer, sku, sold, _, _ in orders}
+    events = []
+    for eid, oid, sku, kind, _, amount in [
+        (eid, *payload) for eid, payload in accepted.items()
+    ] + [(13, late[0], late[2], "SALE", late[4], late[5])]:
+        customer, sold = lines[oid, sku]
+        events.append(
+            (eid, customer, 2, sold, CATEGORIES[sku % 5], kind, Decimal(amount) / 100)
+        )
+    cur.execute(
+        "INSERT INTO sale_events VALUES " + ",".join(["(?,?,?,?,?,?,?)"] * len(events)),
+        tuple(x for event in events for x in event),
+    )
     invoke("preflight", "test", 0, 3)
 
     def drain(expected):
@@ -129,10 +169,59 @@ def run(port, token, cur, db, wh, local_api, directory):
             barrier=dest,
         ) as observed,
     ):
-        invoke("delta", "run", 1, 2, files=True)
+        # SIGKILL the local dbt worker after the delta acknowledgement.
+        # The base and previously published release must remain readable.
+        op = operation()
+        invoke(
+            "interrupted",
+            "run",
+            1,
+            2,
+            files=True,
+            op=op,
+            stage="delta",
+            interrupt=lambda: None,
+        )
+        verify(old)
+        assert cur.execute(
+            "SELECT COUNT(*),COUNT(DISTINCT event_id) FROM event_files"
+        ).fetchone() == (3, 3)
+        assert published() == original
+        invoke("delta", "run", 1, 2, files=True, op=op)
         observed()
-    history("silver")
-    incremental = verify(new)
+        history("silver")
+        incremental = verify(new)
+        # Separate publisher dies after the server commits but before the
+        # caller receives a success response. Do not pass credentials in argv.
+        worker = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("stage3h_crash.py"))],
+            input=json.dumps(
+                [port, token, orders, refunds, list(opening.items())], default=str
+            ),
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        assert worker.returncode == -signal.SIGKILL, worker.returncode
+        assert {r[0] for r in published()} == {2}
+        snapshots = "SELECT COUNT(*) FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('COMMERCE_RELEASE'))"
+        count_before = cur.execute(snapshots).fetchone()
+        publish(cur, orders, refunds + [refunds[0]], opening, 2)
+        assert cur.execute(snapshots).fetchone() == count_before
+        print(
+            "OK publisher stopped after commit and replayed without new snapshot",
+            flush=True,
+        )
+    final = published()
+    assert final == [(2, 1, 0, 0, 2), (2, 5, 1, 345, 0), (2, 23, 2, 14, 10)], final
+    assert cur.execute(
+        "SELECT sku,remaining FROM commerce_release WHERE kind='STOCK' ORDER BY sku"
+    ).fetchall() == [(1, 10), (5, 9), (23, 8)]
+    delta_cents = sum(r[3] for r in final) - sum(r[3] for r in original)
+    assert (
+        sum(r[4] for r in incremental) - sum(a for _, a in old[0].values())
+        == Decimal(delta_cents) / 100
+    )
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (3,)
     buffered = cur.execute("SELECT * FROM event_files ORDER BY event_id").fetchall()
     drain(3)
