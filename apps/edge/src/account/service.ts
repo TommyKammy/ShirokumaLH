@@ -889,6 +889,7 @@ export class AccountService {
     let prepared: {
       warehouse: string;
       body: string;
+      parents_pending?: boolean;
       when: null | {
         stream_id: string;
         consumed_snapshot: string | null;
@@ -903,7 +904,7 @@ export class AccountService {
       if (e instanceof CoreFailure) this.failTask(hex, e.code);
       return;
     }
-    if (recovery.kind === "none" && prepared.when !== null && !prepared.when.has_data) {
+    if (recovery.kind === "none" && (prepared.parents_pending || (prepared.when !== null && !prepared.when.has_data))) {
       this.taskStep(hex, { stage: "skip" });
       return;
     }
