@@ -309,7 +309,9 @@ def main(port, bi, million, dashboard, ten_million, contention, layout, batch_ro
                     cur.execute(f"CREATE SCHEMA {db}.S")
                     cur.execute(f"USE SCHEMA {db}.S")
                     if flow:
-                        if os.environ.get("LH_EVENT_FLOW") == "1":
+                        if os.environ.get("LH_EVENT_FLOW") == "scale":
+                            from stage3h_scale import run as run_flow
+                        elif os.environ.get("LH_EVENT_FLOW") == "1":
                             from stage3h import run as run_flow
                         else:
                             from stage3f_flow import run_flow
