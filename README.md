@@ -12,7 +12,21 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 **導入前に** [データ保持・削除と個人 PAT の制約](docs/ops/stage3e-data-and-pat.md)を確認してください。初回の評価は合成データに限ります。個人データの完全消去保証と、個人に依存しないアプリの常時連携は初回サポート対象外です。
 
-## Cloudflare へ導入する（標準経路）
+## ローカルQuickstart（段階4-01）
+
+初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
+
+```sh
+make demo
+make demo-test
+# 任意で公開データを取得
+make demo-tlc
+make demo-clean
+```
+
+[段階4の開発計画](docs/plans/stage-4.md) · [互換範囲と残る差](docs/measurements/stage-3f-gap-refresh.md) · [3Nのローカル検証結果](docs/measurements/stage-3n-07.md)
+
+## Cloudflare 構成（3E実環境検証は凍結中）
 
 [![Deploy to Cloudflare](deploy/cloudflare/deploy-button.svg)](https://deploy.workers.cloudflare.com/?url=https://github.com/TommyKammy/ShirokumaLH/tree/main/deploy/cloudflare/template)
 
@@ -20,7 +34,7 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 同じガイド HTML は [public/index.html](deploy/cloudflare/template/public/index.html) をローカルで直接開いて確認できます（秘密入力・外部スクリプト・外部 CSS・外部フォント・画像読み込みなし）。ガイド Worker の配備・リクエスト・転送にも Cloudflare アカウントの利用枠や料金がかかる場合があるため、[費用のガード](docs/ops/cloudflare-cost-guard.md)を確認し、不要になったガイド Worker は撤去してください。
 
-**前提設定**: リポジトリ origin の公開（**origin の公開状態は未確認**。非公開の間はボタンやガイド内のソースリンクを利用できず、外部環境でのボタン操作・デプロイ完了も未検証）、専用 D1 `<prefix>-auth` と結果用 R2 `<prefix>-results`、専用 Basin Catalog とデータバケット、21列の監査ストリーム、OIDC クライアントとコールバック、秘密を含まない `site.json`（`prefix`・`origin`・`issuer`・`clientId`・`adminSubject`・`databaseId`・`streamId`・`auditNamespace`）、0600 の Warehouse/Edge 秘密ファイル、使う場合のステージ設定が必要です。詳細は [Deploy テンプレート案内](deploy/cloudflare/template/README.md) に記載しています。今回のローカル検証では実デプロイを行わず、架空の配布 URL や実在しないデモ環境は使いません。
+**前提設定**: リポジトリ origin の公開（外部環境でのボタン操作・デプロイ完了は未検証）、専用 D1 `<prefix>-auth` と結果用 R2 `<prefix>-results`、専用 Basin Catalog とデータバケット、21列の監査ストリーム、OIDC クライアントとコールバック、秘密を含まない `site.json`（`prefix`・`origin`・`issuer`・`clientId`・`adminSubject`・`databaseId`・`streamId`・`auditNamespace`）、0600 の Warehouse/Edge 秘密ファイル、使う場合のステージ設定が必要です。詳細は [Deploy テンプレート案内](deploy/cloudflare/template/README.md) に記載しています。今回のローカル検証では実デプロイを行わず、架空の配布 URL や実在しないデモ環境は使いません。
 
 ボタンでガイドを開いた後、または手元から導入する場合は、既存の [Cloudflare 配布手順](deploy/cloudflare/README.md) とガイド付き CLI を使います。ガイド付き CLI の既定は**ローカル dry-run**で、外部通信もサービス変更も行いません。
 
