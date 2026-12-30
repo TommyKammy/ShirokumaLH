@@ -50,6 +50,12 @@ fn compact_group(a: &Aggregate) -> Option<LogicalPlan> {
     if !(1..=i32::MAX as u64 + 1).contains(&divisor.unsigned_abs()) {
         return None;
     }
+    // Narrow keys can change hash partitioning and the spill schedule.
+    // Keep the original plan when two signed domains at an estimated
+    // 128 bytes per group would exceed the configured pool.
+    if divisor.unsigned_abs() > (crate::runtime::group_budget() / 256) as u64 {
+        return None;
+    }
     let key = cast(e.clone(), DataType::Int32).alias("__lh_compact_key");
     let inner = Aggregate::try_new(a.input.clone(), vec![key], a.aggr_expr.clone()).ok()?;
     if inner.schema.fields().len() != a.schema.fields().len() {
@@ -350,7 +356,13 @@ mod tests {
     #[tokio::test]
     async fn bounded_remainder_group_preserves_signed_values() {
         let ctx = crate::engine::session(&[]).unwrap();
-        for (divisor, compact) in [(2147483648_i64, true), (2147483649, false)] {
+        for (divisor, compact) in [
+            (
+                2147483648_i64,
+                crate::runtime::group_budget() / 256 >= 2147483648,
+            ),
+            (2147483649, false),
+        ] {
             let df=ctx.sql(&format!("SELECT v%{divisor} AS k,COUNT(*) FROM (VALUES (-2147483647),(2147483647),(NULL),(-2147483647)) t(v) GROUP BY v%{divisor} ORDER BY k NULLS LAST")).await.unwrap();
             let plan = df.clone().into_optimized_plan().unwrap();
             let optimized = optimize(plan.clone()).unwrap();
