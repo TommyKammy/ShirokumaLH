@@ -624,7 +624,10 @@ impl ScalarUDFImpl for OffsetAware {
                     t.is_numeric()
                         || matches!(
                             t,
-                            DataType::Null
+                            DataType::Date32
+                                | DataType::Date64
+                                | DataType::Timestamp(..)
+                                | DataType::Null
                                 | DataType::Utf8
                                 | DataType::LargeUtf8
                                 | DataType::Utf8View
@@ -637,7 +640,7 @@ impl ScalarUDFImpl for OffsetAware {
             if types.iter().any(crate::formats::stored_tz)
                 && types.iter().all(|t| {
                     crate::formats::stored_tz(t)
-                        || matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
+                        || matches!(t, DataType::Timestamp(..) | DataType::Null)
                 })
             {
                 return Ok(types.to_vec());
@@ -849,7 +852,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
         .iter()
         .map(|e| e.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    let text_conversion = |branch: &Expr| -> Result<Option<ScalarUDF>> {
+    let offset_conversion = |branch: &Expr| -> Result<Option<ScalarUDF>> {
         if extreme
             && let Expr::ScalarFunction(f) = branch
             && f.name() == "to_timestamp_tz"
@@ -857,7 +860,10 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
             && !matches!(arg, Expr::Literal(..))
             && matches!(
                 arg.get_type(schema)?,
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+                DataType::Timestamp(_, None)
+                    | DataType::Utf8
+                    | DataType::Utf8View
+                    | DataType::LargeUtf8
             )
         {
             return Ok(crate::formats::paired_conversion(&f.func));
@@ -866,7 +872,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
     };
     let conversions = branches
         .iter()
-        .map(|b| text_conversion(b))
+        .map(|b| offset_conversion(b))
         .collect::<Result<Vec<_>>>()?;
     // A single Arrow timezone cannot represent winners from different offsets.
     let Some(target) = types
@@ -906,7 +912,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema, extreme: bool) ->
         {
             *branch = udf.call(f.args.clone());
         }
-        if matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
+        if matches!(t, DataType::Timestamp(..) | DataType::Null)
             || (t != target && crate::formats::stored_tz(&t))
         {
             *branch = ScalarUDF::new_from_impl(PairCast(
@@ -2118,6 +2124,25 @@ impl ExprPlanner for WideProduct {
             && let (Ok(left), Ok(right)) = (expr.left.get_type(schema), expr.right.get_type(schema))
         {
             let subtract = expr.op == BinaryOperator::Minus;
+            // Date32 interval arithmetic discards the sub-day component.
+            let subday = |e: &Expr| matches!(e,Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)),_) if v.nanoseconds!=0);
+            let midnight = |e: Expr| {
+                Expr::Cast(datafusion::logical_expr::expr::Cast::new(
+                    Box::new(e),
+                    DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+                ))
+            };
+            if left == DataType::Date32 && subday(&expr.right) {
+                let date = midnight(expr.left);
+                return Ok(PlannerResult::Planned(if subtract {
+                    date - expr.right
+                } else {
+                    date + expr.right
+                }));
+            }
+            if !subtract && right == DataType::Date32 && subday(&expr.left) {
+                return Ok(PlannerResult::Planned(midnight(expr.right) + expr.left));
+            }
             let reverse = !subtract && matches!(left, DataType::Interval(_));
             let (time, interval) = if reverse {
                 (right, left)

@@ -12,6 +12,11 @@ def cases():
     t = "TO_TIMESTAMP_TZ('2024-03-01T00:15:00+05:30')"
     u = "TO_TIMESTAMP_TZ('2024-02-29T20:30:00-03:30')"
     expressions = {
+        f"COALESCE(GREATEST({t},{u}),TIMESTAMP '2024-01-01 00:00:00')": datetime.fromisoformat(
+            "2024-02-29T20:30:00-03:30"
+        ),
+        f"DATE_TRUNC('month',{d}) + INTERVAL '1 hour'": datetime(2024, 2, 1, 1),  # noqa: DTZ001
+        f"LEAST_IGNORE_NULLS(CAST(NULL AS VARCHAR),{d})": "2024-02-29",
         "GREATEST_IGNORE_NULLS('9',NULL,10)": "9",
         "LEAST('9',10)": "10",
         f"GREATEST({t},{u}) + INTERVAL '1 day'": datetime.fromisoformat(

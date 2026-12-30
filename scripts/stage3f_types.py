@@ -422,6 +422,14 @@ def run(port, work):
             else:
                 raise AssertionError(query)
         cur.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
+        cur.execute("CREATE TABLE j5_wall(n TIMESTAMP_NTZ)")
+        cur.execute("INSERT INTO j5_wall VALUES ('2024-01-15 12:00:00'),('2024-07-15 12:00:00')")
+        wall = cur.execute(
+            "SELECT GREATEST_IGNORE_NULLS(TO_TIMESTAMP_TZ(n),NULL) AS z FROM j5_wall ORDER BY n"
+        ).fetchall()
+        assert [r[0].isoformat() for r in wall] == [
+            "2024-01-15T12:00:00-05:00", "2024-07-15T12:00:00-04:00"
+        ], wall
         zones(cur.execute(ZONES).fetchone())
         cur.execute(
             "MERGE INTO saved_times t USING raw_times s ON t.id=s.id WHEN MATCHED THEN UPDATE SET event_at=TO_TIMESTAMP_TZ(s.raw_ts)"

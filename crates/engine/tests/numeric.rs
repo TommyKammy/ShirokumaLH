@@ -838,3 +838,15 @@ async fn decimal_text_and_date_keep_fraction_and_calendar_type() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn trunc_date_promotes_for_subday_interval() {
+    let b=run("SELECT date_trunc('month',date '2024-02-29') + interval '1 hour' = timestamp '2024-02-01 01:00:00'").await.unwrap();
+    assert!(
+        b[0].column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+            .unwrap()
+            .value(0)
+    );
+}
