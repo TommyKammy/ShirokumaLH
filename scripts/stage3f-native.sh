@@ -107,7 +107,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL
+unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+if [[ "${1:-}" == --3i-crash ]]; then
+  export LH_COMPACT_CRASH=1
+  set -- --merge-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
@@ -248,6 +252,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
   probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   python3 -B "$probe_script" "$edge" start "$work/op" &
   worker=$!
