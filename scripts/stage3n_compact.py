@@ -185,10 +185,11 @@ def run(port, phase, path):
         indexed = [
             line
             for line in trace
-            if "positions=1 " in line
+            for tokens in [set(line.split())]
+            if "positions=1" in tokens
             and (
-                f"snapshots={count} ranges=1" in line
-                or (count == 1 and "rows=indexed" in line)
+                {f"snapshots={count}", "ranges=1"} <= tokens
+                or (count == 1 and "rows=indexed" in tokens)
             )
         ]
         assert len(indexed) >= 2, trace
@@ -203,6 +204,20 @@ def run(port, phase, path):
             [current.metadata_location],
         ).fetchone()
         assert mismatch == (n, 0), mismatch
+        # Exercise actual APPEND_ONLY evaluation on a tiny mixed history.
+        c.execute("CREATE TABLE audit_rows (id BIGINT)")
+        c.execute("INSERT INTO audit_rows VALUES(1)")
+        c.execute("CREATE STREAM audit_stream ON TABLE audit_rows APPEND_ONLY = TRUE")
+        c.execute("INSERT INTO audit_rows VALUES(2)")
+        c.execute("ALTER TABLE audit_rows COMPACT", operation_id=operation())
+        logfile = path.parent / "engine.log"
+        offset = logfile.stat().st_size
+        assert c.execute("SELECT id FROM audit_stream").fetchall() == [(2,)]
+        assert (
+            b"stream snapshots=2 compact_tail=0"
+            in logfile.read_bytes()[offset:].splitlines()
+        )
+        print("APPEND_ONLY OK", flush=True)
         print("COMPACT MATCH", n, "before" if before else "after", flush=True)
 
 
