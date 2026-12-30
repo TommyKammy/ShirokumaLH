@@ -136,6 +136,10 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3l-publish ]]; then
+  export LH_3L_PUBLISH=1
+  set -- --atomic-edge "${2:?before or after}"
+fi
 if [[ "${1:-}" == --atomic-edge ]]; then
   export LH_CLIENT_KILL=1 LH_EDGE_PAIR="${2:-after}"
   set -- --merge-crash "$LH_EDGE_PAIR"
@@ -387,6 +391,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${LH_STREAM_MERGE_CRASH:-}" ]]; then probe_script=scripts/stage3l_crash.py; fi
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
+  if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
   python3 -B "$probe_script" "$edge" start "$work/op" &
   worker=$!
   for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done

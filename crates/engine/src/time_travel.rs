@@ -235,7 +235,13 @@ impl Tables {
 pub(crate) async fn capture(engine: &Engine, scope: &StatementScope) -> Result<Option<Tables>> {
     // A refresh may join changed keys back to the live source. Both reads
     // must use the same end snapshot even if another writer commits.
-    if scope.streams.is_empty() && !scope.bindings.iter().any(|b| b.history.is_some()) {
+    // An atomic catalog publish can fall between two metadata loads, even
+    // for ordinary SELECTs. Include view dependencies in the same stable set.
+    if scope.bindings.len() < 2
+        && scope.views.is_empty()
+        && scope.streams.is_empty()
+        && !scope.bindings.iter().any(|b| b.history.is_some())
+    {
         return Ok(None);
     }
     fn collect(b: &Binding, keys: &mut BTreeSet<Key>, mapping: bool) -> Result<()> {
@@ -313,7 +319,7 @@ async fn stable_set<'a, T, F: Future<Output = Result<T>>>(
     }
     Err(EngineError::new(
         ErrorCode::CatalogVersionChanged,
-        "Time Travel dependencies changed during statement preparation.",
+        "Table dependencies changed during statement preparation.",
     ))
 }
 
