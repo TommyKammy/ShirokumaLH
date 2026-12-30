@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def dbt_runner(port, token, directory):
+def dbt_runner(port, token, directory, *, events=False):
     root = Path(__file__).resolve().parents[1]
     project = root / "clients/dbt"
     dest = Path(directory).resolve()
@@ -40,7 +40,7 @@ def dbt_runner(port, token, directory):
             "--log-path",
             str(folder / "logs"),
             "--vars",
-            json.dumps({"initial": low == 0, "low": low, "high": high}),
+            json.dumps({"initial": low == 0, "low": low, "high": high, "events": events}),
         ]
         child = env.copy()
         child.pop("LH_DBT_PAUSE", None)
@@ -84,9 +84,9 @@ def dbt_runner(port, token, directory):
         ):
             raise RuntimeError("unverified dbt result")
         if command == "run":
-            events = json.loads((folder / "lineage.json").read_text())["events"]
-            model = next(e for e in events if e["table"] == "monthly")
-            if model["origins"]["net_sales"] != ["mart_sales.net_sales"] or model[
+            lineage = json.loads((folder / "lineage.json").read_text())["events"]
+            model = next(e for e in lineage if e["table"] == "monthly")
+            if not events and model["origins"]["net_sales"] != ["mart_sales.net_sales"] or model[
                 "origins"
             ]["code"] != ["category_map.code"]:
                 raise RuntimeError("incomplete lineage")

@@ -181,6 +181,11 @@ if [[ "${1:-}" == --type-contract ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3f_types.py "$edge" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --3h ]]; then
+  [[ -n "$project" ]] || exit 2
+  export LH_EVENT_FLOW=1
+  set -- --dbt-flow "$work/events"
+fi
 if [[ "${1:-}" == --dbt-rebuild ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_rebuild.py "$edge" "$work/dbt"
