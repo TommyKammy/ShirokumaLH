@@ -61,8 +61,10 @@ def main(port, phase, path):
             # TABLE_SNAPSHOTS lists acknowledged mappings only. Even a
             # successful catalog POST is pending until replay resolves it.
             check(2)
+            writer = operation()
+            update = "UPDATE items SET amount=amount+1 WHERE id=1"
             try:
-                r.execute("UPDATE items SET amount=amount+1 WHERE id=1")
+                r.execute(update, operation_id=writer)
             except lh.Error as exc:
                 print("pending writer", exc.code, flush=True)
                 assert exc.code == "OPERATION_OUTCOME_UNKNOWN", exc
@@ -74,9 +76,17 @@ def main(port, phase, path):
             except lh.Error as exc:
                 print("replay", exc.code, flush=True)
                 assert before and exc.code == "COMMIT_CONFLICT", exc
+                proof = r.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+                assert (
+                    len(proof) == 1
+                    and proof[0][:3] == (op, "COMPACT", "FAILED")
+                    and proof[0][-1] == "RETRY_WITH_NEW_ID"
+                ), proof
                 check(2)
                 op = operation()
                 cur.execute(SQL, operation_id=op)
+            else:
+                assert not before, "unforwarded operation reported success"
             check(3)
             cur.execute(SQL, operation_id=op)
             check(3)
@@ -84,7 +94,11 @@ def main(port, phase, path):
             assert len(proof) == 1 and proof[0][:3] == (op, "COMPACT", "COMMITTED"), (
                 proof
             )
-            r.execute("UPDATE items SET amount=amount+1 WHERE id=1")
+            r.execute(update, operation_id=writer)
+            r.execute(update, operation_id=writer)
+            r.execute("BEGIN")
+            r.execute(update)
+            r.execute("ROLLBACK")
             assert r.execute("SELECT amount FROM items WHERE id=1").fetchone() == (11,)
             print("OK single COMPACT publication after restart", flush=True)
 

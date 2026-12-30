@@ -109,6 +109,7 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
 fi
 unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
 if [[ "${1:-}" == --3i-crash ]]; then
+  unset LH_EDGE_PAIR LH_ATOMIC_ARM
   export LH_COMPACT_CRASH=1
   set -- --merge-crash "${2:?before or after}"
 fi
