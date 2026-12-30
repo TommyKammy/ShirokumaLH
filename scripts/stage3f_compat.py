@@ -486,6 +486,21 @@ def eleventh_gap(cur, dest):
     compare_gap(cur, dest, "", cases, 11)
 
 
+def twelfth_gap(cur, dest):
+    # Numeric status flags for order, refund and inventory pipelines.
+    expressions = [
+        ("GETBIT(11,0)",1),("GETBIT(11,1)",1),("GETBIT(11,2)",0),
+        ("GETBIT(11,3)",1),("GETBIT(11,100)",0),("GETBIT(-1,127)",1),
+        ("GETBIT(NULL,3)",None),("GETBIT(3,NULL)",None),
+        ("GETBIT(CAST('18446744073709551616' AS NUMBER(38,0)),64)",1),
+        ("BITSHIFTLEFT(3,4)",48),("BIT_SHIFTRIGHT(48,4)",3),
+        ("BIT_SHIFTLEFT(1,64)",2**64),("BITSHIFTRIGHT(15,2)",3),
+        ("BITSHIFTLEFT('12.3',2)",48),("BITSHIFTRIGHT('bad',1)",None),
+        ("GETBIT(BITSHIFTLEFT(1,96),96)",1),
+    ]
+    compare_gap(cur,dest,"",{expr:("SELECT "+expr,[(v,)]) for expr,v in expressions},12)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -647,6 +662,17 @@ def measure(port, dest):
         ninth_gap(cur, dest)
         tenth_gap(cur, dest)
         eleventh_gap(cur, dest)
+        twelfth_gap(cur, dest)
+        # Bits beyond the signed 128-bit word are dropped before the local
+        # decimal precision check. A retained 39-digit result must fail.
+        assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
+        for n in (1,-1):
+            try:
+                cur.execute(f"SELECT BITSHIFTLEFT({n},127)").fetchall()
+            except lh.Error as err:
+                assert err.code == "NUMERIC_VALUE_OUT_OF_RANGE", err
+            else:
+                raise AssertionError("accepted 39-digit shift result")
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

@@ -88,6 +88,11 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("ZEROIFNULL", R),
     // 数値
     ("ABS", R),
+    ("GETBIT", R),
+    ("BITSHIFTLEFT", R),
+    ("BITSHIFTRIGHT", R),
+    ("BIT_SHIFTLEFT", R),
+    ("BIT_SHIFTRIGHT", R),
     ("BITAND", R),
     ("BITOR", R),
     ("BITXOR", R),
