@@ -69,7 +69,8 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         ("ADD_MONTHS" | "NEXT_DAY" | "PREVIOUS_DAY", [_, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
-        ("BIT_SHIFTLEFT" | "BIT_SHIFTRIGHT", [_, _]) => set_name(
+        ("BIT_SHIFTLEFT" | "BIT_SHIFTRIGHT" | "BIT_AND" | "BIT_OR" | "BIT_XOR", [_, _])
+        | ("BIT_NOT", [_]) => set_name(
             f,
             &format!("__lh_{}", name.replace('_', "").to_ascii_lowercase()),
         )?,
