@@ -1,5 +1,6 @@
 """Eight guarded writers on a disposable ten-million-row native sales mart."""
 import json
+import os
 import sys
 import threading
 import time
@@ -31,7 +32,20 @@ def main(port, pid, output, logs):
             session.execute("USE WAREHOUSE SW")
             session.execute("USE SCHEMA SD.S")
             session.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+        verify = os.getenv("LH_VERIFY_LAYOUT") == "1"
+        if verify:
+            from pyiceberg.expressions import EqualTo
+            from stage3i_external import clients, pin, tables
+
+            catalog, db = clients()
+            db.close()
+            old = tables(catalog)
         load = load_sales(reader.cursor(), 24, n)
+        if verify:
+            identifier, = (
+                name for name in tables(catalog) - old
+                if "NET_SALES" in {field.name for field in catalog.load_table(name).schema().fields}
+            )
         q, r = divmod(n, 997)
         cents = q * 997 * 998 // 2 + r * (r + 1) // 2
         changes = Counter()
@@ -39,6 +53,18 @@ def main(port, pid, output, logs):
         for turn in range(6):
             spread = turn % 2 == 0
             keys = [1+i+(50000*i if spread else 0) for i in range(8)]
+            file_count = None
+            if verify:
+                # Across a file boundary, adjacent IDs can be disjoint.
+                # Within one file, distant IDs can collide.
+                keys = [49999, 50000, 100000, 150000, 200000, 250000, 300000, 350000] if spread else [1+i*5000 for i in range(8)]
+                table = pin(catalog, identifier)
+                paths = set()
+                for key in keys:
+                    task, = table.scan(row_filter=EqualTo("ID", key)).plan_files()
+                    paths.add(task.file.file_path)
+                file_count = len(paths)
+                assert file_count == (8 if spread else 1), file_count
             for i, (conn, key) in enumerate(zip(writers, keys)):
                 conn.begin()
                 conn.execute(f"UPDATE mart_sales SET net_sales=net_sales+{i+1} WHERE id={key} AND units={key%7+1}")
@@ -72,11 +98,11 @@ def main(port, pid, output, logs):
             concurrent = max(sum(a <= t < b for a,b in spans[-8:]) for t,_ in spans[-8:])
             # Independent per-round distributions, not joined by writer.
             # A serialized dispatch phase is a measured outcome, not a failure.
-            results.append(dict(queue_ms=sorted(waits[-8:]), dispatch_ms=sorted(spans),
-                                max_dispatching=concurrent, spread=spread, wall=max(end)-min(start), overlap=min(end)-max(start),
-                                seconds=sorted(b-a for a,b in times), peak_mib=peak/2**20))
+            results.append({"files": file_count,"queue_ms": sorted(waits[-8:]), "dispatch_ms": sorted(spans),
+                                "max_dispatching": concurrent, "spread": spread, "wall": max(end)-min(start), "overlap": min(end)-max(start),
+                                "seconds": sorted(b-a for a,b in times), "peak_mib": peak/2**20})
             print("verified", results[-1], flush=True)
-    Path(output).write_text(json.dumps(dict(load=load, rounds=results), indent=2))
+    Path(output).write_text(json.dumps({"load": load, "rounds": results}, indent=2))
 
 
 if __name__ == "__main__":

@@ -266,6 +266,10 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
 fi
 if [[ "${1:-}" == --3g-writers ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  if [[ "${LH_VERIFY_LAYOUT:-}" == 1 ]]; then
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3g_writers.py "$edge" "${pids[0]}" "$2" "$work"
   exit 0
 fi
