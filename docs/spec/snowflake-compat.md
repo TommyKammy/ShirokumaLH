@@ -982,7 +982,7 @@ DROP TAG sensitivity;
 | `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（USINGはキー一致の結合に限定） |
 | `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 対象と入力の `SELECT`、使う句に応じた `UPDATE`・`DELETE`・`INSERT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
-| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
+| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 3G（Native限定） | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
 - 既定は文ごとの自動コミット。Nativeで `SHIROKUMA_SESSION_TX=1` を設定した単一Node Edgeでは `BEGIN`・`START TRANSACTION` から確定または取消まで変更を保留する。複数表は共有エンジンとローカルジャーナルを使用。最大64書込み文、16表。複数表の確定は各表で変更スナップショットが必要。
