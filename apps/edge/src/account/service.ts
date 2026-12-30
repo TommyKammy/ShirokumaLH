@@ -2801,7 +2801,8 @@ export class AccountService {
     const proof=await this.physical.streamSource(warehouse,{namespace,table});
     if(proof.table_uuid!==input.source_table_uuid || proof.snapshot_id===null)
       throw edgeError("COMMIT_CONFLICT","Missing or replaced Stream source.");
-    return {name,stream:input.stream_id,start:input.start_snapshot,end:proof.snapshot_id};
+    return {name,stream:input.stream_id,start:input.start_snapshot,end:proof.snapshot_id,
+      binding:{...input,end_fixed:true,end_snapshot:proof.snapshot_id}};
   }
 
   atomicStream(operation:string,input:{stream:string;start:string|null;end:string},release:boolean) {

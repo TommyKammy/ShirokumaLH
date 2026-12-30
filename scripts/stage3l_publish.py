@@ -68,6 +68,7 @@ def run(port, phase, path):
                 "CREATE TABLE adjustments(id BIGINT, paid BIGINT, refund BIGINT, units BIGINT)"
             )
             a.execute("CREATE STREAM events ON TABLE adjustments")
+            a.execute("CREATE STREAM alternate ON TABLE adjustments")
             a.execute("INSERT INTO adjustments VALUES(1,100,101,1)")
             try:
                 stage(a)
@@ -100,6 +101,19 @@ def run(port, phase, path):
         assert paths["SALES.VAL"][0] == path.read_text()
         assert paths["INVENTORY.VAL"][2] == "EVENTS.UNITS"
         assert b.execute("SHOW LAST STREAM COMMIT").fetchall() == []
+        # Identical writes with another input cannot borrow a prior receipt.
+        b.begin()
+        b.execute("CONSUME STREAM alternate").fetchall()
+        for table, change in zip(TABLES, (-10, 10, 1, 1), strict=True):
+            b.execute(f"UPDATE {table} SET val=val{change:+d} WHERE id=1")
+        try:
+            b.execute("COMMIT", operation_id=path.read_text())
+        except lh.Error as error:
+            assert error.code == "COMMIT_CONFLICT", error
+            b.rollback()
+        else:
+            raise AssertionError("reused receipt across Streams")
+        assert len(b.execute("SELECT * FROM alternate").fetchall()) == 2
         done = Event()
         ready = Event()
 

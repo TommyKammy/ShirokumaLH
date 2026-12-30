@@ -227,7 +227,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                   bindings.push({...binding,name:table});
                 }
                 const lines = ["BEGIN",...state.statements,"COMMIT"];
-                const body = JSON.stringify({scope:{bindings,security},lines,input:state.input});
+                // The engine journals the complete scope. Bind the original
+                // interval there as well as in the local retry digest.
+                const scope={bindings,security,...(state.input?{streams:[state.input.binding]}:{})};
+                const body = JSON.stringify({scope,lines});
                 const digest = createHash("sha256").update(body).digest("hex");
                 if (state.pending && state.prepared !== digest)
                   throw edgeError("COMMIT_CONFLICT","Restore original table bindings before retry.");
@@ -246,7 +249,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 save(state);
                 const response = await fetch(new URL("/v1/operations/atomic",atomic.url),{
                   method:"POST",headers:{"content-type":"application/json"},
-                  body:JSON.stringify({operation:id,scope:{bindings,security},lines}),
+                  body:JSON.stringify({operation:id,scope,lines}),
                   signal:AbortSignal.timeout(120000)
                 }).catch(()=>{throw unknown()});
                 const ack = await response.json().catch(()=>{throw unknown()}) as {changes?:import("../core/types").AtomicChange[];operation?:string;tables?:number;sqlstate?:string;code?:string;message?:string};
