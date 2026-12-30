@@ -32,7 +32,7 @@ MACRO = """{% materialization stream_month, adapter='duckdb' %}
 {% call statement('main') %}/*lh*/
 {% if var('delta') %}
 MERGE INTO GD.S.ledger t USING ({{ sql }}) s
-ON (t.period=s.period OR (t.period IS NULL AND s.period IS NULL)) AND t.sku=s.sku
+ON (t.period=s.period OR (t.period IS NULL AND s.period IS NULL)) AND (t.sku=s.sku OR (t.sku IS NULL AND s.sku IS NULL))
 {% if var('rebuild') %}
 WHEN MATCHED AND s.lines=0 THEN DELETE
 WHEN MATCHED THEN UPDATE SET lines=s.lines,priced=s.priced,net=s.net
@@ -166,7 +166,7 @@ def concurrent(port, work, c, size, expected, build):
             child.wait(15)
 
 
-def benchmark(c):
+def benchmark(c, source, expected):
     """Same monthly totals, no result cache. Sample engine RSS in KiB."""
     from statistics import median
     from threading import Event, Thread
@@ -178,42 +178,39 @@ def benchmark(c):
             )
         )
 
-    expected = None
-    for source in ("ledger", "raw"):
-        samples = [rss()]
-        stop = Event()
+    samples = [rss()]
+    stop = Event()
 
-        def monitor(stop=stop, samples=samples):
-            while not stop.wait(0.02):
-                samples.append(rss())
+    def monitor(stop=stop, samples=samples):
+        while not stop.wait(0.02):
+            samples.append(rss())
 
-        worker = Thread(target=monitor)
-        worker.start()
-        times = []
-        try:
-            for _ in range(5):
-                start = time.monotonic()
-                if source == "raw":
-                    rows = c.execute(monthly.RAW).fetchall()
-                else:
-                    route, rows = monthly.read(c)
-                    assert route == "ledger"
-                times.append(time.monotonic() - start)
-                if expected is None:
-                    expected = rows
-                assert expected == rows
-        finally:
-            stop.set()
-            worker.join()
-        samples.append(rss())
-        print(
-            "BI",
-            source,
-            median(times),
-            max(samples),
-            max(samples) - samples[0],
-            flush=True,
-        )
+    worker = Thread(target=monitor)
+    worker.start()
+    times = []
+    try:
+        for _ in range(5):
+            start = time.monotonic()
+            if source == "raw":
+                rows = c.execute(monthly.RAW).fetchall()
+            else:
+                route, rows = monthly.read(c)
+                assert route == "ledger"
+            times.append(time.monotonic() - start)
+            assert expected == json.dumps(rows, default=str)
+    finally:
+        stop.set()
+        worker.join()
+    samples.append(rss())
+    print(
+        "BI",
+        source,
+        times[0],
+        median(times),
+        max(samples),
+        max(samples) - samples[0],
+        flush=True,
+    )
 
 
 def run(port, work):
@@ -314,11 +311,14 @@ def run(port, work):
         for sku in range(10):
             expected[None, sku] = expected.pop((2, sku))
 
-        def verify(name):
+        def verify(name, images):
             if os.getenv("LH_AUTO"):
                 assert monthly.read(c)[0] == "raw"
                 mode = monthly.refresh(c, n, build)
-                assert mode != "reuse"
+                assert mode == ("rebuild" if images >= n / 100 else "incremental"), (
+                    images,
+                    mode,
+                )
                 assert monthly.refresh(c, n, build) == "reuse"
                 assert monthly.read(c) == ("ledger", c.execute(monthly.RAW).fetchall())
                 assert (
@@ -332,7 +332,7 @@ def run(port, work):
             assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (0,)
             assert build("ledger", True) == incremental == build(name, False)
 
-        verify("rebuilt")
+        verify("rebuilt", 4 * size)
         c.execute("UPDATE raw_orders SET period=3 WHERE id=" + str(2 * size))
         expected[None, 0] = (size // 10 - 1, size * 10 - 100)
         if size == 10:
@@ -340,7 +340,7 @@ def run(port, work):
         expected[3, 0] = (size // 10 + 1, size * 10 + 100)
         c.execute("UPDATE raw_orders SET cents=-100 WHERE id=0")
         expected[0, 0] = (size // 5, -200)
-        verify("rebuilt2")
+        verify("rebuilt2", 4)
         if os.getenv("LH_DELTA_COST"):
             for count in dict.fromkeys((1, size // 10, size)):
                 c.execute(
@@ -354,12 +354,25 @@ def run(port, work):
                     2 * count,
                 )
                 print("DIFF", count, time.monotonic() - start, flush=True)
-                verify(f"full_{count}")
+                verify(f"full_{count}", 2 * count)
         if os.getenv("LH_AUTO"):
-            benchmark(c)
+            (work / "oracle.json").write_text(
+                json.dumps(c.execute(monthly.RAW).fetchall(), default=str)
+            )
         task(c)
         print("MATCH", n, flush=True)
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), Path(sys.argv[2]))
+    port, work = int(sys.argv[1]), Path(sys.argv[2])
+    if len(sys.argv) == 3:
+        run(port, work)
+    else:
+        if not __debug__:
+            raise RuntimeError("assertions required")
+        with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
+            c = conn.cursor()
+            c.execute("USE WAREHOUSE WH")
+            c.execute("USE SCHEMA GD.S")
+            c.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+            benchmark(c, sys.argv[3], (work / "oracle.json").read_text())

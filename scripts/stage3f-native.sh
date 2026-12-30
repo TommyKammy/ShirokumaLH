@@ -326,6 +326,18 @@ if [[ "${1:-}" == --3l-mart ]]; then
   result=0
   LH_ENGINE_PID="$engine_pid" PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3l_mart.py "$edge" "$work" || result=$?
   grep -E '^(stream rows=|merge_join us=)' "$work/engine.log" || true
+  if [[ "$result" == 0 && -s "$work/oracle.json" ]]; then
+    # Restart only the disposable engine. Preserve the Edge and Iceberg catalog.
+    edge_pid=${pids[1]}
+    for route in ledger raw; do
+      kill "$engine_pid"
+      wait "$engine_pid" || true
+      pids=("$edge_pid")
+      start "engine-$route" "$engine" run_engine
+      engine_pid=${pids[1]}
+      LH_ENGINE_PID="$engine_pid" PYTHONPATH=clients/python:clients/dbt python3 -B scripts/stage3l_mart.py "$edge" "$work" "$route"
+    done
+  fi
   exit "$result"
 fi
 if [[ "${1:-}" == --type-contract ]]; then
