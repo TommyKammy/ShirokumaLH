@@ -47,7 +47,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   const directBusy = new Set<string>();
   // Point increments share the durable UPDATE queue (including its preview
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
-  const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
+  const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean, guardedId?:number | undefined}>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
@@ -235,8 +235,14 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           // Only one speculative encoding slot exists. Let request N enter
           // after N-2 finishes, keeping the slot available to the next writer.
           const previous = prior?.done ?? Promise.resolve();
-          const gate = point && prior?.point ? prior.previous : previous;
-          const cohort = { point, previous, done: Promise.all([previous, next]).then(() => {}) };
+          // Nearby guarded IDs often share a row group. Avoid overlapping
+          // these requests before the engine can inspect actual file paths.
+          const guard = point && / WHERE id=([0-9]+) AND /i.exec(single);
+          const guardedId = guard ? Number(guard[1]) : undefined;
+          const nearby = guardedId !== undefined && prior?.guardedId !== undefined
+            && Math.abs(guardedId-prior.guardedId) < 1024;
+          const gate = point && prior?.point && !nearby ? prior.previous : previous;
+          const cohort = { point, guardedId, previous, done: Promise.all([previous, next]).then(() => {}) };
           commits.set(table,cohort);
           try {
             const queued = performance.now();

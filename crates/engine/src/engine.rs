@@ -4517,6 +4517,10 @@ fn prepare_rewrite<'a>(
             })
             .collect::<Result<Vec<_>>>()?;
         crate::access::record_modified(&target.name, modified);
+        raw.recent = match mode {
+            dml::staged::Mode::Preview(c) | dml::staged::Mode::Write(Some(c)) => Some(c.1.clone()),
+            _ => None,
+        };
         raw.preview = matches!(mode, dml::staged::Mode::Preview(_));
         let raw = Arc::new(raw);
         let provider = crate::formats::timestamp_view(raw.clone(), &target.timestamp_zones)?;

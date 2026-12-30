@@ -244,6 +244,7 @@ pub struct RawFiles {
     candidates: Option<crate::pinned::PinnedTable>,
     complete: Option<Arc<CompleteFiles>>,
     pub(crate) preview: bool,
+    pub(crate) recent: Option<staged::Recent>,
 }
 
 impl RawFiles {
@@ -277,6 +278,7 @@ impl RawFiles {
             candidates: None,
             complete: None,
             preview: false,
+            recent: None,
         }
     }
 
@@ -408,6 +410,20 @@ impl TableProvider for RawFiles {
             .collect();
         if self.preview && !staged::small_scan(&selected) {
             return Err(DataFusionError::Plan("Skip speculative rewrite".into()));
+        }
+        if let Some(recent) = &self.recent
+            && selected.len() <= 2
+            && !recent.admit(
+                &selected
+                    .iter()
+                    .map(|p| p.task.data_file_path())
+                    .collect::<Vec<_>>(),
+                self.preview,
+            )
+        {
+            return Err(DataFusionError::Plan(
+                "Skip overlapping file preview".into(),
+            ));
         }
         let capture = self
             .complete
