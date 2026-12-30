@@ -9,11 +9,12 @@
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
 
-## PR #148 後の互換範囲（3M-01）
+## PR #148 後の互換範囲（3M-02）
 
 - 単一Nativeのセッション拡張では、BEGIN直後の `CONSUME STREAM name` と複数表の確定、同一セッションの `SHOW LAST STREAM COMMIT` を提供する。Edgeと物理カタログの公開には時間差がある。
 - Pythonの通常実行は全件取得を維持する。追加の `execute_batches` はHTTPページ単位で読み、Arrow・Pandas・Polarsへの変換は順次消費する。TIMESTAMP_TZはUTC時刻と分オフセットの構造体を保持する。BIの反映型とSQL結果の物理型は区別する。
-- [TRY_TO_NUMERIC](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) はTRY_TO_NUMBER・TRY_TO_DECIMALと同じ文字列からの固定小数変換。既存の精度・小数桁制限と書式引数非対応を引き継ぐ。
+- [TRY_TO_NUMERIC](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) はTRY_TO_NUMBER・TRY_TO_DECIMALと同じ文字列からの固定小数変換。精度1〜38、小数桁数0〜min(精度,37)。書式引数は未対応。
+- [3M-02](../measurements/stage-3m-02.md) でdbtの同名列・引用識別子、Supersetの期間指定と時間・日・月・年集計を検証。
 
 ## PR #146 後の互換範囲（段階3K-01）
 
