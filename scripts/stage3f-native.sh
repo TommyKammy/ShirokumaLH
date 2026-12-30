@@ -35,7 +35,12 @@ services:
     ports: !override ["127.0.0.1::8333"]
 YAML
   if [[ "${LH_STORE_TMPFS:-}" == 1 ]]; then
-    echo '    tmpfs: ["/data:size=3g"]' >>"$work/ports.yaml"
+    # Reserve volume slots for the filer log as well as the warehouse.
+    # The tmpfs remains the hard storage ceiling for this disposable stack.
+    cat >>"$work/ports.yaml" <<'YAML'
+    tmpfs: ["/data:size=5g"]
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=1024", "-volume.max=16"]
+YAML
   fi
   cat >>"$work/ports.yaml" <<'YAML'
   lakekeeper:
