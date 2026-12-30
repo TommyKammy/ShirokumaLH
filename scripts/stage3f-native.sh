@@ -153,6 +153,10 @@ if [[ "${1:-}" == --eight ]]; then
   export LH_EIGHT="$2"
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --3l-dynamic ]]; then
+  export LH_DYNAMIC_CRASH=1
+  set -- --merge-crash "${2:?before or after}"
+fi
 if [[ "${1:-}" == --3l-crash ]]; then
   export LH_STREAM_MERGE_CRASH=1
   set -- --merge-crash "${2:?before or after}"
@@ -379,6 +383,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
   probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_DYNAMIC_CRASH:-}" ]]; then probe_script=scripts/stage3l_dynamic.py; fi
   if [[ -n "${LH_STREAM_MERGE_CRASH:-}" ]]; then probe_script=scripts/stage3l_crash.py; fi
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
