@@ -943,7 +943,7 @@ fn sampled_properties(props: WriterProperties, batches: &[RecordBatch]) -> Write
             // eight bytes per row. Leave sparse/random keys on PLAIN.
             if ids.values()[..1024]
                 .windows(2)
-                .all(|v| v[0].abs_diff(v[1]) <= 1024)
+                .all(|v| v[0].abs_diff(v[1]) < (1 << 20))
                 && ids.slice(0, 1024).null_count() == 0
             {
                 builder = builder.set_column_encoding(

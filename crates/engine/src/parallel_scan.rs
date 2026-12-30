@@ -127,18 +127,21 @@ impl ExecutionPlan for ParallelScan {
         }
         let files = files.clone();
         let io = self.io.clone();
-        let narrow = self.schema().fields().len() <= 8
-            && files
-                .iter()
-                .all(|f| f.file_size_in_bytes() <= 4 * 1024 * 1024);
+        // Merge adjacent projected chunks across small omitted columns.
+        let gap = if (4..=8).contains(&self.schema().fields().len()) {
+            64 * 1024
+        } else {
+            16 * 1024
+        };
         let load = move |files: Vec<FileScanTask>| {
             let reader = ArrowReaderBuilder::new(io.clone(), Runtime::current())
                 .with_data_file_concurrency_limit(2)
-                // Amortize Arrow conversions and aggregate setup on narrow scans.
-                .with_batch_size(if narrow { 16_384 } else { 1024 })
+                // Physical compression must not enlarge evaluation batches:
+                // text functions share an allocation budget across each batch.
+                .with_batch_size(1024)
                 // Avoid fetching half a MiB per footer on narrow projections.
                 .with_metadata_size_hint(16 * 1024)
-                .with_range_coalesce_bytes(16 * 1024)
+                .with_range_coalesce_bytes(gap)
                 .build();
             let batches = reader
                 .read(Box::pin(futures::stream::iter(files.into_iter().map(Ok))))
