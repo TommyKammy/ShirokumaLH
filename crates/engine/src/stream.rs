@@ -783,15 +783,29 @@ pub(crate) async fn evaluate(
     };
 
     let mut out = Vec::new();
-    if policies.is_empty()
-        && !chain.is_empty()
-        && chain.iter().all(|id| {
-            metadata
-                .snapshot_by_id(*id)
-                .is_some_and(|s| managed_compaction(s.summary()))
-        })
-    {
-        // Keep the original interval for offset publication, including empty writes.
+    // A managed replace preserves logical rows. Compare through the last
+    // logical change, but always publish the actual pinned end below.
+    let compared = if policies.is_empty() {
+        chain
+            .iter()
+            .rposition(|id| {
+                !metadata
+                    .snapshot_by_id(*id)
+                    .is_some_and(|s| managed_compaction(s.summary()))
+            })
+            .map_or(0, |index| index + 1)
+    } else {
+        chain.len()
+    };
+    if std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!(
+            "stream snapshots={} compact_tail={}",
+            chain.len(),
+            chain.len() - compared
+        );
+    }
+    if compared == 0 {
+        // No logical changes.
     } else if stream.append_only {
         let initial = reader.read(start).await?;
         let initial_ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
@@ -813,8 +827,10 @@ pub(crate) async fn evaluate(
             }
         }
     } else {
+        let chain = &chain[..compared];
+        let compare_end = chain.last().copied();
         let mut old = dml::file_tasks_at(&table, start, "read as a stream").await?;
-        let mut new = dml::file_tasks_at(&table, end, "read as a stream").await?;
+        let mut new = dml::file_tasks_at(&table, compare_end, "read as a stream").await?;
         if policies.is_empty() {
             prune_shared(&mut old, &mut new);
         }
@@ -828,7 +844,7 @@ pub(crate) async fn evaluate(
                 .collect::<Option<Vec<_>>>();
             snapshots
                 .and_then(|snaps| combined_ranges(snaps.iter().map(|s| s.summary()), &old, &new))
-                .or_else(|| match chain.as_slice() {
+                .or_else(|| match chain {
                     [id] => metadata
                         .snapshot_by_id(*id)
                         .and_then(|s| file_ranges(s.summary(), &old, &new)),
@@ -837,7 +853,7 @@ pub(crate) async fn evaluate(
         } else {
             None
         };
-        let hint = match (chain.as_slice(), old.as_slice(), new.as_slice()) {
+        let hint = match (chain, old.as_slice(), new.as_slice()) {
             ([id], [a], [b])
                 if policies.is_empty()
                     && source.timestamp_zones.is_empty()

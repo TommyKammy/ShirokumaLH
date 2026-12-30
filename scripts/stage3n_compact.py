@@ -3,11 +3,13 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import shirokumalh as lh
 from stage3f_publish import operation
 from stage3i_external import clients, tables
+from stage3j_scan import monitor
 from stage3n_changes import load
 
 SQL = "ALTER TABLE raw_orders COMPACT"
@@ -24,7 +26,25 @@ def run(port, phase, path):
         c = conn.cursor()
         if phase == "start":
             load(c, n)
-            c.execute("UPDATE raw_orders SET cents=cents+1 WHERE id=11")
+            count = int(os.getenv("LH_TLC_COMMITS", "1"))
+            interval = float(os.getenv("LH_TLC_INTERVAL", "0"))
+            assert 1 <= count <= 64 and 0 <= interval <= 6
+            (original,) = c.execute(
+                "SELECT cents FROM raw_orders WHERE id=11"
+            ).fetchone()
+            assert original is not None
+            c.execute("CREATE STREAM updates ON TABLE raw_orders")
+            started = time.monotonic()
+            for i in range(count):
+                time.sleep(max(0, started + i * interval - time.monotonic()))
+                c.execute("UPDATE raw_orders SET cents=cents+1 WHERE id=11")
+                if (i + 1) % 10 == 0:
+                    print(
+                        "UPDATES",
+                        i + 1,
+                        round(time.monotonic() - started, 2),
+                        flush=True,
+                    )
             seed = c.query_id
             c.execute("CREATE STREAM changes ON TABLE raw_orders")
             (ident,) = tables(cat)
@@ -34,6 +54,8 @@ def run(port, phase, path):
                 json.dumps(
                     [
                         op,
+                        original,
+                        count,
                         seed,
                         table.metadata_location,
                         ident,
@@ -52,7 +74,9 @@ def run(port, phase, path):
                 print("INTERRUPTED", e.code, flush=True)
                 return
             raise AssertionError("unexpected success")
-        op, seed, location, ident, expected = json.loads(path.read_text())
+        op, original, count, seed, location, ident, expected = json.loads(
+            path.read_text()
+        )
         before = bool(os.getenv("LH_BEFORE"))
         assert (cat.load_table(tuple(ident)).metadata_location == location) == before
         try:
@@ -64,6 +88,16 @@ def run(port, phase, path):
         else:
             assert not before
         current = cat.load_table(tuple(ident))
+        snap = current.current_snapshot()
+        props = snap.summary.additional_properties
+        print(
+            "REWRITE",
+            snap.summary.operation,
+            props.get("deleted-records"),
+            props.get("added-records"),
+            flush=True,
+        )
+        assert int(props["deleted-records"]) == int(props["added-records"]) == n
         assert current.metadata_location != location
         c.execute(SQL, operation_id=op)
         assert (
@@ -79,7 +113,43 @@ def run(port, phase, path):
                 json.loads(json.dumps(c.execute(sql).fetchall(), default=str))
                 == expected
             )
+        print("AGGREGATES OK", flush=True)
         assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (0,)
+        delta = c.execute(
+            "SELECT id,cents,METADATA$ACTION,METADATA$ROW_ID FROM updates ORDER BY METADATA$ACTION"
+        ).fetchall()
+        assert [(i, v, a) for i, v, a, _ in delta] == [
+            (11, original, "DELETE"),
+            (11, original + count, "INSERT"),
+        ], delta
+        assert delta[0][-1] == delta[1][-1] and delta[0][-1] is not None
+        print("DELTA OK", count, flush=True)
+        # The comparison may stop before COMPACT, but the durable consumer
+        # must advance to the snapshot that the query actually pinned.
+        c.execute("CREATE TABLE receipts(id BIGINT, cents BIGINT)")
+        c.execute(
+            "INSERT INTO receipts SELECT id,cents FROM updates",
+            operation_id=operation(),
+        )
+        (receipt,) = tables(cat) - {tuple(ident)}
+        receipt_props = (
+            cat.load_table(receipt).current_snapshot().summary.additional_properties
+        )
+        ends = [
+            v
+            for k, v in receipt_props.items()
+            if k.startswith("shirokuma.stream.") and k.endswith(".end")
+        ]
+        assert ends == [str(snap.snapshot_id)], ends
+        assert c.execute("SELECT id,cents FROM receipts ORDER BY cents").fetchall() == [
+            (11, original),
+            (11, original + count),
+        ]
+        assert c.execute("SELECT COUNT(*) FROM updates").fetchone() == (0,)
+        print("OFFSET OK", flush=True)
+        for line in (path.parent / "engine.log").read_text().splitlines():
+            if line.startswith("stream snapshots="):
+                print(line, flush=True)
         print("HISTORY OK", len(expected), flush=True)
         db.execute("SET threads=4;SET memory_limit='2GB'")
         db.execute(
@@ -97,4 +167,9 @@ def run(port, phase, path):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
-    run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    if sys.argv[2] == "retry":
+        with monitor(int(os.environ["LH_ENGINE_PID"])) as rss:
+            run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+        print("RETRY ENGINE RSS KiB", max(rss), flush=True)
+    else:
+        run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))

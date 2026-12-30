@@ -146,6 +146,7 @@ if [[ "${1:-}" == --3n-dbt ]]; then
 fi
 if [[ "${1:-}" == --3n-compact ]]; then
   n3=compact
+  export LH_DELTA_COST=1
   set -- --3i-crash "${2:?before or after}"
 fi
 if [[ "${1:-}" == --3i-crash ]]; then
@@ -524,6 +525,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
     if [[ "$n3" == compact ]]; then
       source deploy/native/env.sh
       export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+      export LH_ENGINE_PID="${pids[0]}"
       exec "${LH_EXTERNAL_PYTHON:?}" -B scripts/stage3n_compact.py "$edge" "$1" "$work/op"
     fi
     exec python3 -B "$probe_script" "$edge" "$1" "$work/op"
