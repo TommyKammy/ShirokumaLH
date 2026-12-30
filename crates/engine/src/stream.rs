@@ -579,7 +579,9 @@ pub(crate) async fn evaluate(
                     && b.deletes().is_empty()
                     && a.key_metadata().is_none()
                     && b.key_metadata().is_none()
-                    && crate::decoded::same_projection(a, b) =>
+                    && a.project_field_ids() == b.project_field_ids()
+                    && a.schema() == b.schema()
+                    && a.record_count() == b.record_count() =>
             {
                 metadata
                     .snapshot_by_id(*id)
