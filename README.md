@@ -19,8 +19,10 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 ```sh
 make demo
 make demo-test
+make demo-python  # 合成売上のNotebookを実行
 # 任意で公開データを取得
 make demo-tlc
+make demo-python-tlc  # NYC TLCのNotebookを実行
 make demo-clean
 ```
 
