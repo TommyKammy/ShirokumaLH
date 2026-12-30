@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 from shirokumalh.errors import Error
 from shirokumalh.recovery import _operation
@@ -97,8 +98,24 @@ def apply_merge(cursor, sql, path, job, scope, *, replace_rejected=None):
 
 def discard_rejected(cursor, path, job, scope, statement):
     """Explicitly abandon only a rejected MERGE with the exact caller identity."""
-    with closing(sqlite3.connect(path)) as db, db:
+    if (
+        not job
+        or not scope
+        or not path
+        or str(path) == ":memory:"
+        or not Path(path).is_file()
+    ):
+        raise ValueError("Expected the exact rejected job")
+    uri = Path(path).absolute().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if (
+            db.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('runs','rejected')"
+            ).fetchone()[0]
+            != 2
+        ):
+            raise ValueError("Expected the exact rejected job")
         if not db.execute(
             "DELETE FROM runs WHERE job=? AND origin=? AND scope=? AND statement=? "
             "AND done=0 AND job IN (SELECT job FROM rejected)",

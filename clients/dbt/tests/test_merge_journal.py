@@ -88,3 +88,19 @@ def test_discard_requires_rejected_identity(tmp_path):
     assert apply_merge(c, "ok", path, "next", "s")
     with pytest.raises(ValueError):
         discard_rejected(c, path, "next", "s", "ok")
+
+
+def test_discard_does_not_initialize_journal(tmp_path):
+    import sqlite3
+    from merge_journal import discard_rejected
+
+    path = tmp_path / "empty"
+    for invalid in (path, ":memory:", ""):
+        with pytest.raises(ValueError):
+            discard_rejected(Cursor(), invalid, "job", "scope", "bad")
+    assert not path.exists()
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE runs(job TEXT PRIMARY KEY)")
+    db.close()
+    with pytest.raises(ValueError):
+        discard_rejected(Cursor(), path, "job", "scope", "bad")
