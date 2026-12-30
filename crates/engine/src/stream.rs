@@ -47,7 +47,7 @@ fn span_selection(
             if lo >= end {
                 break;
             }
-            if hi > start {
+            if lo.max(start) < hi.min(end) {
                 selected
                     .push((retained + (lo.max(start) - start))..(retained + (hi.min(end) - start)));
             }
@@ -1135,6 +1135,12 @@ pub(crate) fn rewrite_has_data(
 mod tests {
     use super::*;
     use iceberg::spec::{DataFileFormat, Schema};
+
+    #[test]
+    fn ignore_empty_groups_and_spans() {
+        let (groups, _) = span_selection([5, 0, 5, 5].into_iter(), &[(4, 7), (11, 11)]);
+        assert_eq!(groups, [0, 2]);
+    }
 
     #[test]
     fn mixed_append_history_reads_the_tail() {
