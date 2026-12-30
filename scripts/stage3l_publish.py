@@ -24,7 +24,8 @@ def stage(writer):
     try:
         # Non-idempotent arithmetic makes accidental duplicate commits observable.
         rows = writer.execute("CONSUME STREAM events").fetchall()
-        for table, change in zip(TABLES, adjustments(rows), strict=True):
+        last = writer.execute("SELECT val FROM progress WHERE id=1").fetchone()[0]
+        for table, change in zip(TABLES, adjustments(rows, last), strict=True):
             writer.execute(f"UPDATE {table} SET val=val{change:+d} WHERE id=1")
     except Exception:
         writer.rollback()
@@ -114,6 +115,15 @@ def run(port, phase, path):
             seen = result.result()
         assert b.execute("SELECT * FROM events").fetchall() == []
         assert snapshot() == 9 and len(set(seen)) > 1, seen
+        a.execute("INSERT INTO adjustments VALUES(1,100,10,1)")
+        try:
+            stage(a)
+        except ValueError as e:
+            assert "duplicate" in str(e)
+        else:
+            raise AssertionError("duplicate settlement accepted")
+        assert snapshot() == 9
+        assert b.execute("SELECT id FROM events").fetchall() == [(1,)]
         print(
             "OK four-table publish",
             os.environ["LH_EDGE_PAIR"],
