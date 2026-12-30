@@ -28,7 +28,10 @@ it("does not operate a replacement Task or drop pre-existing objects", async () 
     rejectTable = false;
     await execute(ddl);
     await execute("ALTER DYNAMIC TABLE D.S.DT REFRESH");
+    const derived = ddl.replace("D.S.DT","D.S.CHILD").replace("D.S.SRC","D.S.DT").replace("SUM(V)","SUM(NET)");
+    await expect(execute(derived.replace("60","120"))).rejects.toThrow("TARGET_LAG");
     taskId = "replacement";
+    await expect(execute(derived)).rejects.toThrow("replaced");
     await expect(execute("ALTER DYNAMIC TABLE D.S.DT REFRESH")).rejects.toThrow();
     expect(calls.filter(x => x.startsWith("EXECUTE"))).toHaveLength(1);
     expect(await (await execute("SHOW DYNAMIC TABLES")).json()).toEqual({rows:[]});

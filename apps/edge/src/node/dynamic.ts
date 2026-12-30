@@ -46,8 +46,8 @@ const listing = "SHOW TASKS IN ACCOUNT STARTS WITH 'LH_DT_'";
 // original task ID, including after a task is dropped and its name reused.
 export async function executeDynamic(db: import("node:sqlite").DatabaseSync, plan: string[], run: Execute, child: Execute) {
   db.exec("CREATE TABLE IF NOT EXISTS dynamic_tasks(name TEXT PRIMARY KEY, task_id TEXT NOT NULL)");
-  db.exec("CREATE TABLE IF NOT EXISTS dynamic_inputs(task_id TEXT PRIMARY KEY, source TEXT NOT NULL, lineage TEXT NOT NULL)");
-  const inputs = db.prepare("SELECT source,lineage FROM dynamic_inputs WHERE task_id=?");
+  db.exec("CREATE TABLE IF NOT EXISTS dynamic_inputs(task_id TEXT PRIMARY KEY, source TEXT NOT NULL, lineage TEXT NOT NULL, minutes INTEGER NOT NULL)");
+  const inputs = db.prepare("SELECT source,lineage,minutes FROM dynamic_inputs WHERE task_id=?");
   const lookup = db.prepare("SELECT task_id FROM dynamic_tasks WHERE name=?");
   const name = (row: unknown[]) => [row[1],row[2],row[0]].join(".");
   const registered = (row: unknown[]) => typeof row[12] === "string" && lookup.get(name(row))?.task_id === row[12];
@@ -82,7 +82,10 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
   const source = plan[0]!.split(" ").at(-1)!;
   const parent = task(source);
   const parentId = lookup.get(parent)?.task_id;
+  const minutes = Number(/SCHEDULE = '(\d+) MINUTES'/.exec(plan[2]!)![1]);
   if (parentId) {
+    if (inputs.get(parentId)?.minutes !== minutes)
+      throw edgeError("FEATURE_NOT_SUPPORTED","Chained models must use the same TARGET_LAG.");
     if (!(await tasks()).rows.some(r => name(r)===parent && registered(r)))
       throw edgeError("OBJECT_NOT_FOUND","Dynamic source task was removed or replaced.");
     plan = [...plan];
@@ -111,7 +114,7 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
     const target = plan[3]!.split(" ")[2]!;
     const row = (await tasks()).rows.find(r => name(r) === target);
     if (typeof row?.[12] !== "string") throw edgeError("OBJECT_NOT_FOUND","Missing refresh task.");
-    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?)").run(row[12],source,lineage);
+    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?,?)").run(row[12],source,lineage,minutes);
     db.prepare("INSERT OR REPLACE INTO dynamic_tasks VALUES(?,?)").run(target,row[12]);
     const result = await run(plan[3]!);
     if (!result.ok) await rollback();
