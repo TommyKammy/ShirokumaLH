@@ -72,11 +72,20 @@ def measure(port, mode, digits):
     import numpy as np
     import pyarrow as pa
 
+    wide = mode.startswith("wide-")
+    mode = mode.removeprefix("wide-")
     size = 10**digits
     sources = " CROSS JOIN ".join(f"d a{i}" for i in range(digits))
     expr = "+".join(f"{10**i}*a{i}.x" for i in range(digits))
     sql = f"""WITH d AS (SELECT * FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) t(x))
     SELECT CAST({expr} AS BIGINT) AS id FROM {sources} ORDER BY id"""
+    if wide:
+        from decimal import Decimal
+
+        value = Decimal("9" * 32 + ".123456")
+        sql = f"""SELECT id, CAST('{value}' AS NUMBER(38,6)) AS amount,
+            CASE WHEN id%2=0 THEN '雪' ELSE NULL END AS category, -id AS refund
+            FROM ({sql}) s ORDER BY id"""
     with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
         c = conn.cursor()
         c.execute("USE WAREHOUSE WH")
@@ -85,21 +94,53 @@ def measure(port, mode, digits):
         if mode == "eager":
             batches = c.execute(sql, page_size=65536).fetch_arrow_table().to_batches()
         else:
-            batches = c.execute_batches(sql).fetch_arrow_batches()
+            cur = c.execute_batches(sql)
+            batches = getattr(
+                cur, "fetch_" + ("arrow" if mode == "batch" else mode) + "_batches"
+            )()
         n = 0
         for batch in batches:
             if not n:
                 first = time.monotonic() - start
+            if mode == "pandas":
+                batch = (
+                    pa.Table.from_pandas(batch, preserve_index=False)
+                    .combine_chunks()
+                    .to_batches()[0]
+                )
+            elif mode == "polars":
+                batch = batch.to_arrow().combine_chunks().to_batches()[0]
             end = n + len(batch)
             assert len(batch) <= 65536 and batch.column(0).equals(
                 pa.array(np.arange(n, end, dtype=np.int64))
             )
+            if wide:
+                ids = np.arange(n, end, dtype=np.int64)
+                assert batch.column(1).equals(
+                    pa.repeat(pa.scalar(value, type=pa.decimal128(38, 6)), len(batch))
+                )
+                assert (
+                    batch.column(2)
+                    .cast(pa.string())
+                    .equals(
+                        pa.array(np.where(ids % 2 == 0, "雪", None), type=pa.string())
+                    )
+                )
+                assert batch.column(3).equals(pa.array(-ids))
             n = end
         assert n == size
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
             1024**2 if sys.platform == "darwin" else 1024
         )
-        print("CLIENT", mode, n, first, time.monotonic() - start, rss, flush=True)
+        print(
+            "WIDE" if wide else "CLIENT",
+            mode,
+            n,
+            first,
+            time.monotonic() - start,
+            rss,
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
@@ -112,6 +153,25 @@ if __name__ == "__main__":
         with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
             conn.execute("CREATE WAREHOUSE WH")
         typed(port)
+        for digits in (6, 7):
+            peaks = {}
+            for mode in ("batch", "eager", "pandas", "polars"):
+                output = subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-B",
+                        __file__,
+                        str(port),
+                        "wide-" + mode,
+                        str(digits),
+                    ],
+                    text=True,
+                )
+                print(output, end="", flush=True)
+                peaks[mode] = float(output.split()[-1])
+            if digits == 7:
+                for mode in ("batch", "pandas", "polars"):
+                    assert peaks[mode] < peaks["eager"], peaks
         for digits in (6, 7):
             for mode in ("batch", "eager"):
                 subprocess.run(
