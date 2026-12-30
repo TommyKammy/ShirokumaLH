@@ -31,18 +31,18 @@ fn paths_are_case_sensitive_and_flatten_handles_both_shapes() {
     assert_eq!(get(r#"["MIXED"]"#), None);
     assert_eq!(get(r#"["items",5]"#), None);
     assert_eq!(get(r#"["user","name",0]"#), None);
-    let rows = flatten_rows(r#"[10,20]"#, 0, false).unwrap();
+    let rows = flatten_rows(r#"[10,20]"#, 0, false, false).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].index, Some(1));
     assert_eq!(rows[1].key, None);
     assert_eq!(rows[1].value, "20");
-    let rows = flatten_rows(r#"{"a":1}"#, 3, false).unwrap();
+    let rows = flatten_rows(r#"{"a":1}"#, 3, false, false).unwrap();
     assert_eq!(rows[0].key.as_deref(), Some("a"));
     assert_eq!(rows[0].path, "['a']");
     assert_eq!(rows[0].index, None);
     assert_eq!(rows[0].seq, 3);
     for scalar in ["1", "\"x\"", "null", "[]", "{}"] {
-        assert!(flatten_rows(scalar, 0, false).unwrap().is_empty());
+        assert!(flatten_rows(scalar, 0, false, false).unwrap().is_empty());
     }
 }
 
@@ -3231,8 +3231,8 @@ async fn is_null_value_uses_logical_type_for_rows_paths_views_and_flatten() {
 async fn flatten_this_reference_counts_repeated_input_size_against_limit() {
     let input = format!("[{}]", vec!["0"; 5800].join(","));
     assert_eq!(input.len(), 11601);
-    assert!(flatten_rows(&input, 0, false).is_ok());
-    let error = flatten_rows(&input, 0, true).unwrap_err();
+    assert!(flatten_rows(&input, 0, false, false).is_ok());
+    let error = flatten_rows(&input, 0, true, false).unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
     assert!(error.message.contains("FLATTEN result exceeds"));
 

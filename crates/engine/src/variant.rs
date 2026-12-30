@@ -489,6 +489,7 @@ const FLATTEN_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FlatRow {
+    parent: Option<String>,
     seq: i64,
     key: Option<String>,
     path: String,
@@ -496,76 +497,87 @@ struct FlatRow {
     value: String,
 }
 
-fn flatten_rows(text: &str, seq: i64, use_this: bool) -> Result<Vec<FlatRow>> {
+fn flatten_rows(text: &str, seq: i64, use_this: bool, recursive: bool) -> Result<Vec<FlatRow>> {
     let value = parse(text)
         .map_err(|_| EngineError::new(ErrorCode::InvalidValueForType, "Invalid JSON value."))?;
-    let count = match &value {
-        Json::Array(items) => items.len(),
-        Json::Object(entries) => entries.len(),
-        _ => 0,
-    };
-    if count > FLATTEN_MAX_ITEMS {
-        return Err(EngineError::new(
-            ErrorCode::ResourceLimitExceeded,
-            "FLATTEN result exceeds the safe memory limit.",
-        ));
-    }
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::new();
     let mut bytes = 0usize;
-    let this_bytes = if use_this { text.len() } else { 0 };
-    let mut charge = |row: &FlatRow| -> Result<()> {
-        bytes = bytes
-            .saturating_add(row.path.len())
-            .saturating_add(row.key.as_ref().map_or(0, String::len))
-            .saturating_add(row.value.len())
-            .saturating_add(64)
-            .saturating_add(this_bytes);
-        if bytes > FLATTEN_MAX_BYTES {
-            return Err(EngineError::new(
-                ErrorCode::ResourceLimitExceeded,
-                "FLATTEN result exceeds the safe memory limit.",
-            ));
+    fn visit(
+        value: &Json,
+        prefix: &str,
+        seq: i64,
+        use_this: bool,
+        recursive: bool,
+        rows: &mut Vec<FlatRow>,
+        bytes: &mut usize,
+    ) -> Result<()> {
+        let parent = use_this.then(|| value.to_text());
+        let mut emit =
+            |key: Option<String>, index: Option<i64>, path: String, item: &Json| -> Result<()> {
+                let text = item.to_text();
+                *bytes = bytes
+                    .saturating_add(path.len())
+                    .saturating_add(key.as_ref().map_or(0, String::len))
+                    .saturating_add(text.len())
+                    .saturating_add(64)
+                    .saturating_add(parent.as_ref().map_or(0, String::len));
+                if *bytes > FLATTEN_MAX_BYTES || rows.len() >= FLATTEN_MAX_ITEMS {
+                    return Err(EngineError::new(
+                        ErrorCode::ResourceLimitExceeded,
+                        "FLATTEN result exceeds the safe memory limit.",
+                    ));
+                }
+                rows.push(FlatRow {
+                    seq,
+                    key,
+                    index,
+                    path: path.clone(),
+                    value: text,
+                    parent: if recursive { parent.clone() } else { None },
+                });
+                if recursive && matches!(item, Json::Array(_) | Json::Object(_)) {
+                    visit(item, &path, seq, use_this, true, rows, bytes)?
+                }
+                Ok(())
+            };
+        match value {
+            Json::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    emit(None, Some(i as i64), format!("{prefix}[{i}]"), item)?
+                }
+            }
+            Json::Object(entries) => {
+                for (key, item) in entries {
+                    let path = if !recursive {
+                        format!("['{key}']")
+                    } else if key.is_empty() || key.contains(['.', '[', ']', char::from(39)]) {
+                        format!("{prefix}['{}']", key.replace(char::from(39), "''"))
+                    } else if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    emit(Some(key.clone()), None, path, item)?
+                }
+            }
+            _ => {}
         }
         Ok(())
-    };
-    match &value {
-        Json::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                let row = FlatRow {
-                    seq,
-                    key: None,
-                    path: format!("[{i}]"),
-                    index: Some(i as i64),
-                    value: item.to_text(),
-                };
-                charge(&row)?;
-                rows.push(row);
-            }
-        }
-        Json::Object(entries) => {
-            for (key, item) in entries {
-                let row = FlatRow {
-                    seq,
-                    key: Some(key.clone()),
-                    path: format!("['{key}']"),
-                    index: None,
-                    value: item.to_text(),
-                };
-                charge(&row)?;
-                rows.push(row);
-            }
-        }
-        _ => {}
     }
+    visit(&value, "", seq, use_this, recursive, &mut rows, &mut bytes)?;
     Ok(rows)
 }
 
 fn encode_flat(row: &FlatRow) -> String {
-    let value = serde_json::json!([row.seq, row.key, row.path, row.index, row.value]);
+    let mut value = serde_json::json!([row.seq, row.key, row.path, row.index, row.value]);
+    if let (Some(parent), Some(items)) = (&row.parent, value.as_array_mut()) {
+        items.push(serde_json::Value::String(parent.clone()));
+    }
     value.to_string()
 }
 
 struct FlatParts {
+    parent: Option<String>,
     seq: i64,
     key: Option<String>,
     path: String,
@@ -577,7 +589,7 @@ fn flat_parts(text: &str) -> Option<FlatParts> {
     let Json::Array(items) = parse(text).ok()? else {
         return None;
     };
-    if items.len() != 5 {
+    if !matches!(items.len(), 5 | 6) {
         return None;
     }
     let i64_of = |v: &Json| -> Option<i64> {
@@ -603,6 +615,7 @@ fn flat_parts(text: &str) -> Option<FlatParts> {
         other => Some(i64_of(other)?),
     };
     Some(FlatParts {
+        parent: items.get(5).and_then(string_of),
         seq,
         key,
         path,
@@ -684,13 +697,17 @@ impl ScalarUDFImpl for VariantFn {
             | "__lh_text_from_hex"
             | "__lh_flat_key"
             | "__lh_flat_path"
+            | "__lh_flat_parent"
             | "__lh_flat_value"
             | "__lh_flat_this" => DataType::Utf8,
             "__lh_variant_cast_bigint"
             | "__lh_variant_try_cast_bigint"
             | "__lh_flat_seq"
             | "__lh_flat_index" => DataType::Int64,
-            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
+            "__lh_flatten_recursive_rows"
+            | "__lh_flatten_recursive_outer_rows"
+            | "__lh_flatten_outer_rows"
+            | "__lh_flatten_rows" => {
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
             }
             _ => DataType::Utf8,
@@ -1031,7 +1048,10 @@ impl ScalarUDFImpl for VariantFn {
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
-            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
+            "__lh_flatten_recursive_rows"
+            | "__lh_flatten_recursive_outer_rows"
+            | "__lh_flatten_outer_rows"
+            | "__lh_flatten_rows" => {
                 let arrays = ColumnarValue::values_to_arrays(&args.args)?;
                 let inputs = cast(&arrays[0], &DataType::Utf8)?;
                 let inputs = inputs
@@ -1059,10 +1079,15 @@ impl ScalarUDFImpl for VariantFn {
                         vec![]
                     } else {
                         let use_this = !flags.is_null(i) && flags.value(i);
-                        flatten_rows(inputs.value(i), seq, use_this)
-                            .map_err(|e| udf_error(&e.message))?
+                        flatten_rows(
+                            inputs.value(i),
+                            seq,
+                            use_this,
+                            self.name.contains("_recursive_"),
+                        )
+                        .map_err(|e| udf_error(&e.message))?
                     };
-                    if rows.is_empty() && self.name == "__lh_flatten_outer_rows" {
+                    if rows.is_empty() && self.name.contains("_outer_") {
                         if !inputs.is_null(i)
                             && flags.is_valid(i)
                             && flags.value(i)
@@ -1071,8 +1096,18 @@ impl ScalarUDFImpl for VariantFn {
                             return Err(udf_error("FLATTEN result exceeds the safe memory limit."));
                         }
                         // Encoded null denotes SQL NULL, unlike the string "null" for JSON null.
+                        let parent = if self.name.contains("_recursive_")
+                            && !inputs.is_null(i)
+                            && flags.is_valid(i)
+                            && flags.value(i)
+                        {
+                            let text = canonicalize_cell("VARIANT", inputs.value(i))?;
+                            (text != "[]" && text != "{}").then_some(text)
+                        } else {
+                            None
+                        };
                         builder.values().append_value(
-                            serde_json::json!([seq, null, "", null, null]).to_string(),
+                            serde_json::json!([seq, null, "", null, null, parent]).to_string(),
                         );
                     }
                     for row in rows {
@@ -1138,6 +1173,7 @@ impl ScalarUDFImpl for VariantFn {
                                 "key" => parsed.key,
                                 "path" => Some(parsed.path),
                                 "value" => parsed.value,
+                                "parent" => parsed.parent,
                                 _ => None,
                             });
                         } else {
@@ -1182,6 +1218,8 @@ pub fn register(ctx: &SessionContext) {
     }
     for name in [
         "__lh_variant_get",
+        "__lh_flatten_recursive_rows",
+        "__lh_flatten_recursive_outer_rows",
         "__lh_flatten_rows",
         "__lh_flatten_outer_rows",
         "__lh_variant_cast_varchar",
@@ -1199,12 +1237,16 @@ pub fn register(ctx: &SessionContext) {
         "__lh_flat_key",
         "__lh_flat_path",
         "__lh_flat_index",
+        "__lh_flat_parent",
         "__lh_flat_value",
         "__lh_flat_this",
     ] {
         let types = match name {
             "__lh_variant_get" => vec![DataType::Utf8, DataType::Utf8],
-            "__lh_flatten_outer_rows" | "__lh_flatten_rows" => {
+            "__lh_flatten_recursive_rows"
+            | "__lh_flatten_recursive_outer_rows"
+            | "__lh_flatten_outer_rows"
+            | "__lh_flatten_rows" => {
                 vec![DataType::Utf8, DataType::Int64, DataType::Boolean]
             }
             _ => vec![DataType::Utf8],

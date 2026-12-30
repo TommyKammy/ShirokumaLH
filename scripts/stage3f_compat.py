@@ -745,8 +745,9 @@ def measure(port, dest):
         compare_gap(cur, dest, "", nineteenth_cases(), 19, exact)
         from stage3m_gap import cases as twentieth_cases
         compare_gap(cur, dest, "", twentieth_cases(), 20, exact)
-        from stage3m_gap import twenty_first
+        from stage3m_gap import twenty_first, twenty_second
         compare_gap(cur, dest, "", twenty_first(), 21, exact)
+        compare_gap(cur, dest, "", twenty_second(), 22, exact)
         commerce(cur)
         cur.execute("ALTER SESSION SET TIMEZONE='UTC'")
         # Bits beyond the signed 128-bit word are dropped before the local

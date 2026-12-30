@@ -52,3 +52,42 @@ def twenty_first():
         FROM sales s JOIN customers c ON s.id=c.id GROUP BY 1"""
         out[grain] = (sql, [(date(2024, month, day), Decimal(7))])
     return out
+
+
+def twenty_second():
+    out = {}
+    for label, value in [
+        ("null", "null"),
+        ("boolean", "true"),
+        ("text", '"雪"'),
+        ("wide", "9" * 38),
+        ("array", "[]"),
+        ("object", "{}"),
+    ]:
+        doc = '{"a":[{"b":' + value + "}]}"
+        source = f"TABLE(FLATTEN(INPUT=>PARSE_JSON('{doc}'),RECURSIVE=>TRUE)) f"
+        out[label] = (
+            "SELECT f.path,TO_JSON(f.value),TO_JSON(f.this) FROM "
+            + source
+            + " WHERE f.path='a[0].b'",
+            [("a[0].b", value, '{"b":' + value + "}")],
+        )
+        out[label + " paths"] = (
+            "SELECT f.path,f.key,f.index FROM " + source + " ORDER BY f.path",
+            [("a", "a", None), ("a[0]", None, 0), ("a[0].b", "b", None)],
+        )
+    for empty in ("[]", "{}"):
+        out["outer " + empty] = (
+            f"SELECT f.path, f.index FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('{empty}'),OUTER=>TRUE,RECURSIVE=>TRUE)) f",
+            [("", None)],
+        )
+    out["scalar outer"] = (
+        "SELECT TO_JSON(f.this) FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('42'),OUTER=>TRUE,RECURSIVE=>TRUE)) f",
+        [("42",)],
+    )
+    out["lateral"] = (
+        """SELECT f.path,TO_JSON(f.this) FROM (SELECT PARSE_JSON('[[1]]') AS v) t,
+    LATERAL FLATTEN(INPUT=>t.v, RECURSIVE=>TRUE) f ORDER BY f.path""",
+        [("[0]", "[[1]]"), ("[0][0]", "[1]")],
+    )
+    return out

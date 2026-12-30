@@ -120,6 +120,7 @@ fn is_variant_function(name: &ObjectName) -> bool {
                 | "__LH_VARIANT_TRY_CAST_ARRAY"
                 | "__LH_FLAT_VALUE"
                 | "__LH_FLAT_THIS"
+                | "__LH_FLAT_PARENT"
         )
     })
 }

@@ -20,9 +20,19 @@ use super::rewrite::{
     unnamed_projection_alias,
 };
 
-fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, bool)> {
+fn rows_function(outer: bool, recursive: bool) -> &'static str {
+    match (outer, recursive) {
+        (true, true) => "__lh_flatten_recursive_outer_rows",
+        (false, true) => "__lh_flatten_recursive_rows",
+        (true, false) => "__lh_flatten_outer_rows",
+        (false, false) => "__lh_flatten_rows",
+    }
+}
+
+fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, (bool, bool))> {
     let mut input = None;
     let mut outer = None;
+    let mut recursive = None;
     for arg in args {
         match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
@@ -41,6 +51,16 @@ fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, bool)> {
                 name,
                 arg: FunctionArgExpr::Expr(Expr::Value(v)),
                 ..
+            } if recursive.is_none() && name.value.eq_ignore_ascii_case("RECURSIVE") => {
+                let ast::Value::Boolean(flag) = v.value else {
+                    return Err(EngineError::syntax("RECURSIVE expects a boolean literal"));
+                };
+                recursive = Some(flag);
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(Expr::Value(v)),
+                ..
             } if outer.is_none() && name.value.eq_ignore_ascii_case("OUTER") => {
                 let ast::Value::Boolean(flag) = v.value else {
                     return Err(EngineError::syntax("OUTER expects a boolean literal"));
@@ -49,18 +69,18 @@ fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, bool)> {
             }
             _ => {
                 return Err(EngineError::unsupported(
-                    "FLATTEN expects INPUT and optional boolean OUTER",
+                    "FLATTEN expects INPUT and optional boolean OUTER and RECURSIVE",
                 ));
             }
         }
     }
     Ok((
         input.ok_or_else(|| EngineError::syntax("FLATTEN requires INPUT"))?,
-        outer.unwrap_or(false),
+        (outer.unwrap_or(false), recursive.unwrap_or(false)),
     ))
 }
 
-fn flatten_input(args: &FunctionArguments) -> Result<(Expr, bool)> {
+fn flatten_input(args: &FunctionArguments) -> Result<(Expr, (bool, bool))> {
     let FunctionArguments::List(list) = args else {
         return Err(EngineError::unsupported(
             "FLATTEN requires INPUT => expression",
@@ -102,7 +122,7 @@ impl FlatRefs<'_> {
         let Some(func) = flat_function(column) else {
             return Ok(None);
         };
-        if column.eq_ignore_ascii_case("THIS") {
+        if column.eq_ignore_ascii_case("THIS") && !self.input_hidden.is_empty() {
             let input = Expr::CompoundIdentifier(vec![
                 self.base_alias.clone(),
                 Ident::with_quote('"', self.input_hidden.to_string()),
@@ -113,7 +133,14 @@ impl FlatRefs<'_> {
             self.base_alias.clone(),
             Ident::with_quote('"', self.hidden.to_string()),
         ]);
-        Ok(Some(make_call(func, &[base])?))
+        Ok(Some(make_call(
+            if func == "__lh_flat_this" {
+                "__lh_flat_parent"
+            } else {
+                func
+            },
+            &[base],
+        )?))
     }
 }
 
@@ -574,12 +601,8 @@ fn table_function_derived(
     alias: Option<TableAlias>,
     this_used: bool,
 ) -> Result<TableFactor> {
-    let (input, outer) = flatten_input(&func.args)?;
-    let rows_fn = if outer {
-        "__lh_flatten_outer_rows"
-    } else {
-        "__lh_flatten_rows"
-    };
+    let (input, (outer, recursive)) = flatten_input(&func.args)?;
+    let rows_fn = rows_function(outer, recursive);
     let alias_name = alias
         .as_ref()
         .map(|a| a.name.value.clone())
@@ -589,7 +612,9 @@ fn table_function_derived(
     let cols = flat_columns()
         .iter()
         .map(|name| {
-            if *name == "THIS" {
+            if *name == "THIS" && recursive {
+                r#"__lh_flat_parent("__SHIROKUMA_FLAT") AS "THIS""#.to_string()
+            } else if *name == "THIS" {
                 "__lh_flat_this(\"__SHIROKUMA_FLAT_INPUT\") AS \"THIS\"".to_string()
             } else {
                 format!(
@@ -719,7 +744,9 @@ fn flat_extract_items(
     let mut items = Vec::with_capacity(6);
     for column in flat_columns() {
         let func = flat_function(column).unwrap_or("__lh_flat_value");
-        let expr = if column == "THIS" {
+        let expr = if column == "THIS" && input_hidden.is_empty() {
+            make_call("__lh_flat_parent", std::slice::from_ref(&base))?
+        } else if column == "THIS" {
             make_call(func, std::slice::from_ref(&input))?
         } else {
             make_call(func, std::slice::from_ref(&base))?
@@ -889,7 +916,7 @@ fn correlated_flatten_query(
             })
             .collect::<Vec<_>>()
     };
-    for (n, (input, alias, outer)) in flatten_specs.into_iter().enumerate() {
+    for (n, (input, alias, (outer, recursive))) in flatten_specs.into_iter().enumerate() {
         let mut input = input;
         for (prior_alias, prior_hidden, prior_input_hidden) in &aliases {
             rewrite_flat_refs(
@@ -948,11 +975,7 @@ fn correlated_flatten_query(
         let seq_ref = Expr::CompoundIdentifier(vec![base_ident.clone(), seq_ident]);
         let use_this = bool_expr(this_used[n])?;
         let rows = make_call(
-            if outer {
-                "__lh_flatten_outer_rows"
-            } else {
-                "__lh_flatten_rows"
-            },
+            rows_function(outer, recursive),
             &[input_ref, seq_ref, use_this],
         )?;
         let unnested = make_call("UNNEST", &[rows])?;
@@ -983,7 +1006,16 @@ fn correlated_flatten_query(
             },
             joins: Vec::new(),
         };
-        aliases.push((alias, hidden, input_hidden));
+        // Recursive THIS is carried by each encoded row.
+        aliases.push((
+            alias,
+            hidden,
+            if recursive {
+                String::new()
+            } else {
+                input_hidden
+            },
+        ));
     }
     select.from = vec![current];
     // Expand wildcards before replacing alias references: bare `*` is the
