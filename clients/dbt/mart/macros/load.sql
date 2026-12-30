@@ -21,6 +21,16 @@
       {% else %}
         {{ sql }}
       {% endif %}
+    {% elif this.identifier == 'customer_history' %}
+      merge into customer_history t using ({{ sql }}) s
+      on t.customer_id=s.customer_id and t.valid_from=s.valid_from
+      when matched and s.segment is null then delete
+      when matched and (s.segment<>t.segment or s.valid_to<>t.valid_to
+        or (s.valid_to is null and t.valid_to is not null)
+        or (s.valid_to is not null and t.valid_to is null))
+        then update set segment=s.segment, valid_to=s.valid_to
+      when not matched and s.segment is not null then insert (customer_id,segment,valid_from,valid_to)
+        values(s.customer_id,s.segment,s.valid_from,s.valid_to)
     {% elif this.identifier == 'delta_months' %}
       insert overwrite into delta_months {{ sql }}
     {% else %}

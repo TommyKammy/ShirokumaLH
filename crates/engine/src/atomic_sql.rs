@@ -103,7 +103,8 @@ impl Engine {
                     let [binding] = matches.as_slice() else {
                         return Err(EngineError::unsupported("Expected one binding per table"));
                     };
-                    if plan.read
+                    if plan.deferred
+                        || plan.read
                         || plan.table != name
                         || !seen.insert((&binding.namespace, &binding.table))
                     {
@@ -117,7 +118,7 @@ impl Engine {
                     // A standalone INSERT uses normal SQL append semantics. Never
                     // turn an insert into a silent no-op on a matched key.
                     let mut normalized;
-                    let statement = if plan.insert_check.is_some() {
+                    let statement = if plan.insert_check.is_some() && !plan.keys.is_empty() {
                         if sql.len() != 1 {
                             return Err(EngineError::unsupported(
                                 "Use a standalone INSERT per table",
@@ -386,6 +387,27 @@ impl<'a> AtomicSession<'a> {
         }
         let one = cmd.to_string();
         let first = session_batch::plan(std::slice::from_ref(&one)).map_err(|_| invalid())?;
+        if let Some(right) = first.join_table {
+            let mut all = self.writes[1..].to_vec();
+            all.push(one);
+            let plan = session_batch::plan(&all).map_err(|_| invalid())?;
+            let mut scope = StatementScope {
+                security: self.scope.security.clone(),
+                ..Default::default()
+            };
+            for name in [&first.table, &right] {
+                let mut matches = self.scope.bindings.iter().filter(|b| &b.name == name);
+                scope
+                    .bindings
+                    .push(matches.next().ok_or_else(invalid)?.clone());
+                if matches.next().is_some() {
+                    return Err(invalid());
+                }
+            }
+            let rows = self.engine.execute_scoped(&plan.sql, &scope, None).await?;
+            self.state = State::Open;
+            return Ok(AtomicReply::Rows(Box::new(rows)));
+        }
         let table = first.table;
         let bindings: Vec<_> = self
             .scope
@@ -409,7 +431,8 @@ impl<'a> AtomicSession<'a> {
                 self.engine.execute_scoped(&plan.sql, &scope, None).await?,
             ))
         } else {
-            if self.writes.len() > 64
+            if plan.deferred
+                || self.writes.len() > 64
                 || (!self.tables.contains_key(&table) && self.tables.len() >= 16)
                 || (local.len() > 1
                     && (plan.insert_check.is_some()

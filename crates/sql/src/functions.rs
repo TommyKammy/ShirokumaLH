@@ -70,6 +70,10 @@ const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
 ];
 const SCALARS: &[(&str, Capabilities)] = &[
     // 条件・NULL
+    ("BOOLAND", R),
+    ("BOOLOR", R),
+    ("BOOLXOR", R),
+    ("BOOLNOT", R),
     ("COALESCE", R),
     ("DECODE", R),
     ("EQUAL_NULL", R),
@@ -84,6 +88,11 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("ZEROIFNULL", R),
     // 数値
     ("ABS", R),
+    ("GETBIT", R),
+    ("BITSHIFTLEFT", R),
+    ("BITSHIFTRIGHT", R),
+    ("BIT_SHIFTLEFT", R),
+    ("BIT_SHIFTRIGHT", R),
     ("BITAND", R),
     ("BITOR", R),
     ("BITXOR", R),

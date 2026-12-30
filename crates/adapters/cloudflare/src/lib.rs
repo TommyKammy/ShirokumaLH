@@ -240,7 +240,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
                 )
             }),
         Request::SessionBatch { statements } => shirokuma_sql::session_batch::plan(&statements).map(|plan| json!({
-            "table":plan.table,"keys":plan.keys.iter().map(i64::to_string).collect::<Vec<_>>(),"sql":plan.sql,"read":plan.read,"insertCheck":plan.insert_check
+            "table":plan.table,"deferred":plan.deferred,"joinTable":plan.join_table,"keys":plan.keys.iter().map(i64::to_string).collect::<Vec<_>>(),"sql":plan.sql,"read":plan.read,"insertCheck":plan.insert_check
         })),
         Request::ClassifyOperation { sql } => {
             Ok(json!({"operation_id_required":account::operation_id_required(&sql)}))

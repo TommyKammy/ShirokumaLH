@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { captureSource } from "./transaction-source";
 import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 import type { DatabaseSync } from "node:sqlite";
@@ -46,10 +47,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   const directBusy = new Set<string>();
   // Point increments share the durable UPDATE queue (including its preview
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
-  const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
+  const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean, guardedId?:number | undefined}>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
-    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor) {
+    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
     operation = operation?.toLowerCase();
     const cmd = sql.trim().replace(/;$/, "").trim().toUpperCase();
     const begin = /^(BEGIN( TRANSACTION)?|START TRANSACTION)$/.test(cmd);
@@ -170,7 +171,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 let security;
                 for (const [table, statements] of targets) {
                   const plan = core.call({op:"session_batch", statements});
-                  const bound = atomic.account.bindAtomic(key,plan.insertCheck ? statements[0]! : plan.sql,allowed,actor);
+                  const bound = atomic.account.bindAtomic(key,plan.insertCheck && plan.keys.length ? statements[0]! : plan.sql,allowed,actor);
                   if (security && JSON.stringify(security) !== JSON.stringify(bound.security))
                     throw edgeError("FEATURE_NOT_SUPPORTED","Atomic execution contexts differ.");
                   security = bound.security;
@@ -219,7 +220,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           }
           const plan = core.call({op:"session_batch", statements:state.statements});
           const single = state.statements.length === 1 ? state.statements[0]! : "";
-          const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+$/i.test(single)
+          const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+(?: AND [a-z_][a-z0-9_]*=[0-9]+)?$/i.test(single)
             && (!state.pending || state.prepared === single);
           // Older pending operations were always MERGEs. Never change the
           // statement behind an existing ledger ID.
@@ -234,12 +235,22 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           // Only one speculative encoding slot exists. Let request N enter
           // after N-2 finishes, keeping the slot available to the next writer.
           const previous = prior?.done ?? Promise.resolve();
-          const gate = point && prior?.point ? prior.previous : previous;
-          const cohort = { point, previous, done: Promise.all([previous, next]).then(() => {}) };
+          // Nearby guarded IDs often share a row group. Avoid overlapping
+          // these requests before the engine can inspect actual file paths.
+          const guard = point && / WHERE id=([0-9]+) AND /i.exec(single);
+          const guardedId = guard ? Number(guard[1]) : undefined;
+          const nearby = guardedId !== undefined && prior?.guardedId !== undefined
+            && Math.abs(guardedId-prior.guardedId) < 1024;
+          const gate = point && prior?.point && !nearby ? prior.previous : previous;
+          const cohort = { point, guardedId, previous, done: Promise.all([previous, next]).then(() => {}) };
           commits.set(table,cohort);
           try {
+            const queued = performance.now();
             await gate;
+            const admitted = performance.now();
             result = await run(statement, state.pending);
+            if (process.env.LH_TX_TIMING === "1")
+              console.error("LH_TX_QUEUE", admitted-queued, admitted, performance.now());
             // executeStatement converts known MERGE failures to CoreFailure.
             // An unexpected transport response does not prove non-publication.
             if (!result.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Retry COMMIT with the original operation.");
@@ -267,11 +278,22 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       if (state.pending) throw edgeError("COMMIT_CONFLICT", "Resolve pending COMMIT first.");
       try {
         if (sql.length > 2048) throw edgeError("INVALID_PARAMETER_VALUE","Transaction statement too long.");
-        const statements = [...state.statements, sql];
         const first = core.call({op:"session_batch", statements:[sql]});
         const prior = groups(core,state.statements);
-        const local = [...(prior.get(first.table) ?? []),sql];
+        // Bind the original DML even when capture produces no target writes.
+        if (first.deferred && atomic) atomic.account.checkTransactionInput(key,sql,allowed,actor);
+        const staged = first.deferred && atomic ? await captureSource(core,prior,first.table,sql,readInput) ?? [sql] : [sql];
+        if (!staged.length) {
+          // An empty captured relation stays empty even if its source changes.
+          const result = await run("ROLLBACK");
+          save({...state, aborted:!result.ok});
+          return result;
+        }
+        const statements = [...state.statements,...staged];
+        const local = first.joinTable ? statements : [...(prior.get(first.table) ?? []),...staged];
         const plan = core.call({op:"session_batch", statements:local});
+        if (plan.table !== first.table || plan.read !== first.read)
+          throw edgeError("FEATURE_NOT_SUPPORTED","Transaction target changed during staging.");
         if (plan.read) {
           save(state);
           return await run(plan.sql);
@@ -281,7 +303,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         if (prior.size && (prior.size>1 || !prior.has(plan.table))) {
           const all = new Map(prior).set(plan.table, local);
           for (const texts of all.values()) {
-            if (texts.length>1 && texts.some(text=>core.call({op:"session_batch",statements:[text]}).insertCheck))
+            const plans = texts.map(text=>core.call({op:"session_batch",statements:[text]}));
+            if (plans.some(p=>p.deferred))
+              throw edgeError("FEATURE_NOT_SUPPORTED","MERGE and INSERT SELECT require a single write target.");
+            if (texts.length>1 && plans.some(p=>p.insertCheck))
               throw edgeError("FEATURE_NOT_SUPPORTED","Use one standalone INSERT per atomic target.");
           }
         }
@@ -291,7 +316,9 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         if (db.prepare("SELECT 1 FROM direct_fences WHERE target IN (?, '*')").get(target))
           throw edgeError("COMMIT_CONFLICT","Resolve direct write before reserving keys.");
         const retained = state.locks.filter(k => JSON.stringify(JSON.parse(k).slice(0,3)) !== target);
-        const locks = [...retained,...plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
+        const reservations = plan.keys.length ? plan.keys : ["*"];
+        const locks = [...retained,...reservations.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
+        const reserved = new Set(locks);
         // No await between conflict check and reservation.
         for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {
           const batch: Batch = JSON.parse(String(other.payload));
@@ -299,7 +326,11 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
             batch.aborted = true;
             db.prepare("UPDATE point_batches SET payload=? WHERE id=?").run(JSON.stringify(batch), other.id!);
           }
-          if (!batch.aborted && batch.locks.some(k => locks.includes(k)))
+          if (!batch.aborted && batch.locks.some(k => {
+            const held = JSON.parse(k);
+            return JSON.stringify(held.slice(0,3)) === target &&
+              (held[3] === "*" || !plan.keys.length || reserved.has(k));
+          }))
             throw edgeError("COMMIT_CONFLICT","Another transaction has reserved this key.");
         }
         // Reserve before the asynchronous duplicate check. Direct writers
@@ -316,6 +347,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         return result;
       } catch (e) {
         save({...state,aborted:true});
+        if (e instanceof Response) return e;
         throw e;
       }
     } finally {

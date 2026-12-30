@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def dbt_runner(port, token, directory):
+def dbt_runner(port, token, directory, *, events=False):
     root = Path(__file__).resolve().parents[1]
     project = root / "clients/dbt"
     dest = Path(directory).resolve()
@@ -26,7 +26,7 @@ def dbt_runner(port, token, directory):
     )
     timings = {}
 
-    def invoke(name, command, low, high, *, op=None, interrupt=None, stage="monthly"):
+    def invoke(name, command, low, high, *, op=None, interrupt=None, stage="monthly", files=False, history_only=False):
         started = time.perf_counter()
         folder = dest / name
         args = [
@@ -40,11 +40,18 @@ def dbt_runner(port, token, directory):
             "--log-path",
             str(folder / "logs"),
             "--vars",
-            json.dumps({"initial": low == 0, "low": low, "high": high}),
+            json.dumps({"initial": low == 0, "low": low, "high": high, "events": events, "files": files}),
         ]
+        if name in ("preflight", "preflight_retry"):
+            args.extend(["--select", "event_inputs"])
+        if history_only:
+            args.extend(["--select", "customer_history"])
         child = env.copy()
         child.pop("LH_DBT_PAUSE", None)
         child.pop("LH_DBT_OPERATION", None)
+        child.pop("LH_READ_BARRIER", None)
+        if events and name == "delta":
+            child["LH_READ_BARRIER"] = str(dest)
         if op:
             child["LH_DBT_OPERATION"] = op
         if interrupt:
@@ -72,9 +79,13 @@ def dbt_runner(port, token, directory):
         timings[name] = round(time.perf_counter() - started, 3)
         expected = {
             "seed": ["category_map"],
-            "run": ["delta_months", "monthly"],
-            "test": ["keys", "reconcile"],
+            "run": (["customer_history"] if events else []) + ["delta_months", "monthly"],
+            "test": (["event_inputs"] if events else []) + ["keys", "reconcile"],
         }[command]
+        if name in ("preflight", "preflight_retry"):
+            expected = ["event_inputs"]
+        if history_only:
+            expected = ["customer_history"]
         if sorted(r["unique_id"].split(".")[-1] for r in result["results"]) != expected:
             raise RuntimeError("incomplete dbt invocation")
         if not all(
@@ -83,12 +94,15 @@ def dbt_runner(port, token, directory):
             for r in result["results"]
         ):
             raise RuntimeError("unverified dbt result")
-        if command == "run":
-            events = json.loads((folder / "lineage.json").read_text())["events"]
-            model = next(e for e in events if e["table"] == "monthly")
-            if model["origins"]["net_sales"] != ["mart_sales.net_sales"] or model[
-                "origins"
-            ]["code"] != ["category_map.code"]:
+        if command == "run" and not history_only:
+            lineage = json.loads((folder / "lineage.json").read_text())["events"]
+            model = next(e for e in lineage if e["table"] == "monthly")
+            sources = ["mart_sales.net_sales"]
+            if events:
+                sources.extend(["sale_events.amount", "sale_events.kind"])
+            if files:
+                sources = ["base_months.net_sales", "event_files.amount", "event_files.kind"]
+            if model["origins"]["net_sales"] != sources or model["origins"]["code"] != ["category_map.code"]:
                 raise RuntimeError("incomplete lineage")
         return result
 

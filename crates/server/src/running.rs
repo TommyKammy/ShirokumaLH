@@ -32,6 +32,13 @@ pub fn statements() -> &'static tokio::runtime::Runtime {
         }
         builder
             .thread_name("statements")
+            // Planning a chain of 64 checked updates recursively formats
+            // DataFusion schema names, especially deep in debug builds.
+            .thread_stack_size(if cfg!(debug_assertions) {
+                16 << 20
+            } else {
+                8 << 20
+            })
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("cannot start the statement runtime: {e}"))

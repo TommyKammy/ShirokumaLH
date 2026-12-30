@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn small_scan(files: &[&Arc<FilePart>]) -> bool {
     files.len() <= 2
@@ -17,7 +17,40 @@ pub(super) fn small_scan(files: &[&Arc<FilePart>]) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<VecDeque<Entry>>);
+pub(crate) struct Cache(Mutex<VecDeque<Entry>>, pub(crate) Recent);
+
+// Bounded, advisory only. A recent rewrite of an immutable path makes
+// speculative encoding likely to be discarded at lease acquisition.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Recent(Arc<Mutex<VecDeque<(String, Instant)>>>);
+
+impl Recent {
+    pub(super) fn admit(&self, paths: &[&str], preview: bool) -> bool {
+        let Ok(mut q) = self.0.lock() else {
+            return !preview;
+        };
+        q.retain(|(_, t)| t.elapsed() < Duration::from_secs(2));
+        if preview && q.iter().any(|(path, _)| paths.contains(&path.as_str())) {
+            return false;
+        }
+        for path in paths.iter().take(16) {
+            if q.len() >= 32 {
+                q.pop_front();
+            }
+            q.push_back((path.to_string(), Instant::now()));
+        }
+        true
+    }
+}
+
+#[test]
+fn hot_file_suppresses_preview_only() {
+    let recent = Recent::default();
+    assert!(recent.admit(&["file1"], false));
+    assert!(!recent.admit(&["file2", "file1"], true));
+    assert!(recent.admit(&["file1"], false));
+    assert!(recent.admit(&["file2"], true));
+}
 
 struct Entry {
     created: Instant,
@@ -35,7 +68,7 @@ struct Entry {
 impl Cache {
     fn put(&self, item: Entry) {
         if let Ok(mut entries) = self.0.lock() {
-            while entries.len() >= 8
+            while entries.len() >= 2
                 || entries.iter().map(|e| e.size).sum::<usize>() + item.size > MAX_BYTES
             {
                 if entries.pop_front().is_none() {

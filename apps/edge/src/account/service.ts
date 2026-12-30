@@ -2792,12 +2792,16 @@ export class AccountService {
     this.apply({type:"atomic_published",operation,changes});
   }
 
-  bindAtomic(session: string, sql: string, allowed?: Capability[], actor?: StatementActor) {
+  checkTransactionInput(session: string, sql: string, allowed?: Capability[], actor?: StatementActor) {
     this.assertOperationActor(session, allowed, actor, sql);
     const core = this.checkedState();
     core.call({op:"usable_warehouse", session});
-    const {bound} = core.call({op:"bind", session, sql, operation:random128(),
+    return core.call({op:"bind", session, sql, operation:random128(),
       ...(allowed === undefined ? {} : {allowed})});
+  }
+
+  bindAtomic(session: string, sql: string, allowed?: Capability[], actor?: StatementActor) {
+    const {bound} = this.checkTransactionInput(session, sql, allowed, actor);
     if (bound.kind !== "request" || bound.request.bindings.length !== 1 ||
         bound.request.views?.length || bound.request.streams?.length || bound.request.stages?.length)
       throw edgeError("FEATURE_NOT_SUPPORTED","Expected one ordinary table per atomic target.");

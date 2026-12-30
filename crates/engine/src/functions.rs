@@ -899,7 +899,11 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             *expr = parse_expr_sql(&sql)?;
         }
         n if crate::functions::is_calendar_extractor(n) => compatibility::rewrite(f, n)?,
-        "BOOLAND_AGG"
+        "BOOLAND"
+        | "BOOLOR"
+        | "BOOLXOR"
+        | "BOOLNOT"
+        | "BOOLAND_AGG"
         | "BOOLOR_AGG"
         | "COUNT_IF"
         | "TRY_TO_NUMBER"
@@ -921,6 +925,11 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         | "TRY_BASE64_DECODE_STRING"
         | "SPACE"
         | "INSERT"
+        | "GETBIT"
+        | "BITSHIFTLEFT"
+        | "BITSHIFTRIGHT"
+        | "BIT_SHIFTLEFT"
+        | "BIT_SHIFTRIGHT"
         | "BITAND"
         | "BITOR"
         | "BITXOR"

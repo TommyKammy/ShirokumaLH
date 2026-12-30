@@ -15,6 +15,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         (n, [_]) if crate::functions::is_calendar_extractor(n) => {
             set_name(f, &format!("__lh_{}", n.to_ascii_lowercase()))?
         }
+        ("BOOLAND" | "BOOLOR" | "BOOLXOR", [_, _]) | ("BOOLNOT", [_]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
         ("BOOLAND_AGG" | "BOOLOR_AGG", [_]) => {
             if let Some(window) = &window
                 && !matches!(window, ast::WindowType::WindowSpec(spec)
@@ -66,6 +69,10 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         ("ADD_MONTHS" | "NEXT_DAY" | "PREVIOUS_DAY", [_, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
+        ("BIT_SHIFTLEFT" | "BIT_SHIFTRIGHT", [_, _]) => set_name(
+            f,
+            &format!("__lh_{}", name.replace('_', "").to_ascii_lowercase()),
+        )?,
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
         ("BASE64_ENCODE", [_] | [_, _] | [_, _, _])
         | ("BASE64_DECODE_STRING" | "TRY_BASE64_DECODE_STRING", [_] | [_, _])
@@ -73,7 +80,7 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("TRANSLATE", [_, _, _])
         | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
-        | ("BITAND" | "BITOR" | "BITXOR", [_, _])
+        | ("GETBIT" | "BITSHIFTLEFT" | "BITSHIFTRIGHT" | "BITAND" | "BITOR" | "BITXOR", [_, _])
         | (
             "UNICODE" | "BIT_LENGTH" | "BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND",
             [_],
@@ -259,9 +266,13 @@ enum Operation {
     Calendar(CalendarField),
     WeekTrunc,
     AggregateBool,
+    Logical,
     Unicode,
     BitLength,
     BitInteger,
+    GetBit,
+    ShiftLeft,
+    ShiftRight,
     BitAnd,
     BitOr,
     BitXor,
@@ -405,7 +416,10 @@ impl ScalarUDFImpl for Compatible {
                 ],
             ) => Ok(ty.clone()),
             (
-                Operation::BitInteger
+                Operation::GetBit
+                | Operation::ShiftLeft
+                | Operation::ShiftRight
+                | Operation::BitInteger
                 | Operation::BitNot
                 | Operation::BitAnd
                 | Operation::BitOr
@@ -415,7 +429,17 @@ impl ScalarUDFImpl for Compatible {
                 .iter()
                 .all(|ty| is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null) =>
             {
+                if matches!(self.op, Operation::ShiftLeft | Operation::ShiftRight) {
+                    return Ok(DataType::Decimal128(38, 0));
+                }
                 Ok(DataType::Int64)
+            }
+            (Operation::Logical, args)
+                if args.iter().all(|ty| {
+                    matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty)
+                }) =>
+            {
+                Ok(DataType::Boolean)
             }
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
@@ -820,6 +844,32 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Utf8(result)
                 }
+                Operation::GetBit | Operation::ShiftLeft | Operation::ShiftRight => {
+                    let value = wide_integer(input)?;
+                    let pos = wide_integer(ScalarValue::try_from_array(&arrays[1], i)?)?;
+                    let result = match value.zip(pos) {
+                        None => None,
+                        Some((n, p @ 0..=127)) => Some(match self.op {
+                            Operation::GetBit => (n >> p) & 1,
+                            Operation::ShiftLeft => n << p,
+                            _ => n >> p,
+                        }),
+                        _ => {
+                            return Err(engine_error(invalid_type("Expected bit position 0..127")));
+                        }
+                    };
+                    if matches!(self.op, Operation::GetBit) {
+                        ScalarValue::Int64(result.map(|v| v as i64))
+                    } else {
+                        if result.is_some_and(|v| v.unsigned_abs() >= 10u128.pow(38)) {
+                            return Err(engine_error(EngineError::new(
+                                ErrorCode::NumericValueOutOfRange,
+                                "Bit shift exceeds NUMBER(38,0)",
+                            )));
+                        }
+                        ScalarValue::Decimal128(result, 38, 0)
+                    }
+                }
                 Operation::BitNot => ScalarValue::Int64(bit_integer(input)?.map(|v| !v)),
                 Operation::BitAnd | Operation::BitOr | Operation::BitXor => {
                     let left = bit_integer(input)?;
@@ -831,6 +881,22 @@ impl ScalarUDFImpl for Compatible {
                     }))
                 }
                 Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
+                Operation::Logical => {
+                    let a = rounded_flag(input)?;
+                    let b = if arrays.len() == 2 {
+                        rounded_flag(ScalarValue::try_from_array(&arrays[1], i)?)?
+                    } else {
+                        None
+                    };
+                    ScalarValue::Boolean(match self.name {
+                        "__lh_boolnot" => a.map(|x| !x),
+                        "__lh_booland" if a == Some(false) || b == Some(false) => Some(false),
+                        "__lh_boolor" if a == Some(true) || b == Some(true) => Some(true),
+                        "__lh_booland" => a.zip(b).map(|(x, y)| x && y),
+                        "__lh_boolor" => a.zip(b).map(|(x, y)| x || y),
+                        _ => a.zip(b).map(|(x, y)| x != y),
+                    })
+                }
                 Operation::AggregateBool => ScalarValue::Boolean(match input {
                     ScalarValue::Boolean(v) => v,
                     ref n if n.is_null() => None,
@@ -1358,6 +1424,48 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+fn rounded_flag(v: ScalarValue) -> DFResult<Option<bool>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match v {
+        ScalarValue::Boolean(Some(x)) => x,
+        ScalarValue::Decimal128(Some(x), _, s @ 1..=38) => {
+            x.unsigned_abs() >= 10u128.pow(s as u32) / 2
+        }
+        ScalarValue::Decimal256(Some(x), _, s @ 1..=76) => {
+            let text = x.to_string();
+            let digits = text.trim_start_matches('-');
+            digits.len() > s as usize
+                || (digits.len() == s as usize && digits.as_bytes()[0] >= b'5')
+        }
+        ScalarValue::Float32(Some(x)) => x.round() != 0.0,
+        ScalarValue::Float64(Some(x)) => x.round() != 0.0,
+        n => n != ScalarValue::new_zero(&n.data_type())?,
+    }))
+}
+
+fn wide_integer(v: ScalarValue) -> DFResult<Option<i128>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(text) = v.try_as_str().flatten() {
+        return Ok(decimal(text, 38, 0));
+    }
+    if let ScalarValue::Decimal128(Some(n), _, scale @ 0..=38) = v {
+        let d = 10i128.pow(scale as u32);
+        return Ok(Some(
+            n / d
+                + if d > 1 && (n % d).abs() >= d / 2 {
+                    n.signum()
+                } else {
+                    0
+                },
+        ));
+    }
+    Ok(bit_integer(v)?.map(i128::from))
+}
+
 fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
     if v.is_null() {
         return Ok(None);
@@ -1533,11 +1641,18 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
             Operation::Calendar(CalendarField::Quarter),
             1,
         ),
+        ("__lh_getbit", Operation::GetBit, 2),
+        ("__lh_bitshiftleft", Operation::ShiftLeft, 2),
+        ("__lh_bitshiftright", Operation::ShiftRight, 2),
         ("__lh_bitand", Operation::BitAnd, 2),
         ("__lh_bitor", Operation::BitOr, 2),
         ("__lh_bitxor", Operation::BitXor, 2),
         ("__lh_bitnot", Operation::BitNot, 1),
         ("__lh_bit_integer", Operation::BitInteger, 1),
+        ("__lh_booland", Operation::Logical, 2),
+        ("__lh_boolor", Operation::Logical, 2),
+        ("__lh_boolxor", Operation::Logical, 2),
+        ("__lh_boolnot", Operation::Logical, 1),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (

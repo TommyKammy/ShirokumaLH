@@ -978,15 +978,20 @@ DROP TAG sensitivity;
 | `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 可 |
 | `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 可 |
 | `INSERT OVERWRITE INTO t VALUES｜SELECT` | 1B | WH | `INSERT`、`DELETE`、入力表の `SELECT` | sqlparser | [可](../measurements/1b-06-merge.md) |
-| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可（実行は単一表と WHERE のみ。FROM は未対応） |
-| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（実行は単一表と WHERE のみ。USING は未対応） |
+| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可（FROMはキー一致の結合に限定） |
+| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（USINGはキー一致の結合に限定） |
 | `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 対象と入力の `SELECT`、使う句に応じた `UPDATE`・`DELETE`・`INSERT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
-| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
+| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 3G（Native限定） | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
-- すべての文は自動コミット。複数の文にまたがるトランザクションは持たない（§11）。`BEGIN`・`START TRANSACTION` は `FEATURE_NOT_SUPPORTED`。開いているトランザクションがないので、`COMMIT`・`ROLLBACK` は何もせず成功を返す（Snowflakeでも、トランザクションがないときの `COMMIT` は成功する）。
-- 変換ツール（dbt、SQLMeshなど）が `BEGIN` を発行すると失敗する。変換ツールのADRでは、`BEGIN` を発行しない設定や実装が使えるかを確かめる。
+- 既定は文ごとの自動コミット。Nativeで `SHIROKUMA_SESSION_TX=1` を設定した単一Node Edgeでは `BEGIN`・`START TRANSACTION` から確定または取消まで変更を保留する。複数表は共有エンジンとローカルジャーナルを使用。最大64書込み文、16表。複数表の確定は各表で変更スナップショットが必要。
+- 整数IDの点指定・IN・限定BETWEENは表ごとに最大256キー。それ以外の条件付きUPDATE・DELETEは同一表の条件文どうしを順に合成する。前のSETが次のWHEREに反映され、削除は後続文で取り消せない。点指定バッチと条件文の混在は対象外。条件は列と文字列・DATE・数値の比較、IS [NOT] NULL、AND・ORに限定。全書込みの全OR分岐で整数IDの等値条件を確認できればキーを予約し、それ以外は表を予約する。直接DMLの排他は表単位。生成SQLは64 KiBまで。
+- 文字列IDの1行INSERTは同一IDの存在を確認する。ローカル拡張 `INSERT INTO t (sku,site,v) KEY (sku,site) VALUES ('A','JP',1)` は指定した列の組で既存行を確認する。対象表を予約してNode Edgeで検査する。永続的な一意制約ではなく、他経路での重複防止は保証しない。IDもKEYもない場合は通常の追加。同じ表の他の変更と混在不可。
+- 未確定変更は単表または2表の等値JOIN・LEFT JOINで参照可能。例 `SELECT a.id, COUNT(b.v) AS n FROM a LEFT JOIN b ON a.id=b.id WHERE a.v>0 GROUP BY a.id`。表名修飾が必要。SUM・AVG・MIN・MAX・COUNTに対応。複数文の同一スナップショットは保証しない。
+- ローカルNode Edgeのセッションでは、単純な `INSERT INTO dst [(列一覧)] SELECT 列一覧 FROM src` と、別名付きの `MERGE INTO dst t USING src s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v` または `DELETE` で、先行変更を含む入力を受付時に読み取る。確定前参照、別表との一括確定、取消、再送が可能。入力の読取りは表全体のスナップショット分離を保証しない。
+- 対応範囲は単純な非引用名、同じ幅の符号付き整数列、入力64行以内。INSERTは生成文2,048文字以内で、書込み先には単独のINSERTを使う。MERGEは非負IDごとの点更新・削除に展開し、全体64文以内。NULLの照合キーは無視し、同じ対象に複数行が一致すると拒否する。空入力は変更なし。対応形の行数・生成長超過は受付時にエラーにする。
+- 書込み先の読取り権限がない場合や共有ローカルエンジンを使わない場合、その他の構文・型では従来の単一書込み先への遅延実行が残る。入力はCOMMIT時に束縛され、対象表の未確定参照や他の書込みとの混在は拒否する。Rustの複数表専用APIはこの入力変換を提供しない。セッション機能が無効な経路ではBEGINを前提としない。
 - 複数テーブルへの `INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする（段階は未定）。
 
 #### 9.11.1 式と実行の制約（3A-05）
@@ -1014,7 +1019,7 @@ DROP TAG sensitivity;
 - **DATEADD/DATEDIFF のタイムゾーン**: タイムゾーン付き時刻は保持したタイムゾーンのローカル時刻で暦計算する。夏時間の曖昧な時刻は最早の解釈を使い、存在しない結果時刻は `INVALID_VALUE_FOR_TYPE` で拒否する。
 - **DECODE の内部形式（履歴・アップロード）**: 履歴ビュー（`crates/sql/src/history.rs`）は引用符・バックスラッシュを含む検索値を UTF-8 バイト列の16進で `CAST(__lh_text_from_hex('<hex>') AS VARCHAR)` として生成する。Web アップロード（`apps/edge/src/upload.ts`）の `INSERT ... VALUES` は、引用符・バックスラッシュを含む文字列セルを `CAST(decode('<hex>', 'hex') AS VARCHAR)` として生成する。エンジンは `INSERT ... VALUES` 内の「16進文字列 + `'hex'`（大文字小文字を区別しない）」の2引数 `decode` だけを `__lh_text_from_hex('<hex>')` に変換し、通常の `DECODE` としては受け付けない。`SELECT` など他の場所の2引数 `decode('<hex>', 'hex')` は `SYNTAX_ERROR` とする。
 
-**3A-05 の未対応・制限の要約**: `DATEADD`/`DATEDIFF` の TIME 型・文字列入力、`LISTAGG` の NULL 区切りとウィンドウ/filter の併用・リテラル以外の区切り、`SAMPLE` の ROWS/SEED/明示方式、`UPDATE ... FROM`・`DELETE ... USING`、CTAS の TIMESTAMP/TIME、分割表への DML は明示エラーで未対応。gzip ステージ直接参照は CSV の `AUTO`/`NONE`/`GZIP` に限る。`EXPLAIN` の公開内部関数を型カタログなしで直接呼ぶ経路は型情報を保持しない。
+**3A-05 当時の未対応・制限の要約（現状は§11優先）**: `DATEADD`/`DATEDIFF` の TIME 型・文字列入力、`LISTAGG` の NULL 区切りとウィンドウ/filter の併用・リテラル以外の区切り、`SAMPLE` の ROWS/SEED/明示方式、`UPDATE ... FROM`・`DELETE ... USING`、CTAS の TIMESTAMP/TIME、分割表への DML は明示エラーで未対応。gzip ステージ直接参照は CSV の `AUTO`/`NONE`/`GZIP` に限る。`EXPLAIN` の公開内部関数を型カタログなしで直接呼ぶ経路は型情報を保持しない。
 
 ### 9.12 クエリの管理とメタデータ
 
@@ -1335,7 +1340,7 @@ model は登録した SQL 名を表す文字列リテラル。省略形の関数
 | `TIME` | `time` | 0 | マイクロ秒精度（Snowflakeはナノ秒まで） |
 | `TIMESTAMP_NTZ`、`DATETIME` | `timestamp` | 0 | マイクロ秒精度。Iceberg v3の `timestamp_ns` への移行は別に決める |
 | `TIMESTAMP_LTZ` | `timestamptz` | 0 | 表示はセッションの `TIMEZONE` に変換する |
-| `TIMESTAMP_TZ` | `timestamptz` | 1A | **差異**: 入力の時差（オフセット）を保持せず、UTCに変換して保存する。表示は常にUTC（`+0000`）。`TIMESTAMP_LTZ` とは論理型で区別し、表示が `TIMEZONE` に従わない点が異なる |
+| `TIMESTAMP_TZ` | 新規はUTC時刻と時差の構造体、旧列は `timestamptz` | 1A・3F | 新規列の時差を分単位で保持。旧列に元の時差はない（§11） |
 | `TIMESTAMP` | `TIMESTAMP_NTZ` の別名 | 0 | Snowflakeの既定と同じ |
 | `VARIANT`、`OBJECT`、`ARRAY` | `string`（JSON） | 2 | 論理型ごとに保存時に検証する。§10.1.1 |
 | `GEOGRAPHY`、`GEOMETRY` | ― | 範囲外 | |
@@ -1422,9 +1427,10 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 |---|---|---|---|
 | テナント | 組織の中に複数のアカウント | 1デプロイ＝1アカウント。ORGADMINはない | シングルテナント（ADR-0001 §1） |
 | 認証 | `PASSWORD`、キーペア、SSOをSQLで設定 | ログインはBetter Authが扱う。SQLではユーザーとログインIDの対応と属性だけを扱う | 認証はIdentity層に任せる |
-| トランザクション | 複数の文にまたがるトランザクション | 文ごとの自動コミットだけ。`BEGIN` はエラー、トランザクションのない `COMMIT`・`ROLLBACK` は成功 | Icebergのコミットはテーブル単位。段階3の後に再検討 |
-| 整数型 | `NUMBER(38,0)` の別名 | 64ビット整数。`SUM` は `NUMBER(38,0)` を返す（§10.2） | 性能 |
-| `TIMESTAMP_TZ` | オフセットを保持 | UTCに変換して保存し、UTCで表示 | Icebergに対応する型がない |
+| トランザクション | 複数の文にまたがるトランザクション | 既定は自動コミット。Nativeのセッション機能有効時はBEGIN・COMMIT・ROLLBACK、整数ID指定・条件更新、2表JOIN、2〜16表の原子的バッチに対応 | 単一Edgeと共有エンジンに限定 |
+| 整数型 | `NUMBER(38,0)` の別名 | 64ビット整数と明示的なNUMBER(38,s)を区別。混合演算と高精度集計に対応 | 暗黙変換の全組合せは未検証 |
+| ビット位置・シフト | [GETBIT](https://docs.snowflake.com/en/sql-reference/functions/getbit)、[BITSHIFTLEFT](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft)、[BITSHIFTRIGHT](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | GETBITはBIGINT、左右シフトはNUMBER(38,0)。位置0〜127、数値シフトの別名BIT_SHIFTLEFT・BIT_SHIFTRIGHTにも対応 | BINARY未対応。128ビット演算後に39桁が必要ならエラー。第十二次は数値中心の16式 |
+| `TIMESTAMP_TZ` | オフセットを保持 | 新規列はUTCマイクロ秒と分単位のオフセットを保持。比較はUTC、暦演算は行の時差を使用 | 旧UTC列の元の時差は復元不可 |
 | Fail-safe | 保持期間の後に7日間 | なし | 個人運用のスコープ外 |
 | `TIMEZONE` の既定 | `America/Los_Angeles` | `UTC` | デプロイ先の地域に依らない値にする |
 | `AUTO_SUSPEND` の既定 | 600秒 | 60秒 | scale-to-zeroを優先 |
@@ -1438,8 +1444,8 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | CLONEとポリシー | テーブル単体のCLONEは元のポリシーを参照する。スキーマ・データベースのCLONEでは、中のポリシーも複製され、複製先を指す | どのCLONEでも、ポリシーとマッピングテーブルは複製せず、複製先は元のポリシーを参照し続ける。継承した割り当ての解除には§4.3の14の権限が要り、参照されている元のポリシーは削除できない | 複製した人が保護を緩められないようにするため（§7.2） |
 | 保存した結果の再利用 | 結果キャッシュは条件を満たせば利用者をまたぐ | 本人だけ、読むたびに認可をやり直す | 降格後の再読を防ぐため（§9.12） |
 | `SAMPLE` | ブロック・システム等のサンプリング | 割合指定は行単位の一様無作為抽出。ROWS・SEED・明示方式は未対応（§9.11.1） | 初期対応範囲（3A-05） |
-| `UPDATE ... FROM`・`DELETE ... USING` | 対応 | 単一表と WHERE のみ実行可。FROM・USING は `FEATURE_NOT_SUPPORTED`（§9.11.1） | 書き込み対象の明確化（3A-05） |
-| CTAS の出力型 | 各型に対応 | TIMESTAMP/TIME は `FEATURE_NOT_SUPPORTED`。DATE 等は対応（§3.6.1） | 明示エラーで誤結果を防ぐ（3A-05） |
+| `UPDATE ... FROM`・`DELETE ... USING` | 対応 | キー一致の結合をサポート。曖昧な更新は拒否 | 一般の結合条件は保証しない |
+| CTAS の出力型 | 各型に対応 | DATEと対応する日時式を保存可能。TIMESTAMP_TZの再読込を確認 | 全式の型推定は未検証 |
 | 照合順序 | `COLLATE` を指定できる | なし（バイト順） | |
 | データベースロール | あり | 2-09 で見送り | §4.5 |
 | UDF・ストアドプロシージャ | SQL・JavaScript・Python・Java・Scala、Snowflake Scripting | スカラーのSQL UDFだけ | エンジンのContainerが信頼境界のため（ADR-0001 帰結） |
