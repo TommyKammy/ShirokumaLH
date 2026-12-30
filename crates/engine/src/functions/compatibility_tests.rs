@@ -915,3 +915,24 @@ async fn scalar_bits_can_feed_integer_arguments() {
     check("SELECT SPLIT_PART('a,b',',',BITAND(3,1)),STRTOK('a b',' ',BITOR(2,0)),SPACE(BITXOR(3,1)),BITNOT('oops')",
           &[Some("a"),Some("b"),Some("  "),None]).await;
 }
+
+#[tokio::test]
+async fn unicode_character_alias_checks_decimal_bounds() {
+    check(
+        "SELECT CHAR(26085),CHR(CAST(129482 AS DECIMAL(38,0))),CHAR(NULL),CHAR(UNICODE('本'))",
+        &[Some("日"), Some("🧊"), None, Some("本")],
+    )
+    .await;
+    for code in [
+        "-1",
+        "55296",
+        "1114112",
+        "4294967361",
+        "CAST('9223372036854775808' AS DECIMAL(38,0))",
+    ] {
+        assert!(
+            query(&format!("SELECT CHAR({code})")).await.is_err(),
+            "{code}"
+        );
+    }
+}

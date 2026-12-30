@@ -673,7 +673,7 @@ impl<'a> ExprTypes<'a> {
                 let args = function_exprs(f).unwrap_or_default();
                 let fixed = match name.as_str() {
                     "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
-                    "TO_JSON" => Some("VARCHAR".to_string()),
+                    "TO_JSON" | "CHAR" | "CHR" => Some("VARCHAR".to_string()),
                     "BITSHIFTLEFT" | "BITSHIFTRIGHT" | "BIT_SHIFTLEFT" | "BIT_SHIFTRIGHT"
                     | "BITAND" | "BITOR" | "BITXOR" | "BITNOT" => Some("NUMBER(38,0)".to_string()),
                     "GETBIT" | "BIT_LENGTH" | "UNICODE" | "BITAND_AGG" | "BITOR_AGG"

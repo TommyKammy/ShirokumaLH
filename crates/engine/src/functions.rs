@@ -861,7 +861,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         "UUID_STRING" => set_name(f, "uuid")?,
         "GETDATE" | "SYSDATE" => set_name(f, "now")?,
         "TO_NUMBER" | "TO_NUMERIC" | "TO_DECIMAL" | "TO_BOOLEAN" | "TO_DOUBLE" | "EQUAL_NULL"
-        | "MOD" | "REGEXP_SUBSTR" | "UNIFORM" => {
+        | "MOD" | "REGEXP_SUBSTR" | "UNIFORM" | "CHAR" | "CHR" => {
             let args =
                 positional_exprs(f).ok_or_else(|| syntax("Expected positional arguments"))?;
             let sql = match (name.as_str(), args.as_slice()) {
@@ -885,6 +885,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
+                ("CHAR" | "CHR", [n]) => format!("chr(__lh_integer_arg({n}))"),
                 ("UNIFORM", [lo, hi, seed]) => format!(
                     "__lh_uniform(__lh_integer_arg({lo}),__lh_integer_arg({hi}),__lh_integer_arg({seed}))"
                 ),

@@ -532,6 +532,22 @@ def thirteenth_gap(cur, dest):
             raise AssertionError("accepted 39-digit bit result")
 
 
+def fourteenth_gap(cur, dest):
+    # Count UTF-8 octets, Unicode scalar values and UTF-8 bits separately.
+    expressions = {
+        "LENGTH('日🧊')": 2, "LEN('東京都')": 3, "LENGTH('が')": 2,
+        "OCTET_LENGTH('日🧊')": 7, "OCTET_LENGTH('')": 0,
+        "OCTET_LENGTH(NULL)": None, "BIT_LENGTH('日🧊')": 56,
+        "UNICODE('')": 0, "UNICODE('🧊')": 129482, "UNICODE(NULL)": None,
+        "CHR(26085)": "日", "CHAR(26085)": "日", "CHAR(129482)": "🧊",
+        "CHR(NULL)": None, "CHAR(NULL)": None,
+        "CHAR(UNICODE('本'))": "本", "OCTET_LENGTH(CHAR(129482))": 4,
+        "CHAR(CAST(26085 AS NUMBER(38,0)))": "日",
+        "CHR(CAST(26085 AS NUMBER(38,0)))": "日",
+    }
+    compare_gap(cur, dest, "", {k: ("SELECT "+k, [(v,)]) for k,v in expressions.items()}, 14)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -695,6 +711,7 @@ def measure(port, dest):
         eleventh_gap(cur, dest)
         twelfth_gap(cur, dest)
         thirteenth_gap(cur, dest)
+        fourteenth_gap(cur, dest)
         # Bits beyond the signed 128-bit word are dropped before the local
         # decimal precision check. A retained 39-digit result must fail.
         assert cur.execute("SELECT BITSHIFTLEFT(4,126),BITSHIFTLEFT(-4,126)").fetchone() == (0,0)
