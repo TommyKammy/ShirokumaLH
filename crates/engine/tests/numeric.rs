@@ -915,7 +915,23 @@ async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
         10i128.pow(38) - 1
     );
     for text in ["9223372036854775808", "-9223372036854775809"] {
-        assert!(run(&format!("SELECT coalesce('{text}',1)")).await.is_err());
+        let err = run(&format!("SELECT coalesce('{text}',1)"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    }
+    for sql in [
+        "SELECT coalesce('9223372036854775808','0.5',1)",
+        "SELECT coalesce('9223372036854775808',s,1) FROM (VALUES ('1')) AS x(s)",
+    ] {
+        let b = run(sql).await.unwrap();
+        let a = b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(a.data_type(), &DataType::Decimal128(24, 5));
+        assert_eq!(a.value(0), 9223372036854775808i128 * 100000);
     }
     for n in [i64::MAX, i64::MIN] {
         let b = run(&format!("SELECT coalesce('{n}',1)")).await.unwrap();

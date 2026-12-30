@@ -940,9 +940,9 @@ fn align_branches(
 
 // Use the same checked significand parser as TO_DECIMAL. Arrow string
 // casts can accept an empty mantissa or wrap before the precision check.
-fn checked_text(expr: Expr, source: DataType, p: u8, s: i8) -> Expr {
+fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Expr {
     let udf = datafusion::logical_expr::create_udf(
-        &format!("__lh_numeric_text_{p}_{s}"),
+        &format!("__lh_numeric_text_{p}_{s}_{bigint}"),
         vec![source],
         DataType::Decimal128(p, s),
         Volatility::Immutable,
@@ -975,6 +975,9 @@ fn checked_text(expr: Expr, source: DataType, p: u8, s: i8) -> Expr {
                         .into()
                     }
                 })?;
+                if bigint && i64::try_from(value).is_err() {
+                    return Err(DataFusionError::Execution("BIGINT overflow".into()));
+                }
                 out.append_value(value);
             }
             let a = out.finish().with_precision_and_scale(p, s)?;
@@ -1047,35 +1050,27 @@ fn rewrite_with_formats(
                 .iter()
                 .map(|a| a.get_type(schema))
                 .collect::<Result<Vec<_>>>()?;
+            // NULLIF can only return its first argument or NULL. Leave
+            // that comparison intact and classify all alternatives together.
+            let integral = |arg: &Expr| {
+                let value = match arg {
+                    Expr::ScalarFunction(g) if g.name() == "nullif" => g.args.first(),
+                    e => Some(e),
+                };
+                matches!(value,Some(Expr::Literal(v,_)) if v.try_as_str().flatten().is_some_and(|s|{
+                    let digits=s.strip_prefix(['-','+']).unwrap_or(s);
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }))
+            };
             if types.contains(&DataType::Int64)
-                && types.iter().all(|t| {
-                    matches!(
-                        t,
-                        DataType::Int64
-                            | DataType::Null
-                            | DataType::Utf8
-                            | DataType::Utf8View
-                            | DataType::LargeUtf8
-                    )
-                })
+                && f.args
+                    .iter()
+                    .zip(&types)
+                    .all(|(a, t)| matches!(t, DataType::Int64 | DataType::Null) || integral(a))
             {
-                // NULLIF can only return its first argument or NULL. Keep
-                // the comparison in its original type and cast its output.
-                for arg in &mut f.args {
-                    let value = match &*arg {
-                        Expr::ScalarFunction(g) if g.name() == "nullif" => g.args.first(),
-                        e => Some(e),
-                    };
-                    if let Some(Expr::Literal(v, _)) = value
-                        && v.try_as_str().flatten().is_some_and(|s| {
-                            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                        })
-                    {
-                        *arg = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-                            Box::new(arg.clone()),
-                            DataType::Int64,
-                        ));
+                for (arg, t) in f.args.iter_mut().zip(types) {
+                    if !matches!(t, DataType::Int64 | DataType::Null) {
+                        *arg = cast(checked_text(arg.clone(), t, 19, 0, true), DataType::Int64);
                         comparison_changed = true;
                     }
                 }
@@ -1098,7 +1093,7 @@ fn rewrite_with_formats(
             {
                 for (arg, t) in f.args.iter_mut().zip(types) {
                     if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
-                        *arg = checked_text(arg.clone(), t, p, s);
+                        *arg = checked_text(arg.clone(), t, p, s, false);
                     } else if t != DataType::Decimal128(p, s) {
                         *arg = cast(arg.clone(), DataType::Decimal128(p, s));
                     }
