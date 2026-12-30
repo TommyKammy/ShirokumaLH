@@ -199,3 +199,16 @@ finally:
 入力を別スレッドから渡す場合は、カーソルを作成したスレッドで `queue.consume(inbox)` を呼ぶ。`inbox` は標準ライブラリの `queue.SimpleQueue` で、要素は `(key, values)`、終端は `None`。呼出しは終端までブロックし、最古の未送信行の残り待ち時間で入力待ちを打ち切って送信する。再起動時も元の登録時刻を使う。終端では残りを送信し、今回の送信行数を返す。待ち時間は送信を開始する目安で、応答期限ではない。入力キュー自体はメモリ上にあるので、SQLiteへの登録前に停止した場合に備えて入力元から再配信できるようにする。
 
 非稼働時に `queue.compact()` を呼ぶと、確認済みの行から操作IDと登録時刻を除き、32バイトを超えるSQL値の文字列をSHA-256ダイジェストに置き換える。短い値とイベントキーは残る。未確認の行・操作IDは変更しない。戻り値は今回整理した件数。SQLiteのVACUUMが一時領域と排他時間を使うため、送信ごとには実行しない。キー数に応じたファイル増加は続く。
+
+### Rejected INSERT batches
+
+Use a single consumer per file. If the **first** execution returns
+`SYNTAX_ERROR`, `OBJECT_NOT_FOUND` or `INVALID_PARAMETER_VALUE`, the queue
+stops at that batch. After checking the input, call
+`queue.correct_rejected(key, corrected_row)` (the original row is also valid
+after fixing the destination), or explicitly abandon one event with
+`queue.discard_rejected(key)`. Then call `queue.flush()`. The remaining rows
+retain FIFO order and are batched under a new operation ID. Discard removes
+the local key, so do not feed it again. These APIs refuse acknowledged or
+uncertain events, including validation errors received on replay. Keep the
+original queue for reconciliation after timeout or ID expiry.
