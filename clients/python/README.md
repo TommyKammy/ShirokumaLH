@@ -152,3 +152,23 @@ with conn.transaction("sales") as tx:
 The handle accepts simple UPDATE, DELETE, INSERT INTO and SELECT * on the named table. Use parameters for values. A separate CTAS work table holds edits. Explicit rollback or leaving without committing discards the edits. A failed statement aborts the session. Commit rewrites the whole target using INSERT OVERWRITE, so row identities and downstream Stream images can change even for unchanged rows. Allow for the cost of a full copy.
 
 This is a client-side API. Direct connection and cursor statements retain server autocommit behavior. The snapshot checks detect prior drift but cannot protect against writes racing the final overwrite. Do not share the connection or allow concurrent writers. On an uncertain result, inspect the operation identified by `tx.operation_id` before resolving the retained work table. A process crash can leave work tables behind.
+
+## 大量の結果を順に処理する
+
+```python
+with conn.cursor() as cur:
+    cur.execute_batches("SELECT * FROM sales", page_size=65536)
+    for batch in cur.fetch_arrow_batches():
+        print(batch.num_rows)
+```
+
+通常の `execute` は全件を保持します。`execute_batches` は後続ページを必要時に取得します。
+行単位なら `fetchmany(1000)` を繰り返せます。取得方法は結果ごとに一つだけ選びます。
+バッチの保存や `fetchall()` はメモリを消費します。後続ページのエラーは反復中にも発生します。
+カーソルを閉じるか再実行すると前の反復は無効です。サーバー側での結果生成は先に完了します。
+
+必要に応じて `pip install pandas polars` で追加し、上例の取得部分を
+`cur.fetch_pandas_batches()` または `cur.fetch_polars_batches()` に変更します。
+Pandas は ArrowDtype を使用します。時差が混在する列は UTC 時刻とオフセット分の
+構造体（`__lh_utc_us` と `__lh_offset_minutes`）で渡します。
+Polars では最上位列の固定時差（例 +05:45）もこの構造体に変換します。
