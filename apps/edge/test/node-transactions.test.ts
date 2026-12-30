@@ -299,3 +299,23 @@ it.each([true,false])("cleans a reversible Stream reservation after restart (rej
     expect(db.prepare("SELECT * FROM point_batches").all()).toEqual([]);
   } finally {db.close();}
 });
+
+it.each(["pending","releaseInterval"])("cannot borrow another session's %s Stream operation",async field=>{
+  const db = new DatabaseSync(":memory:");
+  try {
+    const input={name:"S",stream:"s",start:"1",end:"2"};
+    const account={
+      streamBoundary:async()=>input,
+      bindAtomic:()=>({bindings:[{table:"t_1"}]}),
+      atomicStream:()=>{throw new Error("unexpected reservation");},
+    } as unknown as import("../src/account/service").AccountService;
+    const dispatch=transactions(db,Date.now,{account,url:"unused"});
+    const session={database:"D",schema:"S"} as SessionInfo;
+    const core={call:({statements}:{statements:string[]})=>({table:statements[0]})} as unknown as CoreWasm;
+    const row={context:JSON.stringify([null,null,"D","S",null]),statements:["T","U"],locks:[],input};
+    const insert=db.prepare("INSERT INTO point_batches VALUES (?,?)");
+    insert.run("a",JSON.stringify({...row,[field]:"OP1"}));
+    insert.run("b",JSON.stringify(row));
+    await expect(dispatch(core,"b","COMMIT",session,"op1",async()=>new Response())).rejects.toThrow("Another session owns");
+  } finally {db.close();}
+});

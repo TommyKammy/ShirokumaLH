@@ -241,6 +241,12 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                     throw edgeError("COMMIT_CONFLICT","Stream interval already consumed or replaced.");
                 }
                 if(state.input){
+                  // An interval is owned by operation ID. A second session
+                  // must never release an unresolved owner's reservation.
+                  if (db.prepare(`SELECT 1 FROM point_batches WHERE id<>? AND
+                    (json_extract(payload,'$.pending')=? COLLATE NOCASE OR
+                     json_extract(payload,'$.releaseInterval')=? COLLATE NOCASE) LIMIT 1`).get(key,id,id))
+                    throw edgeError("COMMIT_CONFLICT","Another session owns this operation.");
                   if(!retry) save({...state,releaseInterval:id});
                   atomic.account.atomicStream(id,state.input,false);
                 }
