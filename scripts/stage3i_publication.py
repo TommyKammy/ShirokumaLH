@@ -81,6 +81,8 @@ def release(c, version, fail=None, barrier=None):
         mark(fail)
         os.kill(os.getpid(), signal.SIGKILL)
 
+    if fail == "after":
+        mark("prepare")
     publish(
         c,
         ORDERS,
@@ -219,7 +221,9 @@ def run(port, work):
         ):
             c.execute(sql)
         load(c, n, parts)
-        invoke, timing, *_ = dbt_runner(port, token, work / "dbt", events=True)
+        invoke, timing, *_ = dbt_runner(
+            port, token, work / "dbt", events=True, history_stack=stack
+        )
         c.execute(
             "CREATE TABLE customer_changes (customer_id BIGINT, seq BIGINT, valid_from DATE, segment VARCHAR)"
         )
@@ -339,6 +343,9 @@ def run(port, work):
                     start, end = [
                         int((barrier / x).read_text()) for x in ("swap", "after")
                     ]
+                    timing["publication_ms"] = (
+                        end - int((barrier / "prepare").read_text())
+                    ) / 1e6
                     timing["domain_overlap"] = sum(
                         a < end and b > start for a, b in spans
                     )

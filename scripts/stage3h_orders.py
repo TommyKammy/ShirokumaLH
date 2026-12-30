@@ -144,13 +144,16 @@ def publish(cur, orders, events, opening, version, *, after_commit=None, before_
     cur.execute(f"""INSERT INTO candidate_release SELECT {version}, 'STOCK', sku AS oid, CAST(NULL AS BIGINT) AS customer_id, sku,
         CAST(NULL AS BIGINT) AS paid, CAST(NULL AS BIGINT) AS refund, available, CAST(NULL AS BIGINT) AS net,
         CAST(NULL AS VARCHAR) AS segment, CAST(NULL AS DATE) AS valid_from, CAST(NULL AS DATE) AS valid_to, CAST(NULL AS VARCHAR) AS receipt FROM inventory_stage""")
-    cur.execute(f"""INSERT INTO candidate_release SELECT {version}, 'HISTORY', customer_id AS oid,
+    # Only the small business rows need staging. Read the stable history
+    # once in the atomic overwrite. Replays still compare both multisets.
+    history = f"""SELECT CAST({version} AS BIGINT) AS batch, 'HISTORY' AS kind, customer_id AS oid,
         customer_id,CAST(NULL AS BIGINT) AS sku,CAST(NULL AS BIGINT) AS paid,CAST(NULL AS BIGINT) AS refund,
-        CAST(NULL AS BIGINT) AS remaining,CAST(NULL AS BIGINT) AS net,segment,valid_from,valid_to,CAST(NULL AS VARCHAR) AS receipt FROM customer_history""")
+        CAST(NULL AS BIGINT) AS remaining,CAST(NULL AS BIGINT) AS net,segment,valid_from,valid_to,CAST(NULL AS VARCHAR) AS receipt FROM customer_history"""
     if monthly is not None:
         # The single publisher owns both staging tables until the final swap.
         monthly(cur, version, rows)
     if current == version:
+        cur.execute("INSERT INTO candidate_release " + history)
         for a, b in [
             ("candidate_release", "commerce_release"),
             ("commerce_release", "candidate_release"),
@@ -163,7 +166,7 @@ def publish(cur, orders, events, opening, version, *, after_commit=None, before_
     if before_commit:
         before_commit()
     cur.execute(
-        "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release"
+        "INSERT OVERWRITE INTO commerce_release SELECT * FROM candidate_release UNION ALL " + history
     )
     if after_commit:
         after_commit()
