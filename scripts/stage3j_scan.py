@@ -21,7 +21,7 @@ def run(port, pid, work):
         raise RuntimeError("assertions required")
     n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
     parts = int(os.getenv("LH_PARTS", "128"))
-    assert 120 <= n <= 10000000 and 2 <= parts <= n // 2
+    assert 120 <= n <= 50000000 and 2 <= parts <= n // 2
     totals = [0] * 120
     for i in range(n):
         totals[i % 120] += i % 997 + 1
@@ -59,6 +59,14 @@ def run(port, pid, work):
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
         ]:
             c.execute(sql)
+        stream = os.getenv("LH_STREAM_CHECK") == "1"
+        if stream:
+            from stage3i_external import clients, tables
+            from stage3j_stream import verify
+
+            cat, db = clients()
+            old = tables(cat)
+        previous = sizes = None
         load(c, n, parts)
         for phase in ("before", "after"):
             if phase == "after":
@@ -135,6 +143,10 @@ def run(port, pid, work):
             ).fetchone()
             assert result == (1100 * limit + limit // 2,), result
             print("OK text", phase, flush=True)
+            if stream:
+                previous = verify(c, cat, db, old, n, phase, previous, sizes)
+        if stream:
+            db.close()
 
 
 if __name__ == "__main__":

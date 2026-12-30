@@ -33,6 +33,11 @@ if [[ "${1:-}" == --isolated ]]; then
 services:
   seaweedfs:
     ports: !override ["127.0.0.1::8333"]
+YAML
+  if [[ "${LH_STORE_TMPFS:-}" == 1 ]]; then
+    echo '    tmpfs: ["/data:size=3g"]' >>"$work/ports.yaml"
+  fi
+  cat >>"$work/ports.yaml" <<'YAML'
   lakekeeper:
     ports: !override ["127.0.0.1::8181"]
 YAML
@@ -202,7 +207,15 @@ run_edge() {
 }
 start edge "$edge" run_edge
 if [[ "${1:-}" == --3j-scan ]]; then
-  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work"
+  if [[ "${LH_STREAM_CHECK:-}" == 1 ]]; then
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
+  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work" || {
+    tail -10 "$work/engine.log" >&2
+    tail -10 "$work/edge.log" >&2
+    exit 1
+  }
   exit 0
 fi
 if [[ "${1:-}" == --3i-gc ]]; then
