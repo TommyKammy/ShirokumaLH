@@ -621,12 +621,17 @@ pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
         }
         // Preserve the single-offset Arrow type only for literal text. A
         // computed input can become a literal later during constant folding.
-        if positional_exprs(f).is_some_and(|args| !args.is_empty() && args.iter().all(|e|matches!(e,Expr::Value(v) if matches!(v.value,ast::Value::SingleQuotedString(_))))){
-            continue;
-        }
+        let literal =
+            positional_exprs(f).is_some_and(|args| {
+                !args.is_empty() && args.iter().all(|mut e| {
+                while let Expr::Nested(inner)=e {e=inner;}
+                matches!(e,Expr::Value(v) if matches!(v.value,ast::Value::SingleQuotedString(_)))
+            })
+            });
         // An ordinal or an expression in ORDER BY can depend on this result.
         // Do not change the sort key to a pair of instant and offset.
-        if let Some(order) = &q.order_by
+        if !literal
+            && let Some(order) = &q.order_by
             && !matches!(&order.kind,ast::OrderByKind::Expressions(keys)
                 if keys.iter().all(|key| matches!(&key.expr,Expr::Identifier(i)
                     if !alias.is_some_and(|a|a.eq_ignore_ascii_case(&i.value)))))
@@ -636,7 +641,9 @@ pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
         let name = alias
             .is_none()
             .then(|| Ident::with_quote('"', f.to_string()));
-        set_name(f, "__lh_tz_result")?;
+        if !literal {
+            set_name(f, "__lh_tz_result")?;
+        }
         if let Some(alias) = name {
             *item = ast::SelectItem::ExprWithAlias {
                 expr: expr.clone(),

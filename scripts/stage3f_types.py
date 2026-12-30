@@ -151,6 +151,12 @@ def run(port, work):
             "USE SCHEMA TYPE_DB.S",
         ):
             cur.execute(sql)
+        for text in ("'2024-03-01T00:00:00-03:30'", "('2024-03-01T00:00:00-03:30')"):
+            expr = f"TO_TIMESTAMP_TZ({text})"
+            for suffix in ("", " ORDER BY 1"):
+                cur.execute("SELECT " + expr + suffix)
+                assert cur.description[0][0].upper() == expr, cur.description
+                assert cur.fetch_arrow_table().schema.types == [pa.timestamp("us", tz="-03:30")]
         stage3j_types.setup(cur)
         cur.execute("CREATE TABLE boundary_times (id BIGINT, z TIMESTAMP_TZ)")
         cur.execute("""INSERT INTO boundary_times VALUES
