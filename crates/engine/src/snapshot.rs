@@ -65,6 +65,7 @@ impl CommitBody {
 #[derive(Debug, Default)]
 pub struct SnapshotChange {
     /// One contiguous, order-preserving UPDATE interval [start,end).
+    pub file_ranges: Vec<(String, String, u64, u64, u64)>,
     pub update_range: Option<(u64, u64)>,
     pub added_data: Vec<DataFile>,
     pub added_deletes: Vec<DataFile>,
@@ -492,6 +493,18 @@ async fn build_commit_inner(
             format!("{lo}:{hi}:{added_records}"),
         );
     }
+    if statement == "update"
+        && (2..=128).contains(&change.file_ranges.len())
+        && deleted_files as usize == change.file_ranges.len()
+        && change.added_data.len() == change.file_ranges.len()
+        && change.added_deletes.is_empty()
+        && deleted_records == added_records
+        && let Ok(json) = serde_json::to_string(&change.file_ranges)
+        && json.len() <= 65536
+    {
+        props.insert("shirokuma.file-ranges.check".into(), range_checksum(&json));
+        props.insert("shirokuma.file-ranges.v1".into(), json);
+    }
     if !change.added_deletes.is_empty() {
         props.insert(
             "added-delete-files".to_string(),
@@ -678,4 +691,13 @@ mod sequence_tests {
             assert!(may_contain_sequence(min, max, None));
         }
     }
+}
+
+// FNV-1a detects accidental summary corruption. Like single-file hints,
+// these ranges require a trusted managed writer.
+pub(crate) fn range_checksum(json: &str) -> String {
+    let hash = json.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
 }

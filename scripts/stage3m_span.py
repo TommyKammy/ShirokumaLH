@@ -57,6 +57,38 @@ def run(port, pid, work):
             (131072, 131073),
         ]
 
+        c.execute(
+            "INSERT INTO events SELECT id+1000000 AS id,id+1000000 AS amount FROM events ORDER BY id"
+        )
+        # A separate offset spans two snapshots, forcing full comparison
+        # with the same logical changes and the same stable row identifiers.
+        c.execute("CREATE STREAM baseline ON TABLE events")
+        c.execute("UPDATE events SET amount=amount WHERE id=999950")
+        c.execute("CREATE STREAM multi ON TABLE events")
+        c.execute(
+            "UPDATE events SET amount=amount+1 WHERE id BETWEEN 999950 AND 1000049"
+        )
+        with measure(work, pid, "multi"):
+            rows = c.execute(
+                "SELECT id,amount,METADATA$ACTION,METADATA$ROW_ID FROM multi ORDER BY id,METADATA$ACTION"
+            ).fetchall()
+        assert [r[:3] for r in rows] == [
+            (i, i + d, a)
+            for i in range(999950, 1000050)
+            for d, a in enumerate(("DELETE", "INSERT"))
+        ]
+        assert all(a[3] == b[3] for a, b in zip(rows[::2], rows[1::2]))
+        assert (
+            "stream indexed files=2 positions=100" in (work / "engine.log").read_text()
+        )
+
+        with measure(work, pid, "full"):
+            reference = c.execute(
+                "SELECT id,amount,METADATA$ACTION,METADATA$ROW_ID FROM baseline ORDER BY id,METADATA$ACTION"
+            ).fetchall()
+        assert reference == rows
+        print("FULL MATCH", len(rows), flush=True)
+
 
 if __name__ == "__main__":
     if not __debug__:

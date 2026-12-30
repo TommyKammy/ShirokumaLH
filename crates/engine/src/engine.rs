@@ -4723,6 +4723,7 @@ fn prepare_rewrite<'a>(
                     dml::check_not_null(&rewritten.updated)?;
                     let added = mode.file(table, task, rewritten.kept, evidence).await?;
                     Ok::<_, EngineError>((
+                        file,
                         task.data_file_path().to_string(),
                         added,
                         rewritten.updated,
@@ -4733,7 +4734,28 @@ fn prepare_rewrite<'a>(
             // the lease. No later pair starts if either operation failed.
             while work.len() > 0 {
                 for result in futures::future::join_all(work.by_ref().take(2)).await {
-                    let (path, added, changed) = result?;
+                    let (file, path, added, changed) = result?;
+                    let task = &tasks[file as usize];
+                    if is_update
+                        && (2..=128).contains(&hits.rows.len())
+                        && table.metadata().default_sort_order().fields.is_empty()
+                        && table.metadata().default_partition_spec().is_unpartitioned()
+                        && task.deletes().is_empty()
+                        && let [dest] = added.as_slice()
+                        && task.record_count() == Some(dest.record_count())
+                        && let (Some(&lo), Some(&last)) = (
+                            hits.rows[&file].keys().next(),
+                            hits.rows[&file].keys().next_back(),
+                        )
+                    {
+                        change.file_ranges.push((
+                            path.clone(),
+                            dest.file_path().into(),
+                            lo,
+                            last + 1,
+                            dest.record_count(),
+                        ));
+                    }
                     for batch in changed {
                         updated.push(batch.project(&projection)?);
                     }
