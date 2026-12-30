@@ -182,3 +182,14 @@ def test_discard_only_selected_rejected_event(tmp_path):
     assert q.flush() == 1
     assert c.calls[-1][0].endswith("VALUES (1)")
     q.close()
+
+
+def test_repair_after_confirmed_conflict(tmp_path):
+    c = Cursor("COMMIT_CONFLICT", "INVALID_PARAMETER_VALUE")
+    q = queue(tmp_path / "queue", c, 1)
+    with pytest.raises(Error):
+        q.add("a", ("bad",))
+    q.correct_rejected("a", (1,))
+    assert q.flush() == 1
+    assert len({op for _, op in c.calls}) == 3
+    q.close()

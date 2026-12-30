@@ -92,6 +92,7 @@ def test_discard_requires_rejected_identity(tmp_path):
 
 def test_discard_does_not_initialize_journal(tmp_path):
     import sqlite3
+
     from merge_journal import discard_rejected
 
     path = tmp_path / "empty"
@@ -104,3 +105,12 @@ def test_discard_does_not_initialize_journal(tmp_path):
     db.close()
     with pytest.raises(ValueError):
         discard_rejected(Cursor(), path, "job", "scope", "bad")
+
+
+def test_first_rejection_after_confirmed_conflict(tmp_path):
+    c = Cursor("COMMIT_CONFLICT", "SYNTAX_ERROR")
+    args = (tmp_path / "state", "job", "scope")
+    with pytest.raises(Error):
+        apply_merge(c, "bad", *args)
+    assert apply_merge(c, "fixed", *args, replace_rejected="bad")
+    assert len(set(c.ops)) == 3
