@@ -157,6 +157,7 @@ export interface AccountConfig {
   limits?: Limits;
   /** 開発・試験用の Task の1分（ミリ秒）。省くと既定の60秒。 */
   taskMinuteMs?: number;
+  taskTiming?: (start: number, end: number) => void;
   /** 保守停止中（ACCOUNT_MAINTENANCE_FROZEN=1）。新しい記録・背景処理を止める。 */
   maintenanceFrozen?: boolean | (() => boolean);
   /** AI の配備設定と正本の台帳（未設定でも起動できる。設定は初回利用時に検証する）。 */
@@ -907,6 +908,7 @@ export class AccountService {
       return;
     }
     const session = `task:${hex}`;
+    const taskStart = Date.now();
     try {
       const outcome = await this.durableWrite(
         session,
@@ -916,6 +918,7 @@ export class AccountService {
         undefined,
         typeof info.query_id === "string" ? info.query_id : crypto.randomUUID(),
       );
+      if (outcome.state === "COMMITTED") this.config.taskTiming?.(taskStart, Date.now());
       if (outcome.state === "FAILED") {
         this.failTask(hex, outcome.error.code);
       }

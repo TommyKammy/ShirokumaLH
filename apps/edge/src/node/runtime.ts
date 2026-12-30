@@ -280,6 +280,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...firstAdminConfig(config.firstAdmin),
       ...(config.stage && {stage: config.stage}),
       ...(config.limits === undefined ? {} : { limits: config.limits }),
+      ...(process.env.LH_TASK_TIMING === "1" && { taskTiming: (start:number,end:number) => console.info("TASK_WINDOW",start,end) }),
       ...(config.taskMinuteMs === undefined ? {} : { taskMinuteMs: config.taskMinuteMs }),
       maintenanceFrozen: frozen,
       pats,
@@ -495,7 +496,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   };
   const observation = config.observation ?? observationConfigFromEnv(process.env);
   const deps = {
-    ...(process.env.SHIROKUMA_SESSION_TX === "1" && { transaction: transactions(accountDb, Date.now, command ? undefined : {account, url:config.engineUrl}) }),
+    ...(process.env.SHIROKUMA_SESSION_TX === "1" && { transaction: transactions(accountDb, Date.now, command ? undefined : {account, url:config.engineUrl}, !!config.taskCommand) }),
     core: new CoreWasm(coreModule),
     account: accountApi,
     results: pages,

@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { dynamicPlan, executeDynamic } from "./dynamic";
 import { captureSource } from "./transaction-source";
 import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
@@ -40,7 +41,7 @@ function groups(core: CoreWasm, statements: string[]) {
   return result;
 }
 
-export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic) {
+export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic, dynamic = false) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
   db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
@@ -58,6 +59,14 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
     if (!row && !begin && !(cmd === "COMMIT" && operation)) {
+      const plan = dynamic && dynamicPlan(sql);
+      if (plan) {
+        if (allowed || operation) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular Native SQL session without an operation ID.");
+        busy.add(key);
+        try {
+          return await executeDynamic(db,plan,run,readInput);
+        } finally { busy.delete(key); }
+      }
       const c = core.call({op:"classify", sql});
       if (/^SHOW\s+OPERATIONS\s+ID\s*=/i.test(cmd)) {
         const result=await run(sql,operation);
