@@ -59,7 +59,19 @@ pub(crate) async fn split(
     }
     // Only use the local cache under this table's own managed data path.
     // Clones and externally located files keep their ordinary reader.
-    let cache = cache.filter(|_| {
+    let cache = cache.filter(|cache| {
+        let rows = tasks
+            .iter()
+            .try_fold(0u64, |n, t| n.checked_add(t.record_count()?));
+        let width = plan
+            .schema()
+            .fields()
+            .iter()
+            .filter_map(|f| f.data_type().primitive_width())
+            .sum();
+        if !cache.fits_scan(rows, width) {
+            return false;
+        }
         let root = format!(
             "{}/data/",
             scan.table().metadata().location().trim_end_matches('/')

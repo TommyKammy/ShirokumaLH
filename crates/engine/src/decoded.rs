@@ -128,6 +128,14 @@ impl Cache {
             })
         })
     }
+    // Skip filling a projection that cannot fit even without variable
+    // payloads. This is an admission hint, never a row-count shortcut.
+    pub(crate) fn fits_scan(&self, rows: Option<u64>, width: usize) -> bool {
+        rows.and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_mul(width))
+            .is_none_or(|bytes| bytes <= self.limit)
+    }
+
     pub(crate) fn eligible(f: &FileScanTask) -> bool {
         f.deletes().is_empty()
             && f.key_metadata().is_none()
@@ -239,6 +247,9 @@ mod tests {
                 .build()
                 .unwrap()
         };
+        assert!(cache.fits_scan(Some(32768), 32));
+        assert!(!cache.fits_scan(Some(32769), 32));
+        assert!(cache.fits_scan(None, 32));
         assert!(Cache::eligible(&task(1)));
         assert!(!managed("external.parquet"));
         let batch = |n| {
