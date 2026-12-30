@@ -431,6 +431,30 @@ mod tests {
             "{}",
             plan.display_indent()
         );
+        // The fact input can still contain millions of cold rows. Building
+        // on that side exhausted the 384 MiB pool in the 100M-row run.
+        let mut checked = false;
+        optimized.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                assert!(matches!(join.right.as_ref(), LogicalPlan::Extension(e) if e.node.name()=="HotCount"));
+                checked = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }).unwrap();
+        assert!(checked);
+        let nulls = ctx
+            .sql(&sql.replace("COUNT(*)", "COUNT(NULL)"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(nulls.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        for batch in nulls {
+            for i in 0..batch.num_rows() {
+                assert_eq!(array_value_to_string(batch.column(1), i).unwrap(), "0");
+            }
+        }
         let batches = df.collect().await.unwrap();
         assert_eq!(batches[0].schema().fields(), plan.schema().fields());
         let values: Vec<_> = batches
