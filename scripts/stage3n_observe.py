@@ -53,15 +53,28 @@ def run(port, work):
                             if label == "python"
                             else api.post_chart_data(ctx, force=True)
                         )
-                    except (lh.Error, AssertionError) as exc:
+                    except (
+                        lh.OperationalError,
+                        lh.InternalError,
+                        AssertionError,
+                    ) as exc:
+                        if not (work / "arm.lost").exists():
+                            raise
+                        if isinstance(exc, AssertionError) and not (
+                            label == "bi"
+                            and (
+                                "expected HTTP" in str(exc)
+                                or "chart data status" in str(exc)
+                            )
+                        ):
+                            raise
                         if not versions or final:
                             raise
                         failures += 1
                         if down:
                             (work / f"{label}.failed").touch()
-                        print(
-                            "INTERRUPTION", label, type(exc).__name__, flush=True
-                        ) if failures == 1 else None
+                        if failures == 1:
+                            print("INTERRUPTION", label, type(exc).__name__, flush=True)
                         time.sleep(0.15)
                         continue
                     if label == "python":

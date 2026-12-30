@@ -1,4 +1,4 @@
-"""Crash around TLC compaction; compare both Iceberg snapshots in RID order."""
+"""Crash around TLC compaction; compare both Iceberg snapshots by trip ID."""
 
 import json
 import os
@@ -42,7 +42,9 @@ def run(port, phase, path):
                     default=str,
                 )
             )
-            Path(os.environ["LH_ARM"]).touch()
+            arm = Path(os.environ["LH_ARM"])
+            arm.with_suffix(".table").write_text(ident[-1])
+            arm.touch()
             try:
                 c.execute(SQL, operation_id=op)
             except lh.Error as e:
@@ -52,6 +54,7 @@ def run(port, phase, path):
             raise AssertionError("unexpected success")
         op, seed, location, ident, expected = json.loads(path.read_text())
         before = bool(os.getenv("LH_BEFORE"))
+        assert (cat.load_table(tuple(ident)).metadata_location == location) == before
         try:
             c.execute(SQL, operation_id=op)
         except lh.Error as e:

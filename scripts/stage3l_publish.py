@@ -90,12 +90,13 @@ def run(port, phase, path):
             assert snapshot() == 0
             if os.getenv("LH_N3_OBSERVE"):
                 import time
-                work=Path(os.environ["LH_N3_OBSERVE"])
-                (work/"observe").touch()
+
+                work = Path(os.environ["LH_N3_OBSERVE"])
+                (work / "observe").touch()
                 for _ in range(600):
-                    if all((work/f"{label}.ready").exists() for label in ("python","bi")):
+                    if all((work / f"{label}.ready").exists() for label in ("python", "bi")):
                         break
-                    time.sleep(.1)
+                    time.sleep(0.1)
                 else:
                     raise TimeoutError("readers not ready")
             path.write_text(a.transaction_id)

@@ -128,7 +128,7 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+unset LH_N3_OBSERVE LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
 n3=""
 if [[ "${1:-}" == --3n-dbt ]]; then
   n3=dbt
@@ -522,7 +522,14 @@ if [[ "${1:-}" == --merge-crash ]]; then
   fi
   probe start &
   worker=$!
-  for _ in {1..6000}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
+  attempts=600
+  if [[ -n "$n3" ]]; then attempts=6000; fi
+  for ((i=0; i<attempts; i++)); do
+    [[ -f "$work/arm.lost" ]] && break
+    kill -0 "$worker" || break
+    if [[ -n "$observer" ]]; then kill -0 "$observer" || break; fi
+    sleep .1
+  done
   if [[ ! -f "$work/arm.lost" ]]; then
     echo "Fault point not reached" >&2
     tail -10 "$work/engine.log" >&2
