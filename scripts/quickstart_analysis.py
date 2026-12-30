@@ -38,7 +38,7 @@ def check_table(label, actual, expected):
 
 def check_result(result, expected):
     description = result.cursor.description
-    names = [x.lower() for x in result.keys()]
+    names = list(map(str.lower, result.keys()))
     types = [item[1] for item in description]
     expected_types = [
         "BIGINT" if t == pa.int64() else f"NUMERIC({t.precision}, {t.scale})"
