@@ -270,6 +270,7 @@ enum Operation {
     Unicode,
     BitLength,
     BitInteger,
+    IntegerArg,
     GetBit,
     ShiftLeft,
     ShiftRight,
@@ -342,6 +343,7 @@ impl ScalarUDFImpl for Compatible {
             ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null)
         };
         match (&self.op, types) {
+            (Operation::IntegerArg, [arg]) if integer(arg) => Ok(DataType::Int64),
             (Operation::Initcap | Operation::Translate, args) if args.iter().all(text) => {
                 Ok(DataType::Utf8)
             }
@@ -864,6 +866,11 @@ impl ScalarUDFImpl for Compatible {
                         _ => a ^ b,
                     }))?
                 }
+                Operation::IntegerArg => ScalarValue::Int64(if input.is_null() {
+                    None
+                } else {
+                    Some(integer_arg(&input)?)
+                }),
                 Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
                 Operation::Logical => {
                     let a = rounded_flag(input)?;
@@ -1460,7 +1467,13 @@ fn wide_integer(v: ScalarValue) -> DFResult<Option<i128>> {
             return Ok(Some(n));
         }
         // Only classify the failed parse. The exact value never goes through f64.
-        if text.trim().parse::<f64>().is_ok() && text.bytes().any(|b| b.is_ascii_digit()) {
+        let Ok(class) = text.trim().parse::<f64>() else {
+            return Ok(None);
+        };
+        if class == 0.0 {
+            return Ok(Some(0));
+        }
+        if text.bytes().any(|b| b.is_ascii_digit()) {
             return Err(engine_error(EngineError::new(
                 ErrorCode::NumericValueOutOfRange,
                 "Bit input exceeds NUMBER(38,0)",
@@ -1677,6 +1690,7 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
         ("__lh_bitor", Operation::BitOr, 2),
         ("__lh_bitxor", Operation::BitXor, 2),
         ("__lh_bitnot", Operation::BitNot, 1),
+        ("__lh_integer_arg", Operation::IntegerArg, 1),
         ("__lh_bit_integer", Operation::BitInteger, 1),
         ("__lh_booland", Operation::Logical, 2),
         ("__lh_boolor", Operation::Logical, 2),

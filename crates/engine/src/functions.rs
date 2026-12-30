@@ -822,7 +822,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             };
             *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
-        "UNIFORM" => set_name(f, "__lh_uniform")?,
+
         "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
         "PERCENTILE_DISC" => {
             f.over = None;
@@ -861,7 +861,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         "UUID_STRING" => set_name(f, "uuid")?,
         "GETDATE" | "SYSDATE" => set_name(f, "now")?,
         "TO_NUMBER" | "TO_NUMERIC" | "TO_DECIMAL" | "TO_BOOLEAN" | "TO_DOUBLE" | "EQUAL_NULL"
-        | "MOD" | "REGEXP_SUBSTR" => {
+        | "MOD" | "REGEXP_SUBSTR" | "UNIFORM" => {
             let args =
                 positional_exprs(f).ok_or_else(|| syntax("Expected positional arguments"))?;
             let sql = match (name.as_str(), args.as_slice()) {
@@ -885,14 +885,25 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
+                ("UNIFORM", [lo, hi, seed]) => format!(
+                    "__lh_uniform(__lh_integer_arg({lo}),__lh_integer_arg({hi}),__lh_integer_arg({seed}))"
+                ),
                 ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1,'',0)"),
-                ("REGEXP_SUBSTR", [x, y, p]) => format!("__lh_substr_re({x},{y},{p},1,'',0)"),
-                ("REGEXP_SUBSTR", [x, y, p, n]) => format!("__lh_substr_re({x},{y},{p},{n},'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p]) => {
+                    format!("__lh_substr_re({x},{y},__lh_integer_arg({p}),1,'',0)")
+                }
+                ("REGEXP_SUBSTR", [x, y, p, n]) => format!(
+                    "__lh_substr_re({x},{y},__lh_integer_arg({p}),__lh_integer_arg({n}),'',0)"
+                ),
                 ("REGEXP_SUBSTR", [x, y, p, n, flags]) => {
-                    format!("__lh_substr_re({x},{y},{p},{n},{flags},0)")
+                    format!(
+                        "__lh_substr_re({x},{y},__lh_integer_arg({p}),__lh_integer_arg({n}),{flags},0)"
+                    )
                 }
                 ("REGEXP_SUBSTR", [x, y, p, n, flags, g]) => {
-                    format!("__lh_substr_re({x},{y},{p},{n},{flags},{g})")
+                    format!(
+                        "__lh_substr_re({x},{y},__lh_integer_arg({p}),__lh_integer_arg({n}),{flags},__lh_integer_arg({g}))"
+                    )
                 }
                 _ => return Err(unsupported(format!("Unsupported {name} arguments"))),
             };

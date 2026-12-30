@@ -895,6 +895,8 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
         "SELECT BITAND('1e38',1)",
         "SELECT BITXOR('99999999999999999999999999999999999999.5',1)",
         "SELECT SPACE(BITSHIFTLEFT(1,80))",
+        "SELECT UNIFORM(1,9,BITSHIFTLEFT(1,80))",
+        "SELECT REGEXP_SUBSTR('ab','a',BITSHIFTLEFT(1,80))",
         "SELECT SPLIT_PART('a,b',',',BITSHIFTLEFT(1,80))",
         "SELECT BITNOT('99999999999999999999999999999999999999')",
         "SELECT BITOR(BITSHIFTLEFT(1,126),BITSHIFTLEFT(1,125))",
@@ -908,6 +910,8 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
 
 #[tokio::test]
 async fn scalar_bits_can_feed_integer_arguments() {
+    check("SELECT BITNOT('1e-2147483649'),BITNOT('0e2147483648'),UNIFORM(1,9,BITAND(3,1))=UNIFORM(1,9,1),REGEXP_SUBSTR('abc','b',BITOR(1,0))",
+        &[Some("-1"),Some("-1"),Some("true"),Some("b")]).await;
     check("SELECT SPLIT_PART('a,b',',',BITAND(3,1)),STRTOK('a b',' ',BITOR(2,0)),SPACE(BITXOR(3,1)),BITNOT('oops')",
           &[Some("a"),Some("b"),Some("  "),None]).await;
 }
