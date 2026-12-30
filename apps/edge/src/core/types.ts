@@ -262,7 +262,8 @@ export type Entry =
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
-  | { type: "atomic_published"; operation:string; changes: AtomicChange[] }
+  | { type:"atomic_stream"; operation:string; stream:string; start:string|null; end:string; release:boolean }
+  | { type: "atomic_published"; stream?:string; operation:string; changes: AtomicChange[] }
   | { type: "register_table_data"; table: string; table_uuid: string }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }

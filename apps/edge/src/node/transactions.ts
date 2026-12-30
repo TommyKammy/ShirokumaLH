@@ -11,6 +11,7 @@ import type { StatementActor } from "../core/wasm";
 import type { Capability, SessionInfo } from "../core/types";
 
 interface Batch {
+  input?: Awaited<ReturnType<AccountService["streamBoundary"]>>;
   context: string;
   statements: string[];
   locks: string[];
@@ -155,7 +156,25 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         throw edgeError("COMMIT_CONFLICT", "Restore original session context and retry COMMIT.");
       if (state.context !== context || state.aborted)
         throw edgeError("COMMIT_CONFLICT", "Transaction aborted. Issue ROLLBACK.");
+      const consume = /^CONSUME STREAM ([A-Z_][A-Z0-9_]*)$/.exec(cmd);
+      if (consume) {
+        if (!atomic || state.input || state.pending || state.statements.length)
+          throw edgeError("FEATURE_NOT_SUPPORTED","Consume one Stream first in a Native transaction.");
+        const boundary = () => atomic.account.streamBoundary(key,consume[1]!,allowed,actor);
+        const input = await boundary();
+        if(input.start===input.end) throw edgeError("COMMIT_CONFLICT","No new Stream interval.");
+        const result=await run("SELECT * FROM "+input.name);
+        if(!result.ok) return result;
+        if(JSON.stringify(input)!==JSON.stringify(await boundary())){
+          await result.body?.cancel();
+          throw edgeError("COMMIT_CONFLICT","Stream changed during read.");
+        }
+        save({...state,input});
+        return result;
+      }
       if (cmd === "COMMIT") {
+        if(state.input && (!state.statements.length || groups(core,state.statements).size<2))
+          throw edgeError("FEATURE_NOT_SUPPORTED","Stream consumption requires multiple output tables.");
         if (state.pending && operation && operation !== state.pending)
           throw edgeError("INVALID_PARAMETER_VALUE", "Retry COMMIT with the original operation.");
         let result: Response;
@@ -190,13 +209,29 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                   bindings.push({...binding,name:table});
                 }
                 const lines = ["BEGIN",...state.statements,"COMMIT"];
-                const body = JSON.stringify({scope:{bindings,security},lines});
+                const body = JSON.stringify({scope:{bindings,security},lines,input:state.input});
                 const digest = createHash("sha256").update(body).digest("hex");
                 if (state.pending && state.prepared !== digest)
                   throw edgeError("COMMIT_CONFLICT","Restore original table bindings before retry.");
+                const retry=!!state.pending;
+                if(state.input){
+                  const current=await atomic.account.streamBoundary(key,state.input.name,allowed,actor);
+                  if(current.stream!==state.input.stream || current.start!==state.input.start)
+                    throw edgeError("COMMIT_CONFLICT","Stream interval already consumed or replaced.");
+                }
                 state.prepared = digest;
                 state.pending = id;
                 save(state);
+                if(state.input){
+                  try { atomic.account.atomicStream(id,state.input,false); }
+                  catch(error){
+                    if(!retry && error instanceof CoreFailure) {
+                      delete state.pending;
+                      save({...state,aborted:true});
+                    }
+                    throw error;
+                  }
+                }
                 const response = await fetch(new URL("/v1/operations/atomic",atomic.url),{
                   method:"POST",headers:{"content-type":"application/json"},
                   body:JSON.stringify({operation:id,scope:{bindings,security},lines}),
@@ -206,6 +241,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 if (!response.ok) {
                   if (!ack.code || !["FEATURE_NOT_SUPPORTED","COMMIT_CONFLICT","INVALID_PARAMETER_VALUE","OBJECT_NOT_FOUND","INVALID_VALUE_FOR_TYPE","NUMERIC_VALUE_OUT_OF_RANGE"].includes(ack.code))
                     throw unknown();
+                  if(state.input) atomic.account.atomicStream(id,state.input,true);
                   delete state.pending;
                   save({...state,aborted:true});
                   throw new CoreFailure({code:ack.code,sqlstate:ack.sqlstate ?? "HY000",status:response.status,message:ack.message ?? "Atomic commit rejected"});
@@ -218,7 +254,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 state.confirmed = ack.changes;
                 save(state);
               }
-              try { atomic.account.publishAtomic(id,state.confirmed); } catch { throw unknown(); }
+              try { atomic.account.publishAtomic(id,state.confirmed,state.input?.stream); } catch { throw unknown(); }
               db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)").run(key,id,context,"ATOMIC");
               clear();
               return await run("COMMIT");

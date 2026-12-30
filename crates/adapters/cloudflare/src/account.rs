@@ -501,7 +501,16 @@ pub enum Entry {
         schema_id: Option<i32>,
     },
     /// Publish all local transaction pins and statement history in one log entry.
+    AtomicStream {
+        operation: U128,
+        stream: U128,
+        start: Option<String>,
+        end: String,
+        release: bool,
+    },
     AtomicPublished {
+        #[serde(default)]
+        stream: Option<U128>,
         operation: U128,
         // IDs are decimal strings so they survive a JavaScript round trip.
         changes: Vec<AtomicChange>,
@@ -1645,7 +1654,47 @@ impl Account {
                 changed: self.usage.add_storage(*bytes),
                 reply: json!({ "kind": "done" }),
             }),
-            Entry::AtomicPublished { operation, changes } => {
+            Entry::AtomicStream {
+                operation,
+                stream,
+                start,
+                end,
+                release,
+            } => {
+                let id = ObjectId(stream.0);
+                let op = OperationId(operation.0);
+                let mut catalog = self.catalog()?.clone();
+                let held = catalog
+                    .stream_reservation(id)
+                    .is_some_and(|r| r.operation == op);
+                if *release {
+                    catalog.release_stream_reservation(id, op)?;
+                } else {
+                    let parse = |s: &str| {
+                        s.parse::<i64>()
+                            .map_err(|_| internal("Invalid stream boundary"))
+                    };
+                    catalog.reserve_stream(
+                        id,
+                        op,
+                        start.as_deref().map(parse).transpose()?,
+                        Some(parse(end)?),
+                    )?;
+                }
+                let changed = held == *release;
+                if changed {
+                    self.catalog = Some(catalog);
+                }
+                Ok(Applied {
+                    changed,
+                    reply: json!({"kind":"done"}),
+                })
+            }
+            Entry::AtomicPublished {
+                operation,
+                changes,
+                stream,
+            } => {
                 let mut catalog = self.catalog()?.clone();
                 let mut changed = false;
                 let mut records = BTreeMap::new();
@@ -1703,6 +1752,16 @@ impl Account {
                     )?;
                 }
                 changed |= !records.is_empty();
+                if let Some(stream) = stream
+                    && !records.is_empty()
+                {
+                    let id = ObjectId(stream.0);
+                    let end = catalog
+                        .stream_reservation(id)
+                        .ok_or_else(|| internal("Missing stream interval"))?
+                        .end;
+                    catalog.advance_stream(id, OperationId(operation.0), end)?;
+                }
                 self.statement_snapshots.extend(records);
                 if changed {
                     self.catalog = Some(catalog);
