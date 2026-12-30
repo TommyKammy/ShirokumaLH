@@ -163,6 +163,19 @@ fi
 if [[ "${1:-}" == --3i && -n "$project" ]]; then
   export SHIROKUMA_TRACE_REWRITES=1
 fi
+if [[ "${1:-}" == --3i-gc ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  export SHIROKUMA_GC_COMMAND="$work/ticker" SHIROKUMA_GC_BUCKET=warehouse
+  cp scripts/stage3i_tick.py "$work/ticker"
+  chmod 700 "$work/ticker"
+  ln -s "$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/shirokuma-server" "$work/server"
+  LH_GC_HOLD=1 python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$work/read" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$work/read.port")"
+fi
 start engine "$engine" run_engine
 secret=$(openssl rand -hex 32)
 run_edge() {
@@ -174,6 +187,13 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --3i-gc ]]; then
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3i_gc.py "$edge" "$work" || {
+    tail -15 "$work/edge.log" >&2
+    exit 1
+  }
+  exit 0
+fi
 if [[ "${1:-}" == --3i-history ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3i_history.py "$edge"

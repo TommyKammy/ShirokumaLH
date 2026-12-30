@@ -66,6 +66,25 @@ class Proxy(BaseHTTPRequestHandler):
             )
             response = conn.getresponse()
             body = response.read()
+            if (
+                os.getenv("LH_GC_HOLD")
+                and self.command == "GET"
+                and "/tables/t_" in self.path
+                and response.status == 200
+            ):
+                root = json.loads(body)["metadata"]["location"]
+                with arm.with_suffix(".roots").open("a") as roots:
+                    print(root, file=roots)
+                try:
+                    arm.rename(arm.with_suffix(".held"))
+                    arm.with_suffix(".target").write_text(root)
+                except FileNotFoundError:
+                    pass
+                else:
+                    for _ in range(600):
+                        if arm.with_suffix(".release").exists():
+                            break
+                        time.sleep(0.05)
             if atomic and response.status in (200, 204) and self.consume_fault():
                 return
             if snapshot and response.status == 200 and os.getenv("LH_TRACE_FILES"):
@@ -97,6 +116,7 @@ class Proxy(BaseHTTPRequestHandler):
                 snapshot
                 and response.status == 200
                 and not os.getenv("LH_ATOMIC_ARM")
+                and not os.getenv("LH_GC_HOLD")
                 and not os.getenv("LH_BEFORE")
                 and self.consume_fault()
             ):
