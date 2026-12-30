@@ -139,6 +139,7 @@ def verify(row):
 
 
 def run(port, work):
+    import stage3j_types
     token = admin_token(port)
     with lh.connect(f"http://localhost:{port}", token=token) as conn:
         cur = conn.cursor()
@@ -150,6 +151,7 @@ def run(port, work):
             "USE SCHEMA TYPE_DB.S",
         ):
             cur.execute(sql)
+        stage3j_types.setup(cur)
         cur.execute("CREATE TABLE boundary_times (id BIGINT, z TIMESTAMP_TZ)")
         cur.execute("""INSERT INTO boundary_times VALUES
             (1,'2024-01-01T00:30:00+05:30'),(2,'2023-12-31T15:30:00-03:30'),(3,NULL)""")
@@ -327,6 +329,10 @@ def run(port, work):
         cur.execute(
             "INSERT INTO raw_times VALUES (1,'2024-01-01T12:00:00+05:30'),(2,'2024-01-01T03:00:00-03:30'),(3,NULL)"
         )
+        offsets(cur.execute(
+            "SELECT GREATEST_IGNORE_NULLS(TO_TIMESTAMP_TZ(raw_ts),NULL) AS z "
+            "FROM raw_times ORDER BY id"
+        ).fetchall())
         cur.execute(MIXED)
         assert cur.description[0][1].name == "DATETIME"
         offsets(cur.fetchall())
@@ -572,6 +578,8 @@ def run(port, work):
         calendar(tables[4].rows[0])
         unique(tables[5].rows[0])
         flags(tables[6].rows[0])
+        Plugin.adapter = DuckDBAdapter
+        stage3j_types.model(cur, project, profiles, dbtRunner())
         print("OK dbt and DB-API type contract")
 
 
