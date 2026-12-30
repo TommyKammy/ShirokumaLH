@@ -418,6 +418,9 @@ impl Account {
                                     catalog.register_table_data(*target, &p.uuid, snapshot(p)?)?;
                                 }
                                 ledger.publish(id, at)?;
+                                // Every child has committed and the catalog now owns its files.
+                                // Keeping the root lease would hide later DROP garbage for an hour.
+                                ledger.release_lease(id, at)?;
                                 success(id)
                             }
                             Ok(PublishOutcome::Existing(_)) => {
