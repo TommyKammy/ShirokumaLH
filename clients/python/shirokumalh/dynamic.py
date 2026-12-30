@@ -78,11 +78,33 @@ class DynamicTable:
                     c.execute("USE WAREHOUSE " + d["wh"])
                     c.execute("CREATE STREAM {stream} ON TABLE {src}".format(**d))
                     start = time.time()
-                    c.execute(
-                        "CREATE TABLE {dest} AS SELECT {key},COUNT(*) AS lines,SUM({amount}) AS net FROM {src} GROUP BY {key}".format(
-                            **d
+                    try:
+                        c.execute(
+                            "CREATE TABLE {dest} AS SELECT {key},COUNT(*) AS lines,SUM({amount}) AS net FROM {src} GROUP BY {key}".format(
+                                **d
+                            )
                         )
-                    )
+                    except Error as failure:
+                        # Only undo this runner's acknowledged CREATE STREAM.
+                        # Preserve the interval on ambiguous transport failures.
+                        if failure.code in {
+                            "OBJECT_ALREADY_EXISTS",
+                            "OBJECT_NOT_FOUND",
+                            "INSUFFICIENT_PRIVILEGES",
+                            "FEATURE_NOT_SUPPORTED",
+                            "SYNTAX_ERROR",
+                            "INVALID_PARAMETER_VALUE",
+                            "INVALID_VALUE_FOR_TYPE",
+                            "NUMERIC_VALUE_OUT_OF_RANGE",
+                            "POLICY_VIOLATION",
+                            "CATALOG_VERSION_CHANGED",
+                            "COMMIT_CONFLICT",
+                        }:
+                            try:
+                                c.execute("DROP STREAM IF EXISTS " + d["stream"])
+                            except Error as cleanup:
+                                raise failure from cleanup
+                        raise
                 db.execute(
                     "INSERT INTO refresh VALUES(1,?,?,?,NULL,NULL)",
                     (self.connection.origin, sql, start),

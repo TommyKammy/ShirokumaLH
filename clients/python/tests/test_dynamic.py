@@ -59,3 +59,36 @@ def test_other_origin_or_transaction(tmp_path):
     with pytest.raises(ValueError):
         dt.execute(REFRESH)
     c.execute.assert_not_called()
+
+
+def test_retry_after_ctas_conflict(tmp_path):
+    conn = MagicMock(origin="http://localhost", in_transaction=False)
+    dt = DynamicTable(conn, tmp_path / "dt")
+    c = conn.cursor.return_value.__enter__.return_value
+    c.execute.side_effect = [None, None, Error(code="OBJECT_ALREADY_EXISTS"), None]
+    with pytest.raises(Error) as exc:
+        dt.execute(DDL)
+    assert exc.value.code == "OBJECT_ALREADY_EXISTS"
+    c.execute.assert_called_with("DROP STREAM IF EXISTS D.S.T_LH_CHANGES")
+    c.execute.side_effect = None
+    dt.execute(DDL)
+    assert dt.execute(SHOW)["name"] == "D.S.T"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [None, Error(code="OBJECT_ALREADY_EXISTS")],
+        [None, None, Error(code="OPERATION_OUTCOME_UNKNOWN")],
+        [None, None, Error(code=None)],
+    ],
+)
+def test_preserve_existing_or_uncertain_stream(tmp_path, steps):
+    conn = MagicMock(origin="http://localhost", in_transaction=False)
+    dt = DynamicTable(conn, tmp_path / "dt")
+    c = conn.cursor.return_value.__enter__.return_value
+    c.execute.side_effect = steps
+    with pytest.raises(Error):
+        dt.execute(DDL)
+    assert len(c.execute.call_args_list) == len(steps)
+    assert all("DROP" not in call.args[0] for call in c.execute.call_args_list)
