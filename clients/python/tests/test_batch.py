@@ -144,6 +144,8 @@ def test_repair_after_restart_preserves_fifo(tmp_path):
     q = queue(path, c)
     with pytest.raises(ValueError):
         q.flush()
+    with pytest.raises(ValueError):
+        q.add("c", (3,))
     q.correct_rejected("b", (2,))
     assert q.flush() == 2
     assert c.calls[1][0].endswith("(1),(2)")

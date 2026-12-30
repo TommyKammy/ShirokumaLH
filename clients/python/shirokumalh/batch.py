@@ -79,6 +79,9 @@ class InsertQueue:
             raise ValueError("Expected event key and nonempty row")
         body = bind_parameters("(" + ",".join("?" for _ in row) + ")", row)
         with self.db as d:
+            d.execute("BEGIN IMMEDIATE")
+            if d.execute("SELECT 1 FROM rejected LIMIT 1").fetchone():
+                raise ValueError("Correct the rejected batch first")
             d.execute(
                 "INSERT INTO events(k,body,created) VALUES(?,?,?) ON CONFLICT(k) DO NOTHING",
                 (key, body, time.time_ns() // 1000000),
