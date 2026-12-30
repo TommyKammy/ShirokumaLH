@@ -20,7 +20,15 @@ class DuckDBAdapter(BaseAdapter):
             cursor = connection.cursor()
             statement = sql.lstrip()[len(marker):].strip()
             op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
+            observe = os.getenv("LH_READ_BARRIER") and statement.lower().startswith("merge into monthly ")
+            if observe:
+                import time
+                from pathlib import Path
+                started = time.monotonic_ns()
             cursor.execute(statement, operation_id=op)
+            if observe:
+                ended = time.monotonic_ns()
+                (Path(os.environ["LH_READ_BARRIER"]) / "merge").write_text(f"{started} {ended}")
             # Local fault injection between server success and dbt acknowledgement.
             pause = os.getenv("LH_DBT_STAGE", "monthly")
             delta = statement.lower().startswith("insert overwrite into delta_months ")

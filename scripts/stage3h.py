@@ -34,6 +34,8 @@ def versions(count):
 
 
 def run(port, token, cur, db, wh, local_api, directory):
+    if not __debug__:
+        raise RuntimeError("Validation requires Python assertions enabled")
     invoke, timings, dest, *_ = dbt_runner(port, token, directory, events=True)
     count = int(os.environ.get("LH_FLOW_ROWS", "10000000"))
     old, new = versions(count)
@@ -146,7 +148,16 @@ def run(port, token, cur, db, wh, local_api, directory):
     cur.execute("""INSERT INTO sale_events VALUES
       (11,2,2,DATE '2025-12-01','Home','RETURN',0.10),
       (14,1,3,DATE '2026-01-01','Food','CANCEL',1.00),
-      (15,1,3,DATE '2026-02-01','Food','RETURN',1.00)""")
+      (15,1,3,DATE '2026-02-01','Food','RETURN',1.00),
+      (16,1,3,DATE '2026-03-01','Food','SALE',3.00),
+      (17,1,3,DATE '2026-03-01','Food','CANCEL',1.00),
+      (18,1,3,DATE '2026-03-01','Food','CANCEL',1.00),
+      (19,1,3,DATE '2026-04-01','Food','SALE',1.00),
+      (20,1,3,DATE '2026-04-01','Food','RETURN',2.00)""")
     assert sorted(cur.execute(checks["event_inputs"]).fetchall()) == [(1,), (11,)]
-    assert len(cur.execute(checks["reconcile"]).fetchall()) == 2
+    cur.execute("INSERT INTO monthly VALUES (DATE '2026-03-01','Food',2,-1,1.00)")
+    cur.execute("INSERT INTO monthly VALUES (DATE '2026-04-01','Food',2,1,-1.00)")
+    assert sorted(cur.execute(checks["reconcile"]).fetchall()) == [
+        (date(2026, m, 1), "Food") for m in (1, 2, 3, 4)
+    ]
     print("OK exact rebuild", count, len(incremental), json.dumps(timings), flush=True)
