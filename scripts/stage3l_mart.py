@@ -1,0 +1,189 @@
+"""Local dbt Stream refresh and full rebuild with an independent oracle."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import shirokumalh as lh
+from run import DuckDBAdapter, Plugin, dbtRunner
+from stage3f_restart import admin_token
+
+MODEL = """{{ config(materialized='stream_month') }}
+{% if var('delta') %}
+SELECT k.period,k.sku,COUNT(o.id) AS lines,SUM(o.cents) AS net
+FROM (SELECT DISTINCT period,sku FROM GD.S.changes) k
+LEFT JOIN GD.S.raw_orders o ON (k.period=o.period OR (k.period IS NULL AND o.period IS NULL)) AND k.sku=o.sku
+GROUP BY k.period,k.sku
+{% else %}
+SELECT period,sku,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.raw_orders GROUP BY period,sku
+{% endif %}"""
+
+MACRO = """{% materialization stream_month, adapter='duckdb' %}
+{% call statement('main') %}/*lh*/
+{% if var('delta') %}
+MERGE INTO GD.S.ledger t USING ({{ sql }}) s
+ON (t.period=s.period OR (t.period IS NULL AND s.period IS NULL)) AND t.sku=s.sku
+WHEN MATCHED AND s.lines=0 THEN DELETE
+WHEN MATCHED THEN UPDATE SET lines=s.lines, net=s.net
+WHEN NOT MATCHED AND s.lines>0 THEN INSERT (period,sku,lines,net) VALUES(s.period,s.sku,s.lines,s.net)
+{% else %}
+CREATE TABLE GD.S.{{ var('dest') }} AS {{ sql }}
+{% endif %}
+{% endcall %}
+{{ return({'relations':[this]}) }}
+{% endmaterialization %}"""
+
+
+def task(c):
+    c.execute("CREATE TABLE src(id BIGINT,amount BIGINT)")
+    c.execute("CREATE TABLE dst(id BIGINT,amount BIGINT)")
+    c.execute("CREATE STREAM delta ON TABLE src")
+    c.execute("INSERT INTO src VALUES(1,7),(2,9)")
+    body = """MERGE INTO dst t USING (SELECT id,amount FROM delta WHERE id=1) s ON t.id=s.id
+    WHEN MATCHED THEN UPDATE SET amount=t.amount+s.amount
+    WHEN NOT MATCHED THEN INSERT(id,amount) VALUES(s.id,s.amount)"""
+    c.execute("CREATE TASK collect WAREHOUSE=WH AS " + body)
+    for count, value in enumerate((None, 5, 1), 1):
+        if value:
+            c.execute(f"INSERT INTO src VALUES({value},2)")
+        c.execute("EXECUTE TASK collect")
+        assert c.execute("SELECT * FROM dst").fetchall() == [
+            (1, 9 if value == 1 else 7)
+        ]
+        history = c.execute(
+            "SELECT STATE,ERROR_CODE FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())"
+        ).fetchall()
+        assert history == [("SUCCEEDED", None)] * count, history
+        assert c.execute("SELECT COUNT(*) FROM delta").fetchone() == (0,)
+    # Two changes for a target row must fail without consuming either.
+    c.execute("INSERT INTO src VALUES(1,3),(1,4)")
+    c.execute("EXECUTE TASK collect")
+    history = c.execute(
+        "SELECT STATE,ERROR_CODE FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())"
+    ).fetchall()
+    assert history.count(("FAILED", "INVALID_PARAMETER_VALUE")) == 1, history
+    assert c.execute("SELECT * FROM dst").fetchall() == [(1, 9)]
+    assert c.execute("SELECT COUNT(*) FROM delta").fetchone() == (2,)
+    c.execute(
+        body.replace(
+            "id,amount FROM delta WHERE id=1",
+            "id,CAST(SUM(amount) AS BIGINT) AS amount FROM delta GROUP BY id",
+        )
+    )
+    assert c.execute("SELECT * FROM dst").fetchall() == [(1, 16)]
+    assert c.execute("SELECT COUNT(*) FROM delta").fetchone() == (0,)
+    print("OK task", flush=True)
+
+
+def run(port, work):
+    n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    assert 200 <= n <= 10000000 and n % 200 == 0
+    size = n // 20
+    token = admin_token(port)
+    os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
+    Plugin.adapter = DuckDBAdapter
+    project = work / "orders"
+    for folder in ("models", "macros"):
+        (project / folder).mkdir(parents=True)
+    (project / "dbt_project.yml").write_text(
+        "name: orders\nversion: '1.0'\nprofile: lh_sales\n"
+    )
+    (project / "models/orders.sql").write_text(MODEL)
+    (project / "macros/build.sql").write_text(MACRO)
+    profiles = Path(__file__).resolve().parents[1] / "clients/dbt"
+    runner = dbtRunner()
+    with lh.connect(f"http://localhost:{port}", token=token) as conn:
+        c = conn.cursor()
+        for sql in [
+            "CREATE WAREHOUSE WH",
+            "USE WAREHOUSE WH",
+            "CREATE DATABASE GD",
+            "CREATE SCHEMA GD.S",
+            "USE SCHEMA GD.S",
+            "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
+            "CREATE TABLE raw_orders(id BIGINT NOT NULL, period BIGINT, sku BIGINT NOT NULL, cents BIGINT)",
+        ]:
+            c.execute(sql)
+
+        expected = {}
+
+        def build(dest, delta):
+            start = time.monotonic()
+            result = runner.invoke(
+                [
+                    "run",
+                    "--project-dir",
+                    str(project),
+                    "--profiles-dir",
+                    str(profiles),
+                    "--vars",
+                    json.dumps({"dest": dest, "delta": delta}),
+                ]
+            )
+            assert result.success and len(result.result.results) == 1, result.exception
+            rows = c.execute(
+                f"SELECT period,sku,lines,net FROM {dest} ORDER BY period,sku"
+            ).fetchall()
+            assert (
+                len(rows) == len(expected)
+                and {(a, b): (q, v) for a, b, q, v in rows} == expected
+            ), rows[:3]
+            print(
+                "CHECK",
+                dest,
+                delta,
+                len(rows),
+                sum(r[2] for r in rows),
+                time.monotonic() - start,
+                flush=True,
+            )
+            return rows, c.description
+
+        digits = ",".join(f"({i})" for i in range(10))
+        for b in range(21):
+            c.execute(f"""INSERT INTO raw_orders WITH d AS (SELECT * FROM (VALUES {digits}) t(x)),
+              ids AS (SELECT a.x+10*b.x+100*c.x+1000*d1.x+10000*e.x+100000*f.x AS i
+              FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d d1 CROSS JOIN d e CROSS JOIN d f)
+              SELECT i+{b * size}, {0 if b == 18 else b}, i%10, {"CAST(NULL AS BIGINT)" if b == 20 else f"(i%10+1)*{-100 if b == 18 else 100}"} FROM ids WHERE i<{size}""")
+            for sku in range(10):
+                expected[0 if b == 18 else b, sku] = (
+                    (size // 5, 0)
+                    if b == 18
+                    else (size // 10, size // 10 * (sku + 1) * 100)
+                )
+            if b == 19:
+                build("ledger", False)
+                c.execute("CREATE STREAM changes ON TABLE raw_orders")
+                c.execute("DELETE FROM raw_orders WHERE period=1")
+                for sku in range(10):
+                    del expected[1, sku]
+        for sku in range(10):
+            expected[20, sku] = (size // 10, None)
+        c.execute("UPDATE raw_orders SET period=NULL WHERE period=2")
+        for sku in range(10):
+            expected[None, sku] = expected.pop((2, sku))
+
+        def verify(name):
+            incremental = build("ledger", True)
+            assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (0,)
+            assert build("ledger", True) == incremental == build(name, False)
+
+        verify("rebuilt")
+        c.execute("UPDATE raw_orders SET period=3 WHERE id=" + str(2 * size))
+        expected[None, 0] = (size // 10 - 1, size * 10 - 100)
+        if size == 10:
+            del expected[None, 0]
+        expected[3, 0] = (size // 10 + 1, size * 10 + 100)
+        c.execute("UPDATE raw_orders SET cents=-100 WHERE id=0")
+        expected[0, 0] = (size // 5, -200)
+        verify("rebuilt2")
+        task(c)
+        print("MATCH", n, flush=True)
+
+
+if __name__ == "__main__":
+    run(int(sys.argv[1]), Path(sys.argv[2]))
