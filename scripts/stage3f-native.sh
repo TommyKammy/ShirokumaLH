@@ -282,6 +282,11 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --quickstart ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
   if [[ "${LH_STREAM_CHECK:-}" == 1 ]]; then
     source deploy/native/env.sh

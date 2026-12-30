@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache=target/lh-quickstart
+case "${1:-}" in
+  clean)
+    # No shared project, images, volumes or build artifacts are removed.
+    if [[ -d "$cache" && ! -L "$cache" && ! -L target ]]; then
+      rm -f "$cache/01.parquet"
+      rmdir "$cache" 2>/dev/null || true
+    fi
+    exit 0 ;;
+  build)
+    for cmd in docker cargo rustup node pnpm uv curl openssl; do
+      command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }
+    done
+    docker info >/dev/null
+    docker compose version
+    rustup target add wasm32-unknown-unknown
+    pnpm install --frozen-lockfile
+    unset CARGO_TARGET_DIR
+    cargo build --locked --release -p shirokuma-server
+    bash apps/edge/scripts/build-core.sh
+    pnpm --dir apps/edge build:node
+    docker compose -f deploy/native/compose.yaml pull --policy missing
+    exit 0 ;;
+  demo|demo-test|demo-tlc) ;;
+  *) exit 2 ;;
+esac
+# Do not inherit benchmark modes from a previous development shell.
+for key in ${!LH_@} ${!SHIROKUMA_@}; do unset "$key"; done
+unset CARGO_TARGET_DIR
+export LH_RELEASE=1
+args=(--isolated)
+if [[ "$1" == demo-test ]]; then
+  export LH_MERGE_HOLD=1 LH_N3_DBT=1
+  args+=(--lost-commit)
+fi
+exec uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0 \
+  bash scripts/stage3f-native.sh "${args[@]}" --quickstart "$1"
