@@ -72,7 +72,19 @@ def run(port, token, cur, db, wh, local_api, directory):
         (12,2,DATE '2024-02-01','Food','CANCEL',0.02),
         (13,2,DATE '2024-01-01','Books','SALE',3.45),
         (11,3,DATE '2025-12-01','Home','RETURN',0.10)""")
-    invoke("delta", "run", 1, 2)
+    from stage3f_mart import read_token, saved_chart
+    from stage3f_readers import readers
+
+    origin = f"http://localhost:{port}"
+    parts = db, "S", "MONTHLY"
+    fields = {"SOLD_MONTH", "CATEGORY", "CODE", "LINES", "NET_SALES"}
+    with (
+        read_token(port, cur, db, wh, local_api, token, monthly=True) as pat,
+        saved_chart(origin, pat, parts, fields, "LINES", second_user=True) as (api, cid, profile, other),
+        readers(origin, pat, parts, (api, other), cid, profile, (old, new), timings) as observed,
+    ):
+        invoke("delta", "run", 1, 2)
+        observed()
     history("silver")
     incremental = verify(new)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (3,)
