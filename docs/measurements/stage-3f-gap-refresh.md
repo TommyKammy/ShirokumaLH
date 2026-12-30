@@ -1,6 +1,18 @@
 # 段階3F　売上マート開発で残るSnowflakeとの差
 
-## PR #146 統合後の開発順（ae56957 基準）
+## 段階3K終了時点の残存Gapと開発順
+
+[3K-01](stage-3k-01.md)の数値・日時共通型、[3K-02](stage-3k-02.md)のJSON、[3K-03](stage-3k-03.md)の範囲走査・集計、[3K-04](stage-3k-04.md)の売上マートと並行実行を評価。440式は選定したローカル回帰集合。未測定SQLを含む互換率、Snowflake実機での値・型・性能の一致は不明。個人開発の単一Nativeを前提とし、00a正式採取は明示承認待ち、3Eと課金は凍結。
+
+| 優先順 | 現在の実装と差 | 次の実装と合格条件 |
+|---|---|---|
+| 1　3L-01 増分更新 | [StreamとTaskのコマンド](../../crates/sql/src/parser.rs)はある。今回のdbtは到着バッチを指定し、対象期間をSQLで再計算する。[Dynamic Tables](https://docs.snowflake.com/en/user-guide/dynamic-tables/overview)のように依存関係と目標遅延から更新する機能は未実装。 | まず1入力・1集計表でStreamから影響キーを抽出。遅着、キー移動、最終行削除、同じ差分の再実行で全再構築と一致し、公開失敗時はオフセットを進めない。 |
+| 2　3L-02 公開の一貫性 | [複数表処理](../../crates/engine/src/atomic_sql.rs)は2〜16表などの制約あり。3K-04は単一マートへのMERGEで、依存表全体の同時公開を保証しない。 | 売上・返金の2表と進捗を扱い、確定直前・直後の停止から再開。読者が新旧の混成を観測せず、欠落・二重計上ゼロ。 |
+| 3　3L-03 品質・列リネージュ | [dbtの記録](../../clients/dbt/trace_model.py)はコンパイル済みSQLと実行単位の依存関係が中心。[列単位の追跡](https://docs.snowflake.com/en/user-guide/ui-snowsight-lineage)や[品質指標](https://docs.snowflake.com/en/user-guide/data-quality-intro)を任意の実行・履歴に対して提供する段階には至っていない。 | 注文ID重複・金額欠損・返金超過を検出し、入力スナップショットからBI列まで辿れることを試験。 |
+| 4　3L-04 集計再利用 | [構文解析](../../crates/sql/src/parser.rs)はCREATE MATERIALIZED VIEWを明示的に拒否。[自動保守されるビュー](https://docs.snowflake.com/en/user-guide/views-materialized)と異なり、JOIN単位の処理削減はクエリごとに発生する。 | 1種類の月次集計で再利用を試作。更新、ロール・マスク変更時に古い値を返さず、全走査に対する時間・RSSを比較。 |
+| 5　3M・4 | 型の暗黙変換、再帰FLATTEN、混在キーでの計画選択、診断表示、第三者の再現手順が残る。 | 実際のdbt・BI生成SQLから不一致を追加。最小データと1コマンドでローカル再現できる公開サンプルにする。 |
+
+## 旧記録　PR #146 統合後の開発順（ae56957 基準）
 
 個人開発向け3Jは条件付き完了。1億行の走査・偏りのあるJOIN・BI並行参照を単一Nativeで確認。既存348式はローカル期待値に一致。初回200ms・反復40msの目標、複数スタック停止の原因とJOIN最適化の自動化は残件。00a正式採取は本人の明示承認待ち。3E・Cloudflare本番検証と課金は凍結。
 

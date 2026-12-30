@@ -1,0 +1,140 @@
+Initial build on fact side, isolated run
+LOAD 1798623264953 direct 37.7 217.3 47 10310887 50864 0 1 0 0
+LOAD 1798623266006 direct 112.2 377.6 205 93558611 118473 0 1 288358400 0
+LOAD 1798623266778 direct 74.1 685.6 170 79708932 70649 0 0 313747764 0
+shirokumalh.errors.InternalError: Resources exhausted: Failed to allocate additional 22.9 MB for HashJoinInput[2] with 76.4 MB already allocated for this reservation - 8.4 MB remain available for the total memory pool: fair(pool_size: 384.0 MB)
+IO_ERROR epoch_ms=1798623266787 method=GET kind=data status=502 canceled=true write_failed=false complete=true elapsed_ms=1
+IO_ERROR epoch_ms=1798623266787 method=GET kind=data status=502 canceled=true write_failed=false complete=true elapsed_ms=1
+IO_ERROR epoch_ms=1798623266787 method=GET kind=data status=502 canceled=true write_failed=false complete=true elapsed_ms=1
+STORE metadata_failures=0 no_volume=0 heartbeat_timeouts=0 disconnects=0
+Final candidate, separate JSON dbt run
+CHECK ledger False 180 9000000 8.461830291897058
+CHECK ledger True 190 10000000 5.1815738750156015
+CHECK ledger True 190 10000000 3.2010897079017013
+CHECK rebuilt False 190 10000000 6.525964334141463
+MATCH 10000000
+Final candidate, analytical and concurrent run
+RESULT load 100000000 200 258.959
+QUERY cardinality 3.384 259.7 135696064 96617768 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 5000000, None), ('AggregateExec', 93707912, 96874032), ('RepartitionExec', 100000000, 0), ('AggregateExec', 100000000, 0), ('ParallelIcebergScan', 100000000, None)]
+QUERY shifted_bigint 3.024 334.9 133989632 94588512 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 5000000, None), ('AggregateExec', 91519039, 94600208), ('RepartitionExec', 100000000, 0), ('AggregateExec', 100000000, 0), ('ParallelIcebergScan', 100000000, None)]
+QUERY shifted_bigint 3.022 366.3 168261792 91794592 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 5000000, None), ('AggregateExec', 89181057, 92160392), ('RepartitionExec', 99148544, 0), ('AggregateExec', 99148544, 0), ('ParallelIcebergScan', 100000000, None)]
+QUERY cardinality 3.098 340.1 135302272 98582432 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 5000000, None), ('AggregateExec', 95277093, 98645360), ('RepartitionExec', 100000000, 0), ('AggregateExec', 100000000, 0), ('ParallelIcebergScan', 100000000, None)]
+QUERY hundred_per_key 1.292 328.6 155976976 0 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 1000000, None), ('AggregateExec', 1000000, 0), ('RepartitionExec', 93317176, 0), ('AggregateExec', 93317176, 0), ('ParallelIcebergScan', 100000000, None)]
+QUERY skew 0.896 406.6 222548592 0 [('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('ProjectionExec', 1000001, None), ('AggregateExec', 1000001, 0), ('RepartitionExec', 18766028, 0), ('AggregateExec', 18766028, 0), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY direct 0.79 243.6 37058952 0 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20078240, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20078240, 0), ('HotCountExec', None, None), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY rollup 1.156 334.0 145319840 14887216 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('ProjectionExec', 1000001, None), ('AggregateExec', 14825030, 15334016), ('RepartitionExec', 19116996, 0), ('AggregateExec', 19116996, 0), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY split 0.709 280.4 38503072 0 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20000001, 0), ('UnionExec', 20000001, None), ('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('FilterExec', 80000000, None), ('ParallelIcebergScan', 80000000, None), ('ProjectionExec', 20000000, None), ('FilterExec', 20000000, None), ('ParallelIcebergScan', 20000000, None)]
+QUERY plain 1.191 280.5 59570728 386264472 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 100000000, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 100000000, 465672152), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY rollup 1.202 365.8 146821360 15528952 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('ProjectionExec', 1000001, None), ('AggregateExec', 15047083, 15590848), ('RepartitionExec', 19467038, 0), ('AggregateExec', 19467038, 0), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY split 0.703 281.0 38240544 0 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20000001, 0), ('UnionExec', 20000001, None), ('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('FilterExec', 80000000, None), ('ParallelIcebergScan', 80000000, None), ('ProjectionExec', 20000000, None), ('FilterExec', 20000000, None), ('ParallelIcebergScan', 20000000, None)]
+QUERY plain 1.245 281.1 59570728 396444864 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 100000000, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 100000000, 509020816), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY direct 0.771 281.1 37058952 0 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20078240, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20078240, 0), ('HotCountExec', None, None), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY split 0.713 281.2 38109280 0 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20000001, 0), ('UnionExec', 20000001, None), ('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('FilterExec', 80000000, None), ('ParallelIcebergScan', 80000000, None), ('ProjectionExec', 20000000, None), ('FilterExec', 20000000, None), ('ParallelIcebergScan', 20000000, None)]
+QUERY plain 0.932 281.2 59570728 45516624 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 100000000, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 100000000, 45580472), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY direct 0.773 281.2 37058952 0 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20078240, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20078240, 0), ('HotCountExec', None, None), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY rollup 1.176 366.3 146843008 15608472 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('ProjectionExec', 1000001, None), ('AggregateExec', 15141988, 15736528), ('RepartitionExec', 19910076, 0), ('AggregateExec', 19910076, 0), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY plain 1.194 281.4 59570728 390599352 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 100000000, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 100000000, 426721648), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY direct 0.778 281.5 37058952 0 [('ProjectionExec', 7, None), ('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20078240, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20078240, 0), ('HotCountExec', None, None), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY rollup 1.156 366.7 145860240 15482072 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('ProjectionExec', 1000001, None), ('AggregateExec', 14989496, 15555808), ('RepartitionExec', 19245366, 0), ('AggregateExec', 19245366, 0), ('ProjectionExec', 100000000, None), ('ParallelIcebergScan', 100000000, None)]
+QUERY split 0.728 281.7 38109280 0 [('AggregateExec', 7, 0), ('RepartitionExec', 28, 0), ('AggregateExec', 28, 0), ('HashJoinExec', 20000001, None), ('RepartitionExec', 1000001, 0), ('ProjectionExec', 1000001, None), ('FilterExec', 1000001, None), ('RepartitionExec', 1000001, 0), ('ParallelIcebergScan', 1000001, None), ('RepartitionExec', 20000001, 0), ('UnionExec', 20000001, None), ('ProjectionExec', 1, None), ('AggregateExec', 1, None), ('CoalescePartitionsExec', 4, None), ('AggregateExec', 4, None), ('FilterExec', 80000000, None), ('ParallelIcebergScan', 80000000, None), ('ProjectionExec', 20000000, None), ('FilterExec', 20000000, None), ('ParallelIcebergScan', 20000000, None)]
+RANGE full 10000 0.668
+RANGE narrow 10000 0.038
+RANGE wide 10000 0.036
+LOAD 1798623494251 concurrent 241.1 309.6 336 88910172 80130 0 4 1683936 0
+LOAD 1798623495258 concurrent 396.4 318.9 685 316458066 848787 0 4 1683936 0
+LOAD 1798623496268 concurrent 336.0 369.3 600 274611863 780835 0 4 1683936 0
+LOAD 1798623497275 concurrent 389.7 327.7 763 297983618 105165 0 3 1683936 0
+ROUND 1 {'python': 1, 'admin': 1, 'analyst2': 1} 2.8851 {'python': 3.645, 'admin': 3.715, 'analyst2': 3.697, 'update': 2.886}
+LOAD 1798623498283 concurrent 334.6 332.4 643 212018005 93298 0 4 1683936 0
+LOAD 1798623499296 concurrent 344.5 333.8 676 307284357 903133 0 4 1683936 0
+LOAD 1798623500304 concurrent 324.2 345.0 611 281399564 800942 0 3 1683936 0
+ROUND 2 {'python': 2, 'admin': 2, 'analyst2': 2} 2.8804 {'python': 3.672, 'admin': 3.76, 'analyst2': 3.785, 'update': 2.881}
+LOAD 1798623501315 concurrent 397.5 345.0 688 273907134 76854 0 2 0 0
+LOAD 1798623502324 concurrent 357.6 366.5 699 273868503 770745 0 4 1683936 0
+LOAD 1798623503336 concurrent 356.4 363.2 634 268756724 867315 0 4 1683936 0
+LOAD 1798623504343 concurrent 393.6 346.2 693 291982317 943620 0 3 1683936 0
+ROUND 3 {'python': 3, 'admin': 3, 'analyst2': 3} 2.7436 {'python': 3.703, 'admin': 3.736, 'analyst2': 3.769, 'update': 2.744}
+LOAD 1798623505350 concurrent 271.0 346.6 729 245333427 105261 0 4 1543608 0
+LOAD 1798623506358 concurrent 374.7 347.0 663 300193855 732340 0 4 1683936 0
+LOAD 1798623507375 concurrent 340.5 349.2 633 295741886 1004069 0 4 1683936 0
+LOAD 1798623508385 concurrent 385.2 360.9 688 263287162 118208 0 3 1683936 0
+ROUND 4 {'python': 4, 'admin': 4, 'analyst2': 4} 2.9706 {'python': 3.704, 'admin': 3.752, 'analyst2': 3.766, 'update': 2.971}
+LOAD 1798623509394 concurrent 298.0 375.4 665 217093921 111630 0 4 1683936 0
+LOAD 1798623510403 concurrent 332.0 375.5 660 301669487 810281 0 4 1683936 0
+LOAD 1798623511412 concurrent 335.9 417.8 629 291233846 912588 0 4 1683936 0
+LOAD 1798623512420 concurrent 389.0 375.7 752 292131092 64145 0 3 1543608 0
+ROUND 5 {'python': 5, 'admin': 5, 'analyst2': 5} 2.8316 {'python': 3.726, 'admin': 3.78, 'analyst2': 3.701, 'update': 2.832}
+LOAD 1798623513432 concurrent 345.1 376.3 673 220985550 99818 0 4 1683936 0
+LOAD 1798623514440 concurrent 357.6 376.4 651 296763814 913604 0 4 1683936 0
+LOAD 1798623515449 concurrent 340.4 378.8 621 284818061 956623 0 4 1683936 0
+ROUND 6 {'python': 6, 'admin': 6, 'analyst2': 6} 2.8891 {'python': 3.759, 'admin': 3.795, 'analyst2': 3.75, 'update': 2.89}
+LOAD 1798623516457 concurrent 315.8 379.0 720 261929646 66061 0 4 0 0
+LOAD 1798623517465 concurrent 351.3 379.0 665 280045472 818089 0 4 1683936 0
+LOAD 1798623518473 concurrent 378.5 421.1 626 286322054 913334 0 4 1683936 0
+LOAD 1798623519481 concurrent 387.2 379.1 693 266636006 103558 0 3 1683936 0
+ROUND 7 {'python': 7, 'admin': 7, 'analyst2': 7} 2.6568 {'python': 3.743, 'admin': 3.796, 'analyst2': 3.789, 'update': 2.657}
+LOAD 1798623520494 concurrent 230.9 379.1 726 237245210 125033 0 4 1262952 0
+LOAD 1798623521506 concurrent 342.2 379.1 626 289855824 919173 0 4 1683936 0
+LOAD 1798623522513 concurrent 357.7 421.3 595 274550614 902720 0 4 1683936 0
+LOAD 1798623523523 concurrent 389.0 379.2 745 291799052 116942 0 3 1683936 0
+ROUND 8 {'python': 8, 'admin': 8, 'analyst2': 8} 2.7163 {'python': 3.767, 'admin': 3.791, 'analyst2': 3.804, 'update': 2.717}
+LOAD 1798623524530 concurrent 292.7 379.3 699 225072006 116988 0 4 1683936 0
+LOAD 1798623525537 concurrent 342.4 379.3 656 298641274 753878 0 4 1683936 0
+LOAD 1798623526544 concurrent 305.9 421.5 591 271866010 934381 0 4 1683936 0
+LOAD 1798623527555 concurrent 386.4 379.4 743 290517644 104747 0 3 1683936 0
+ROUND 9 {'python': 9, 'admin': 9, 'analyst2': 9} 2.6846 {'python': 3.775, 'admin': 3.806, 'analyst2': 3.819, 'update': 2.685}
+LOAD 1798623528564 concurrent 311.3 379.5 683 217933541 95471 0 4 1683936 0
+LOAD 1798623529571 concurrent 324.8 379.5 655 301010317 963309 0 4 1683936 0
+LOAD 1798623530584 concurrent 333.9 379.6 616 282879680 773215 0 4 1683936 0
+LOAD 1798623531596 concurrent 387.2 379.6 710 279617209 71974 0 3 982296 0
+ROUND 10 {'python': 10, 'admin': 10, 'analyst2': 10} 2.8954 {'python': 3.797, 'admin': 3.869, 'analyst2': 3.839, 'update': 2.896}
+LOAD 1798623532608 concurrent 314.2 379.8 656 201531923 112828 0 4 1683936 0
+LOAD 1798623533616 concurrent 337.8 379.8 651 297086756 889763 0 4 1683936 0
+LOAD 1798623534623 concurrent 357.6 379.8 657 301835754 778028 0 3 1683936 0
+ROUND 11 {'python': 11, 'admin': 11, 'analyst2': 11} 2.8191 {'python': 3.765, 'admin': 3.866, 'analyst2': 3.85, 'update': 2.82}
+LOAD 1798623535635 concurrent 316.7 379.8 648 237565638 70709 0 4 0 0
+LOAD 1798623536641 concurrent 323.5 422.0 675 270764479 887650 0 4 1683936 0
+LOAD 1798623537649 concurrent 336.6 380.0 641 269212134 757440 0 4 1683936 0
+LOAD 1798623538657 concurrent 380.7 380.0 669 281121086 889572 0 3 1683936 0
+ROUND 12 {'python': 12, 'admin': 12, 'analyst2': 12} 2.8232 {'python': 3.806, 'admin': 3.819, 'analyst2': 3.836, 'update': 2.824}
+LOAD 1798623539666 concurrent 263.2 380.1 725 224538283 109166 0 4 561312 0
+LOAD 1798623540673 concurrent 347.1 422.1 650 307343148 971995 0 4 1683936 0
+LOAD 1798623541680 concurrent 341.6 380.1 632 240116891 86077 0 4 1683936 0
+LOAD 1798623542688 concurrent 360.5 380.2 653 298527585 799893 0 3 1683936 0
+ROUND 13 {'python': 13, 'admin': 13, 'analyst2': 13} 3.0009 {'python': 3.792, 'admin': 3.841, 'analyst2': 3.902, 'update': 3.001}
+LOAD 1798623543696 concurrent 213.6 380.7 701 222835714 123401 0 4 1683936 0
+LOAD 1798623544703 concurrent 351.6 380.7 644 291525981 826298 0 4 1683936 0
+LOAD 1798623545710 concurrent 328.9 401.8 611 279622999 754278 0 4 1683936 0
+LOAD 1798623546719 concurrent 383.9 380.8 732 286691575 87693 0 3 1683936 0
+ROUND 14 {'python': 14, 'admin': 14, 'analyst2': 14} 2.5808 {'python': 3.768, 'admin': 3.81, 'analyst2': 3.829, 'update': 2.581}
+LOAD 1798623547732 concurrent 282.6 381.0 677 206340510 119195 0 4 1683936 0
+LOAD 1798623548745 concurrent 358.0 381.0 683 309424823 686572 0 4 1683936 0
+LOAD 1798623549756 concurrent 334.3 423.2 628 289792050 891003 0 4 1683936 0
+LOAD 1798623550763 concurrent 398.7 381.1 741 288890720 75966 0 3 1683936 0
+ROUND 15 {'python': 15, 'admin': 15, 'analyst2': 15} 2.8952 {'python': 3.793, 'admin': 3.77, 'analyst2': 3.827, 'update': 2.896}
+LOAD 1798623551771 concurrent 321.0 381.2 656 221117265 498255 0 4 1683936 0
+LOAD 1798623552781 concurrent 321.8 381.2 613 260418210 782311 0 4 1683936 0
+LOAD 1798623553790 concurrent 396.6 381.3 704 316274837 836680 0 3 1683936 0
+ROUND 16 {'python': 16, 'admin': 16, 'analyst2': 16} 2.5346 {'python': 3.767, 'admin': 3.807, 'analyst2': 3.749, 'update': 2.535}
+LOAD 1798623554798 concurrent 399.6 381.3 676 267721521 73953 0 2 0 0
+LOAD 1798623555806 concurrent 339.2 381.3 728 220308692 106953 0 4 1683936 0
+LOAD 1798623556820 concurrent 337.5 381.3 661 303288610 1002753 0 4 1683936 0
+LOAD 1798623557827 concurrent 358.2 381.3 645 293427438 843568 0 3 1683936 0
+ROUND 17 {'python': 17, 'admin': 17, 'analyst2': 17} 3.0022 {'python': 3.778, 'admin': 3.818, 'analyst2': 3.821, 'update': 3.003}
+LOAD 1798623558837 concurrent 242.3 381.5 774 239648078 115099 0 4 701640 0
+LOAD 1798623559852 concurrent 387.3 423.5 664 304771515 768180 0 4 1683936 0
+LOAD 1798623560866 concurrent 345.6 402.5 650 275617218 627978 0 4 1683936 0
+LOAD 1798623561874 concurrent 391.2 381.5 685 284072412 768843 0 3 1683936 0
+ROUND 18 {'python': 18, 'admin': 18, 'analyst2': 18} 3.0389 {'python': 3.692, 'admin': 3.757, 'analyst2': 3.79, 'update': 3.039}
+LOAD 1798623562884 concurrent 284.3 381.5 727 222098282 121223 0 4 1683936 0
+LOAD 1798623563892 concurrent 362.1 381.6 665 302480127 722289 0 4 1683936 0
+LOAD 1798623564904 concurrent 311.5 423.8 606 283028885 867358 0 4 1683936 0
+LOAD 1798623565913 concurrent 389.7 381.7 770 298404225 67173 0 3 1683936 0
+ROUND 19 {'python': 19, 'admin': 19, 'analyst2': 19} 2.7366 {'python': 3.717, 'admin': 3.763, 'analyst2': 3.737, 'update': 2.737}
+LOAD 1798623566920 concurrent 305.9 381.7 699 206035862 102931 0 4 1683936 0
+LOAD 1798623567934 concurrent 358.3 381.7 672 308733480 747981 0 4 1683936 0
+LOAD 1798623568945 concurrent 336.3 381.8 655 297912845 989588 0 4 1683936 0
+ROUND 20 {'python': 20, 'admin': 20, 'analyst2': 20} 2.905 {'python': 3.704, 'admin': 3.736, 'analyst2': 3.769, 'update': 2.906}
+LOAD 1798623569937 concurrent 393.0 381.8 671 266539503 65274 0 0 0 0
+RUN 20 441.8 {'python': [20, 3.762, 3.797], 'admin': [20, 3.793, 3.866], 'analyst2': [20, 3.789, 3.85], 'update': [20, 2.857, 3.003]} {'memory_limit': 402653184, 'memory_reserved': 0, 'memory_peak': 2865120, 'spill_limit': 107374182400, 'spill_used': 0, 'spill_peak': 0, 'spill_files': 0, 'target_partitions': 4, 'rss': None, 'rss_peak': None, 'max_concurrent_statements': None, 'statements_running': 0, 'statements_waiting': 0, 'statements_waiting_peak': 0, 'statements_admitted': 552, 'statements_waited_ms': 0}
+STORE metadata_failures=0 no_volume=0 heartbeat_timeouts=0 disconnects=0
