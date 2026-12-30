@@ -248,3 +248,36 @@ it("allows a write-only destination to retain deferred execution", async () => {
   await expect(captureSource(core, new Map(), "T", "INSERT INTO T SELECT ID FROM S",
     async sql => sql.includes("FROM T") ? denied : new Response(new Uint8Array(bytes)))).rejects.toBe(denied);
 });
+
+it.each([[1024, 1], [1025, 2]])("limits nearby guarded updates at ID %i", async (id, expected) => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const dispatch = transactions(db);
+    const session = { database: "D", schema: "S" } as SessionInfo;
+    const core = { call: ({ statements }: { statements: string[] }) => ({
+      table: "T", keys: [Number(/id=(\d+)/.exec(statements[0]!)![1])], sql: "MERGE"
+    }) } as unknown as CoreWasm;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const active: string[] = [];
+    const send = (key: string, sql: string) => dispatch(core, key, sql, session, key, async statement => {
+      if (statement !== "ROLLBACK") {
+        active.push(statement);
+        await pending;
+      }
+      return new Response();
+    });
+    const keys = ["1", String(id)];
+    for (const key of keys) {
+      await send(key, "BEGIN");
+      await send(key, `UPDATE t SET v=v+1 WHERE id=${key} AND units=2`);
+    }
+    const commits = keys.map(key => send(key, "COMMIT"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const beforeRelease = active.length;
+    release();
+    await Promise.all(commits);
+    expect(beforeRelease).toBe(expected);
+    expect(active).toEqual(keys.map(key => `UPDATE t SET v=v+1 WHERE id=${key} AND units=2`));
+  } finally { db.close(); }
+});
