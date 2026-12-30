@@ -107,3 +107,27 @@ def test_idle_consumer(tmp_path, monkeypatch):
     assert calls == [0.06, None, 0.1]
     assert len(c.calls) == 2
     q.close()
+
+
+def test_compact_keeps_pending_and_identity(tmp_path):
+    path = tmp_path / "queue"
+    c = Cursor()
+    q = queue(path, c)
+    big = ("雪" * 512,)
+    q.add("a", big)
+    q.add("b", (1,))
+    c.errors.append("OPERATION_OUTCOME_UNKNOWN")
+    q.add("c", big)
+    with pytest.raises(Error):
+        q.add("d", (2,))
+    assert q.compact() == 2
+    assert q.compact() == 0
+    q.close()
+    q = queue(path, c)
+    assert q.poll() == 2
+    assert c.calls[-1] == c.calls[-2]
+    assert q.add("a", big) == q.add("b", (1,)) == 0
+    for key in ("a", "b"):
+        with pytest.raises(ValueError):
+            q.add(key, (9,))
+    q.close()

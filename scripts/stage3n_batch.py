@@ -1,6 +1,7 @@
 """Interrupt a queued INSERT with its client, engine and Edge in flight."""
 
 import os
+import queue
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,49 @@ def benchmark(c, path, rows):
             print("DURABLE", size, commits, round(seconds, 4), flush=True)
         finally:
             q.close()
+
+
+def idle_and_compact(c, path):
+    c.execute("CREATE TABLE sparse_events(id BIGINT, payload VARCHAR)")
+    path = path.with_suffix(".sparse")
+    q = InsertQueue(path, c, "cd.s.sparse_events", scope="sparse", size=32, wait_ms=100)
+    try:
+
+        class Idle(queue.SimpleQueue):
+            def get(self, *, timeout):
+                if timeout is None and self.empty():
+                    return None
+                return super().get(timeout=timeout)
+
+        inbox = Idle()
+        inbox.put(("0", (0, "first")))
+        start = time.perf_counter()
+        assert q.consume(inbox) == 1
+        elapsed = time.perf_counter() - start
+        assert elapsed >= 0.099
+        assert c.execute("SELECT id,payload FROM sparse_events").fetchall() == [
+            (0, "first")
+        ]
+        print("IDLE ACK", round(elapsed, 4), flush=True)
+        rows = [(i, "x" * 1024) for i in range(1, 1025)]
+        for row in rows:
+            q.add(str(row[0]), row)
+        q.flush()
+        before = path.stat().st_size
+        assert q.compact() == 1025
+        after = path.stat().st_size
+        assert after < before
+        for row in rows:
+            assert q.add(str(row[0]), row) == 0
+        assert (
+            c.execute(
+                "SELECT id,payload FROM sparse_events WHERE id>0 ORDER BY id"
+            ).fetchall()
+            == rows
+        )
+        print("COMPACT BYTES", before, after, flush=True)
+    finally:
+        q.close()
 
 
 def run(port, phase, path):
@@ -87,6 +131,7 @@ def run(port, phase, path):
                     == events
                 )
             benchmark(c, path, events[:64])
+            idle_and_compact(c, path)
             print("QUEUE MATCH", len(events), flush=True)
         finally:
             q.close()

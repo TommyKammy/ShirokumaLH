@@ -1,5 +1,6 @@
 """Local single-consumer outbox for bounded, independently committed INSERTs."""
 
+import hashlib
 import queue
 import re
 import sqlite3
@@ -81,9 +82,12 @@ class InsertQueue:
                 "INSERT INTO events(k,body,created) VALUES(?,?,?) ON CONFLICT(k) DO NOTHING",
                 (key, body, time.time_ns() // 1000000),
             )
-            if d.execute("SELECT body FROM events WHERE k=?", (key,)).fetchone() != (
-                body,
-            ):
+            stored, done = d.execute(
+                "SELECT body,done FROM events WHERE k=?", (key,)
+            ).fetchone()
+            if done and isinstance(stored, bytes):
+                body = hashlib.sha256(body.encode()).digest()
+            if stored != body:
                 raise ValueError("Event key reused with different values")
         return self.poll()
 
@@ -163,3 +167,19 @@ class InsertQueue:
             if item is None:
                 return total + self.flush()
             total += self.add(*item)
+
+    def compact(self):
+        """Compact confirmed rows only. Retain key and payload equality checks."""
+
+        def shrink(body):
+            raw = body.encode()
+            return hashlib.sha256(raw).digest() if len(raw) > 32 else body
+
+        self.db.create_function("shrink_ack", 1, shrink)
+        with self.db as d:
+            count = d.execute(
+                "UPDATE events SET body=shrink_ack(body),created=NULL,op=NULL "
+                "WHERE done=1 AND op IS NOT NULL"
+            ).rowcount
+        self.db.execute("VACUUM")
+        return count
