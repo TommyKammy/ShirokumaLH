@@ -83,6 +83,7 @@ def run(port, phase, path):
                 "CREATE SCHEMA cd.s",
                 "USE SCHEMA cd.s",
                 "CREATE TABLE items(id BIGINT,amount BIGINT)",
+                "CREATE TABLE competing(id BIGINT,amount BIGINT)",
                 "CREATE TABLE monthly(id BIGINT,amount BIGINT)",
                 "INSERT INTO monthly VALUES(1,10)",
                 "CREATE STREAM changes ON TABLE items",
@@ -138,7 +139,20 @@ def run(port, phase, path):
                 # Catalog commit and durable Stream acknowledgement are distinct.
                 pending = r.execute("SELECT COUNT(*) FROM changes").fetchone()[0]
                 print("PRE-REPLAY PENDING", pending, flush=True)
-                assert pending == 1 if before else pending in (0, 1)
+                assert pending == 1, "expected a visible reserved interval"
+                check(10 if before else 12, pending)
+                for stmt in (
+                    "INSERT INTO competing SELECT id,amount FROM changes",
+                    SQL.replace("monthly", "competing"),
+                ):
+                    try:
+                        r.execute(stmt, operation_id=operation())
+                    except lh.Error as exc:
+                        print("COMPETING", stmt.split()[0], exc.code, flush=True)
+                        assert exc.code == "COMMIT_CONFLICT", exc
+                    else:
+                        raise AssertionError("concurrent consumption succeeded")
+                assert r.execute("SELECT COUNT(*) FROM competing").fetchone() == (0,)
                 check(10 if before else 12, pending)
             merge(port, project, op)
             check(12, 0)
@@ -147,6 +161,16 @@ def run(port, phase, path):
             check(12, 1)
             merge(port, project, operation())
             check(15, 0)
+            if os.getenv("LH_N4_JOB"):
+                r.execute("INSERT INTO items VALUES(2,7)")
+                r.execute(
+                    "INSERT INTO competing SELECT id,amount FROM changes",
+                    operation_id=operation(),
+                )
+                assert r.execute("SELECT id,amount FROM competing").fetchall() == [
+                    (2, 7)
+                ]
+                check(15, 0)
             compare_batches(r)
             print("OK stream MERGE recovery", "before" if before else "after")
 
