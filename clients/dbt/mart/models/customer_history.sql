@@ -1,13 +1,13 @@
 {{ config(enabled=var('events',false), materialized='changed') }}
 {% set incremental = not var('initial', false) %}
 with ranked as (
-  select customer_id, valid_from, segment,
-    row_number() over(partition by customer_id,valid_from order by seq desc) as version_no
-  from {{ source('raw','customer_changes').identifier }}
-  where seq <= {{ var('high') | int }}
+  select src.customer_id, src.valid_from, src.segment,
+    row_number() over(partition by src.customer_id,src.valid_from order by src.seq desc) as version_no
+  from {{ source('raw','customer_changes').identifier }} src
+  where src.seq <= {{ var('high') | int }}
   {% if incremental %}
-  and customer_id in (select customer_id from {{ source('raw','customer_changes').identifier }}
-      where seq > {{ var('low') | int }} and seq <= {{ var('high') | int }})
+  and src.customer_id in (select changed.customer_id from {{ source('raw','customer_changes').identifier }} changed
+      where changed.seq > {{ var('low') | int }} and changed.seq <= {{ var('high') | int }})
   {% endif %}
 ), ordered as (
   select customer_id, valid_from, segment,

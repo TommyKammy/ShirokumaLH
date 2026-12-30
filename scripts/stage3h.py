@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
@@ -80,12 +81,24 @@ def run(port, token, cur, db, wh, local_api, directory):
     invoke("initial", "run", 0, 1)
     verify(old)
     history()
+    # Base facts stay immutable. Consume appended event files once into a
+    # durable buffer; retries never need to rewind the Iceberg stream.
+    cur.execute("CREATE TABLE base_months AS SELECT * FROM monthly")
+    cur.execute("CREATE TABLE event_files AS SELECT * FROM sale_events")
+    cur.execute("CREATE STREAM event_delta ON TABLE sale_events")
     cur.execute("""INSERT INTO sale_events VALUES
         (11,1,2,DATE '2025-12-01','Home','RETURN',0.10),
         (12,1,2,DATE '2024-02-01','Food','CANCEL',0.02),
-        (13,2,2,DATE '2024-01-01','Books','SALE',3.45),
-        (11,1,3,DATE '2025-12-01','Home','RETURN',0.10)""")
+        (13,2,2,DATE '2024-01-01','Books','SALE',3.45)""")
     invoke("preflight", "test", 0, 3)
+    def drain(expected):
+        start = time.perf_counter()
+        cur.execute("""INSERT INTO event_files SELECT event_id,customer_id,seq,sold_month,
+            category,kind,amount FROM event_delta""")
+        timings[f"drain_{expected}"] = round(time.perf_counter()-start,3)
+        assert cur.execute("SELECT COUNT(*) FROM event_delta").fetchone() == (0,)
+        assert cur.execute("SELECT COUNT(*) FROM event_files").fetchone() == (expected,)
+    drain(3)
     from stage3f_mart import read_token, saved_chart
     from stage3f_readers import readers
 
@@ -112,14 +125,20 @@ def run(port, token, cur, db, wh, local_api, directory):
             barrier=dest,
         ) as observed,
     ):
-        invoke("delta", "run", 1, 2)
+        invoke("delta", "run", 1, 2, files=True)
         observed()
     history("silver")
     incremental = verify(new)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (3,)
-    invoke("retry", "run", 1, 2)
+    invoke("retry", "run", 1, 2, files=True)
+    assert cur.execute("SELECT COUNT(*) FROM event_delta").fetchone() == (0,)
     verify(new)
-    invoke("duplicate", "run", 2, 3)
+    invoke("uncached_retry", "run", 1, 2)
+    verify(new)
+    cur.execute("INSERT INTO sale_events VALUES (11,1,3,DATE '2025-12-01','Home','RETURN',0.10)")
+    invoke("preflight_retry","test",0,3)
+    drain(4)
+    invoke("duplicate", "run", 2, 3, files=True)
     assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (0,)
     verify(new)
     scd = history("plus")
