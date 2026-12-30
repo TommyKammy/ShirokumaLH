@@ -15,15 +15,16 @@ import stage3f_fault as fault
 class FaultTest(unittest.TestCase):
     def test_scope(self):
         for before in (True, False):
-            for atomic in (True, False):
+            for mode in ("atomic", "compact", "dbt"):
+                atomic = mode == "atomic"
                 with (
-                    self.subTest(before=before, atomic=atomic),
+                    self.subTest(before=before, mode=mode),
                     tempfile.TemporaryDirectory() as work,
                 ):
                     arm = Path(work) / "arm"
                     arm.write_text("before" if before else "after")
                     arm.with_suffix(".release").touch()
-                    if not atomic:
+                    if mode == "compact":
                         arm.with_suffix(".table").write_text("t_orders")
                     calls = []
 
@@ -37,7 +38,7 @@ class FaultTest(unittest.TestCase):
                             self.send_response(200)
                             self.end_headers()
 
-                    env = {}
+                    env = {"LH_N3_DBT": "1"} if mode == "dbt" else {}
                     if before:
                         env["LH_BEFORE"] = "1"
                     if atomic:
@@ -67,7 +68,9 @@ class FaultTest(unittest.TestCase):
                                 c.close()
 
                         try:
-                            send("/tables/t_other")
+                            send("/tables/audit")
+                            if mode != "dbt":
+                                send("/tables/t_other")
                             target = (
                                 "/transactions/commit" if atomic else "/tables/t_orders"
                             )

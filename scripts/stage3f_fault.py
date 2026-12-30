@@ -46,6 +46,9 @@ class Proxy(BaseHTTPRequestHandler):
                 and b"add-snapshot" in data
             )
             # Audit flushes also add snapshots during long preparations.
+            # The only user-table write while dbt is armed is the model MERGE.
+            if snapshot and os.getenv("LH_N3_DBT"):
+                snapshot = "/tables/t_" in self.path
             target = arm.with_suffix(".table")
             if snapshot and target.exists():
                 snapshot = self.path.split("?", 1)[0].endswith(
