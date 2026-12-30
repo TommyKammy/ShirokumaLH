@@ -56,6 +56,19 @@ def run(port):
         c.execute(ddl)
         rows = c.execute("SHOW DYNAMIC TABLES").fetchall()
         assert len(rows) == 1 and rows[0][0] == "LH_DT_TOTALS", rows
+        c.execute(
+            ddl.replace("GD.S.TOTALS", "GD.S.ROLLUP")
+            .replace("GD.S.ORDERS", "GD.S.TOTALS")
+            .replace("SUM(cents)", "SUM(net)")
+        )
+        import json
+
+        edges = {
+            r[-2]: json.loads(r[-1])
+            for r in c.execute("SHOW DYNAMIC TABLES").fetchall()
+        }
+        assert edges["GD.S.TOTALS"]["NET"][0] == "GD.S.TOTALS.NET"
+        assert edges["GD.S.ORDERS"]["NET"][0] == "GD.S.ORDERS.CENTS"
         c.execute("INSERT INTO orders VALUES(1,2)")
     with lh.connect(origin, token=admin_token(port)) as conn:
         c = conn.cursor()
@@ -63,10 +76,12 @@ def run(port):
         c.execute("USE SCHEMA gd.s")
         q = "SELECT * FROM totals ORDER BY id NULLS LAST"
         wait(c, q, [(1, 2, 9), (2, 1, 11)])
+        wait(c, q.replace("totals", "rollup"), [(1, 1, 9), (2, 1, 11)])
         c.execute("DELETE FROM orders WHERE id=2")
         c.execute("UPDATE orders SET id=NULL WHERE cents=2")
         c.execute("ALTER DYNAMIC TABLE GD.S.TOTALS REFRESH")
         wait(c, q, [(1, 1, 7), (None, 1, 2)])
+        wait(c, q.replace("totals", "rollup"), [(1, 1, 7), (None, 1, 2)])
         wait(c, "SELECT COUNT(*) FROM totals_lh_changes", [(0,)])
         print("OK SQL dynamic", c.execute("SHOW DYNAMIC TABLES").fetchall())
 

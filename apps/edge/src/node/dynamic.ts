@@ -46,6 +46,8 @@ const listing = "SHOW TASKS IN ACCOUNT STARTS WITH 'LH_DT_'";
 // original task ID, including after a task is dropped and its name reused.
 export async function executeDynamic(db: import("node:sqlite").DatabaseSync, plan: string[], run: Execute, child: Execute) {
   db.exec("CREATE TABLE IF NOT EXISTS dynamic_tasks(name TEXT PRIMARY KEY, task_id TEXT NOT NULL)");
+  db.exec("CREATE TABLE IF NOT EXISTS dynamic_inputs(task_id TEXT PRIMARY KEY, source TEXT NOT NULL, lineage TEXT NOT NULL)");
+  const inputs = db.prepare("SELECT source,lineage FROM dynamic_inputs WHERE task_id=?");
   const lookup = db.prepare("SELECT task_id FROM dynamic_tasks WHERE name=?");
   const name = (row: unknown[]) => [row[1],row[2],row[0]].join(".");
   const registered = (row: unknown[]) => typeof row[12] === "string" && lookup.get(name(row))?.task_id === row[12];
@@ -57,9 +59,17 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
   if (plan[0] === listing) {
     const response = await run(listing);
     if (!response.ok) return response;
-    const body = await response.json() as {rows: unknown[][]};
+    const body = await response.json() as {rows: unknown[][];columns?: {name:string;type:string}[]};
     body.rows = body.rows.filter(registered);
-    return Response.json(body, {headers: response.headers});
+    if (body.columns?.length) {
+      for (const column of ["SOURCE_TABLE","COLUMN_LINEAGE"])
+        body.columns.push({...body.columns[0]!,name:column});
+      for (const row of body.rows) {
+        const input = inputs.get(String(row[12]));
+        row.push(input?.source ?? null,input?.lineage ?? null);
+      }
+    }
+    return Response.json(body);
   }
   if (plan.length === 1) {
     const target = plan[0]!.slice("EXECUTE TASK ".length);
@@ -67,6 +77,23 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
       throw edgeError("OBJECT_NOT_FOUND", "Dynamic table not found.");
     return run(plan[0]!);
   }
+  // Only the canonical grouped plan is accepted. Record direct edges, so
+  // traversal needs no information about ancestors the caller cannot see.
+  const source = plan[0]!.split(" ").at(-1)!;
+  const parent = task(source);
+  const parentId = lookup.get(parent)?.task_id;
+  if (parentId) {
+    if (!(await tasks()).rows.some(r => name(r)===parent && registered(r)))
+      throw edgeError("OBJECT_NOT_FOUND","Dynamic source task was removed or replaced.");
+    plan = [...plan];
+    plan[2] = plan[2]!.replace(/SCHEDULE = '[^']+'/, "AFTER "+parent);
+  }
+  const [,key,amount] = /SELECT (\w+), COUNT\(\*\) AS lines, SUM\((\w+)\)/.exec(plan[1]!)!;
+  const lineage = JSON.stringify({
+    [key!]: [source+"."+key],
+    LINES: [source+".*",source+"."+key],
+    NET: [...new Set([source+"."+amount,source+"."+key])],
+  });
   const created: string[] = [];
   const rollback = async () => {
     for (const sql of created.reverse()) {
@@ -84,6 +111,7 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
     const target = plan[3]!.split(" ")[2]!;
     const row = (await tasks()).rows.find(r => name(r) === target);
     if (typeof row?.[12] !== "string") throw edgeError("OBJECT_NOT_FOUND","Missing refresh task.");
+    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?)").run(row[12],source,lineage);
     db.prepare("INSERT OR REPLACE INTO dynamic_tasks VALUES(?,?)").run(target,row[12]);
     const result = await run(plan[3]!);
     if (!result.ok) await rollback();

@@ -7,8 +7,8 @@ from pathlib import Path
 from threading import Event
 
 import shirokumalh as lh
-from stage3l_quality import adjustments
 from stage3f_restart import admin_token
+from stage3l_quality import adjustments
 
 TABLES = ("sales", "refunds", "inventory", "progress")
 READ = """SELECT s.val,r.val,i.val,p.val FROM sales s JOIN refunds r ON s.id=r.id
@@ -63,7 +63,9 @@ def run(port, phase, path):
             return row[-1]
 
         if phase == "start":
-            a.execute("CREATE TABLE adjustments(id BIGINT, paid BIGINT, refund BIGINT, units BIGINT)")
+            a.execute(
+                "CREATE TABLE adjustments(id BIGINT, paid BIGINT, refund BIGINT, units BIGINT)"
+            )
             a.execute("CREATE STREAM events ON TABLE adjustments")
             a.execute("INSERT INTO adjustments VALUES(1,100,101,1)")
             try:
