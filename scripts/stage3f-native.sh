@@ -195,7 +195,7 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3j-scan ]]; then
+if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
   export SHIROKUMA_TRACE_REWRITES=1
   export SHIROKUMA_SPILL_DIR="$work/spill"
   [[ -n "$project" ]] || exit 2
@@ -219,7 +219,7 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
-if [[ "${1:-}" == --3j-scan ]]; then
+if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
   if [[ "${LH_STREAM_CHECK:-}" == 1 ]]; then
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
@@ -236,7 +236,9 @@ if [[ "${1:-}" == --3j-scan ]]; then
       /unregister disconnected volume server/ {disconnects++}
       END {print "STORE metadata_failures=" failed+0, "no_volume=" unavailable+0, "heartbeat_timeouts=" heartbeat+0, "disconnects=" disconnects+0}' "$work/store.log"
   }
-  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work" "$engine" || {
+  runner=scripts/stage3j_scan.py
+  if [[ "$1" == --3j-load ]]; then runner=scripts/stage3j_load.py; fi
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B "$runner" "$edge" "$engine_pid" "$work" "$engine" || {
     store_diagnostics
     tail -10 "$work/engine.log" >&2
     tail -10 "$work/edge.log" >&2
