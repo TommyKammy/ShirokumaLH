@@ -2342,6 +2342,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         config = config.with_target_partitions(n);
     }
     let opts = config.options_mut();
+    opts.execution.spill_compression = crate::runtime::spill_compression();
     opts.sql_parser.dialect = datafusion::config::Dialect::Snowflake;
     // 識別子の正規化（引用符なしは大文字。仕様書 §3.4）は計画11の crates/sql で入れる。ここでは書いたまま扱う。
     opts.sql_parser.enable_ident_normalization = false;
