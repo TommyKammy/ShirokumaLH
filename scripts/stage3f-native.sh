@@ -207,7 +207,11 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
+if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile ]]; then
+  if [[ "$1" == --3m-profile ]]; then
+    export LH_DELTA_COST=1 LH_METER=1
+    unset SHIROKUMA_DECODED_CACHE_MIB
+  fi
   export SHIROKUMA_TRACE_REWRITES=1
   export SHIROKUMA_SPILL_DIR="$work/spill"
   [[ -n "$project" ]] || exit 2
@@ -310,6 +314,10 @@ fi
 if [[ "${1:-}" == --3k-json ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3k_mart.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --3m-profile ]]; then
+  PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
   exit 0
 fi
 if [[ "${1:-}" == --3m-marts ]]; then
