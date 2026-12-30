@@ -218,8 +218,8 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
-  if [[ "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
+if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
+  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
     export LH_DELTA_COST=1 LH_METER=1
     unset SHIROKUMA_DECODED_CACHE_MIB
   fi
@@ -290,11 +290,13 @@ if [[ "${1:-}" == --3i-gc ]]; then
   }
   exit 0
 fi
-if [[ "${1:-}" == --3n-tlc ]]; then
+if [[ "${1:-}" == --3n-tlc || "${1:-}" == --3n-changes ]]; then
   [[ -n "$project" ]] || exit 2
   source deploy/native/env.sh
   export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
-  PYTHONPATH=clients/python "${LH_EXTERNAL_PYTHON:?}" -B scripts/stage3n_tlc.py "$edge" "$engine_pid" "$work"
+  script=scripts/stage3n_tlc.py
+  if [[ "$1" == --3n-changes ]]; then script=scripts/stage3n_changes.py; fi
+  PYTHONPATH=clients/python "${LH_EXTERNAL_PYTHON:?}" -B "$script" "$edge" "$engine_pid" "$work"
   exit 0
 fi
 if [[ "${1:-}" == --3i-external ]]; then
