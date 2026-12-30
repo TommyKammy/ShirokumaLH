@@ -233,7 +233,9 @@ impl Tables {
 /// The same table can be read at a past point by SQL and at the current
 /// snapshot by a policy. Neither selector is allowed to affect the other.
 pub(crate) async fn capture(engine: &Engine, scope: &StatementScope) -> Result<Option<Tables>> {
-    if !scope.bindings.iter().any(|b| b.history.is_some()) {
+    // A refresh may join changed keys back to the live source. Both reads
+    // must use the same end snapshot even if another writer commits.
+    if scope.streams.is_empty() && !scope.bindings.iter().any(|b| b.history.is_some()) {
         return Ok(None);
     }
     fn collect(b: &Binding, keys: &mut BTreeSet<Key>, mapping: bool) -> Result<()> {
@@ -266,6 +268,9 @@ pub(crate) async fn capture(engine: &Engine, scope: &StatementScope) -> Result<O
     let mut keys = BTreeSet::new();
     for b in &scope.bindings {
         collect(b, &mut keys, false)?;
+    }
+    for stream in &scope.streams {
+        collect(&stream.source, &mut keys, false)?;
     }
     for v in &scope.views {
         view(v, &mut keys)?;

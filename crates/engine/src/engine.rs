@@ -3589,11 +3589,11 @@ fn run_statement<'a>(
             && is_write
             && !matches!(
                 &stmt,
-                DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Insert(_))
+                DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Insert(_) | Statement::Merge(_))
             )
         {
             return Err(EngineError::unsupported(
-                "Streams can only be consumed by INSERT INTO ... SELECT.",
+                "Streams can only be consumed by INSERT INTO ... SELECT or MERGE.",
             ));
         }
         let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));

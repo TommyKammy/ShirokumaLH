@@ -499,32 +499,37 @@ async fn stream_consumption_commits_interval_evidence_even_for_zero_rows() {
         streams: vec![zero_stream],
         ..Default::default()
     };
-    let zero_op = OperationId(fresh_id());
-    let Prepared::Write(zero) = f
-        .engine
-        .prepare_scoped(
-            "INSERT INTO DB.S.DST SELECT ID, V, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM DB.S.SZ",
-            &zero_scope,
-            Some(Evidence {
-                operation: zero_op,
-                child: 0,
-            }),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected write");
-    };
-    assert_eq!(zero.rows, Some(0));
-    let body = zero.body.as_ref().expect("zero-row stream commit body");
-    let summary = &body.updates[0]["snapshot"]["summary"];
-    assert_eq!(
-        summary[format!("shirokuma.stream.{zero_stream_id}.operation")],
-        format!("{:032x}", zero_op.0)
-    );
-    assert_eq!(summary["added-records"], "0");
-    let committed = f.engine.commit_prepared(&zero, None).await.unwrap();
-    assert!(committed.committed_snapshot.is_some());
+    for sql in [
+        "INSERT INTO DB.S.DST SELECT ID, V, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM DB.S.SZ",
+        "MERGE INTO DB.S.DST t USING (SELECT ID FROM DB.S.SZ) s ON t.ID=s.ID WHEN MATCHED THEN DELETE",
+    ] {
+        let zero_op = OperationId(fresh_id());
+        let Prepared::Write(zero) = f
+            .engine
+            .prepare_scoped(
+                sql,
+                &zero_scope,
+                Some(Evidence {
+                    operation: zero_op,
+                    child: 0,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected write");
+        };
+        assert_eq!(zero.rows, Some(0));
+        let body = zero.body.as_ref().expect("zero-row stream commit body");
+        let summary = &body.updates[0]["snapshot"]["summary"];
+        assert_eq!(
+            summary[format!("shirokuma.stream.{zero_stream_id}.operation")],
+            format!("{:032x}", zero_op.0)
+        );
+        assert_eq!(summary["added-records"], "0");
+        let committed = f.engine.commit_prepared(&zero, None).await.unwrap();
+        assert!(committed.committed_snapshot.is_some());
+    }
 }
 
 #[tokio::test]

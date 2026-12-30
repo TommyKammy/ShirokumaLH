@@ -413,7 +413,10 @@ pub(super) fn prepare<'a>(
             }
         }
         let total = counts.iter().sum();
-        let mut change = SnapshotChange::default();
+        let mut change = SnapshotChange {
+            streams: resolved.streams.clone(),
+            ..Default::default()
+        };
         let physical = Arc::new(crate::vector_storage::arrow_schema_with_vectors(
             table.metadata().current_schema().as_ref(),
             target.pinned.vectors(),
@@ -520,7 +523,8 @@ pub(super) fn prepare<'a>(
                 .added_data
                 .extend(dml::write_data_files(table, inserted, &evidence).await?);
         }
-        let built = if total == 0 {
+        // Empty changes also need durable evidence for offset recovery.
+        let built = if total == 0 && change.streams.is_empty() {
             None
         } else {
             Some(
