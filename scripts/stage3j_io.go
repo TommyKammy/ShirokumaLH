@@ -49,16 +49,21 @@ func main() {
 		defer boundary.RUnlock()
 		c := &counter{ResponseWriter: w}
 		t := time.Now()
-		p.ServeHTTP(c, r)
+		complete := false
 		if r.Method == "GET" {
-			kind := "metadata"
-			if strings.HasSuffix(r.URL.Path, ".parquet") {
-				kind = "data"
-			}
-
-			fmt.Println(kind, c.n, time.Since(t).Microseconds())
-
+			defer func() {
+				kind := "metadata"
+				if strings.HasSuffix(r.URL.Path, ".parquet") {
+					kind = "data"
+				}
+				if !complete {
+					kind += "_aborted"
+				}
+				fmt.Println(kind, c.n, time.Since(t).Microseconds())
+			}()
 		}
+		p.ServeHTTP(c, r)
+		complete = true
 	})); e != nil {
 		panic(e)
 	}

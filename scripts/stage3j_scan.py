@@ -99,8 +99,9 @@ def run(port, pid, work):
                     stop.set()
                     t.join()
                 assert len(rows) == 120 and set(rows) == expected and rss
-                io = {}
+                io = None
                 if offset is not None:
+                    io = {}
                     boundary()
                     with log.open() as f:
                         f.seek(offset)
@@ -126,6 +127,14 @@ def run(port, pid, work):
                     flush=True,
                 )
             print("MEDIAN", phase, statistics.median(elapsed[1:]), flush=True)
+            # A smaller encoded ID column must not enlarge the allocation
+            # batch of a downstream text expression past its 16 MiB budget.
+            limit = min(n, 90000)
+            result = c.execute(
+                f"SELECT SUM(LENGTH(SPACE(1100 + id % 2))) FROM mart_sales WHERE id < {limit}"
+            ).fetchone()
+            assert result == (1100 * limit + limit // 2,), result
+            print("OK text", phase, flush=True)
 
 
 if __name__ == "__main__":
