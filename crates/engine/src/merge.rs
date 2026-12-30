@@ -305,14 +305,19 @@ pub(super) fn prepare<'a>(
             quote_ident(&alias),
             m.on
         );
+        let timer = std::time::Instant::now();
         let df = ctx.sql(&sql).await?;
+        // Numeric analysis widens SUM(BIGINT) to DECIMAL(38,0). Bind
+        // assignment expressions against that schema, not the parser's
+        // provisional Int64. Keep the original plan for file pruning.
+        let analyzed = DataFrame::new(ctx.state(), df.clone().into_optimized_plan()?);
         let mut arms = m
             .clauses
             .iter()
             .map(|c| {
                 arm(
                     &ctx,
-                    &df,
+                    &analyzed,
                     &base,
                     &alias,
                     &c.action,
@@ -344,6 +349,9 @@ pub(super) fn prepare<'a>(
         } else {
             df.collect().await?
         };
+        if !resolved.streams.is_empty() && std::env::var_os("LH_DELTA_COST").is_some() {
+            eprintln!("merge_join us={}", timer.elapsed().as_micros());
+        }
         for batch in batches {
             let actions = batch
                 .column(batch.num_columns() - 1)

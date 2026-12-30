@@ -69,7 +69,7 @@ def task(c):
     c.execute(
         body.replace(
             "id,amount FROM delta WHERE id=1",
-            "id,CAST(SUM(amount) AS BIGINT) AS amount FROM delta GROUP BY id",
+            "id,SUM(amount) AS amount FROM delta GROUP BY id",
         )
     )
     assert c.execute("SELECT * FROM dst").fetchall() == [(1, 16)]
@@ -109,6 +109,9 @@ def run(port, work):
         ]:
             c.execute(sql)
 
+        if os.getenv("LH_SUM_ONLY"):
+            task(c)
+            return
         expected = {}
 
         def build(dest, delta):
