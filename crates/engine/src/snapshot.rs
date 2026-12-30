@@ -676,6 +676,15 @@ pub async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
     Ok(out)
 }
 
+// FNV-1a detects accidental summary corruption. Like single-file hints,
+// these ranges require a trusted managed writer.
+pub(crate) fn range_checksum(json: &str) -> String {
+    let hash = json.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
 #[cfg(test)]
 mod sequence_tests {
     use super::*;
@@ -691,13 +700,4 @@ mod sequence_tests {
             assert!(may_contain_sequence(min, max, None));
         }
     }
-}
-
-// FNV-1a detects accidental summary corruption. Like single-file hints,
-// these ranges require a trusted managed writer.
-pub(crate) fn range_checksum(json: &str) -> String {
-    let hash = json.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    format!("{hash:016x}")
 }
