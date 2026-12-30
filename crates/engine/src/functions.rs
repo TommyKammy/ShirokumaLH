@@ -938,6 +938,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         | "BOOLOR_AGG"
         | "COUNT_IF"
         | "TRY_TO_NUMBER"
+        | "TRY_TO_NUMERIC"
         | "TRY_TO_DECIMAL"
         | "LAST_DAY"
         | "SPLIT"

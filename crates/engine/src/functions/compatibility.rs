@@ -144,7 +144,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         ("DAYNAME" | "MONTHNAME" | "ZEROIFNULL" | "NULLIFZERO", [_]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?;
         }
-        ("TRY_TO_NUMBER" | "TRY_TO_DECIMAL", [_, rest @ ..]) if rest.len() <= 3 => {
+        ("TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "TRY_TO_NUMERIC", [_, rest @ ..])
+            if rest.len() <= 3 =>
+        {
             // The four-argument form always includes a format model.
             if rest.len() == 3
                 || matches!(rest.first(), Some(Expr::Value(v)) if v.clone().into_string().is_some())
