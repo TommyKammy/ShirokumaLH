@@ -235,6 +235,7 @@ def run(port, work):
     with lh.connect(f"http://localhost:{port}", token=token) as conn:
         c = conn.cursor()
         live = bool(os.getenv("LH_3L_LIVE"))
+        sku_rule = "" if os.getenv("LH_NULL_SKU") else " NOT NULL"
         extra = ",category VARCHAR" if live else ""
         group = ",CAST(i%10 AS VARCHAR) AS category" if live else ""
         for sql in [
@@ -244,7 +245,7 @@ def run(port, work):
             "CREATE SCHEMA GD.S",
             "USE SCHEMA GD.S",
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
-            f"CREATE TABLE raw_orders(id BIGINT NOT NULL, period BIGINT, sku BIGINT NOT NULL, cents BIGINT{extra})",
+            f"CREATE TABLE raw_orders(id BIGINT NOT NULL, period BIGINT, sku BIGINT{sku_rule}, cents BIGINT{extra})",
         ]:
             c.execute(sql)
 
@@ -355,6 +356,17 @@ def run(port, work):
                 )
                 print("DIFF", count, time.monotonic() - start, flush=True)
                 verify(f"full_{count}", 2 * count)
+        if os.getenv("LH_NULL_SKU"):
+            # A separate fixture keeps the standard benchmark unchanged.
+            c.execute("INSERT INTO raw_orders VALUES(-1,NULL,NULL,7)")
+            expected[None, None] = (1, 7)
+            verify("null_insert", 1)
+            c.execute("UPDATE raw_orders SET cents=9 WHERE id=-1")
+            expected[None, None] = (1, 9)
+            verify("null_update", 2)
+            c.execute("DELETE FROM raw_orders WHERE id=-1")
+            del expected[None, None]
+            verify("null_delete", 1)
         if os.getenv("LH_AUTO"):
             (work / "oracle.json").write_text(
                 json.dumps(c.execute(monthly.RAW).fetchall(), default=str)
