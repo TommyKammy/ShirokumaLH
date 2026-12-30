@@ -1,0 +1,6 @@
+name: quick_mart
+version: '1.0'
+profile: lh_sales
+models:
+  quick_mart:
+    +materialized: quick_merge
