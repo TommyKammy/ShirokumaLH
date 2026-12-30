@@ -1,0 +1,133 @@
+"""Local single-consumer outbox for bounded, independently committed INSERTs."""
+
+import re
+import sqlite3
+import time
+
+from .errors import Error
+from .params import bind_parameters
+from .recovery import _operation
+
+
+class InsertQueue:
+    """Use a private file per source and a dedicated autocommit cursor.
+
+    Event keys must be stable across retries. Call poll on a timer when idle,
+    flush at end of input. Acknowledged keys remain in the local file.
+    """
+
+    def __init__(self, path, cursor, table, *, scope, size=32, wait_ms=100):
+        if not scope or not str(path) or str(path) == ":memory:":
+            raise ValueError("Expected persistent path and source scope")
+        if not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2}", table
+        ):
+            raise ValueError("Expected database.schema.table")
+        if (
+            type(size) is not int
+            or not 1 <= size <= 1000
+            or type(wait_ms) is not int
+            or wait_ms < 0
+        ):
+            raise ValueError("Invalid batch bounds")
+        self.cursor = cursor
+        self.size = size
+        self.wait = wait_ms
+        self.db = sqlite3.connect(path)
+        self.prefix = f"INSERT INTO {table} VALUES "
+        try:
+            with self.db as d:
+                d.execute("BEGIN IMMEDIATE")
+                d.execute(
+                    "CREATE TABLE IF NOT EXISTS destination(origin TEXT, scope TEXT, target TEXT)"
+                )
+                d.execute(
+                    "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,k TEXT UNIQUE, body TEXT, created INTEGER, op TEXT, done INTEGER DEFAULT 0)"
+                )
+                d.execute("CREATE INDEX IF NOT EXISTS waiting ON events(done,seq)")
+                identity = (cursor.connection.origin, scope, table)
+                old = d.execute("SELECT * FROM destination").fetchall()
+                if not old:
+                    d.execute("INSERT INTO destination VALUES(?,?,?)", identity)
+                elif old != [identity]:
+                    raise ValueError("Different destination or scope")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.db.close()
+
+    def add(self, key, row):
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(row, (list, tuple))
+            or not row
+        ):
+            raise ValueError("Expected event key and nonempty row")
+        body = bind_parameters("(" + ",".join("?" for _ in row) + ")", row)
+        with self.db as d:
+            d.execute(
+                "INSERT INTO events(k,body,created) VALUES(?,?,?) ON CONFLICT(k) DO NOTHING",
+                (key, body, time.time_ns() // 1000000),
+            )
+            if d.execute("SELECT body FROM events WHERE k=?", (key,)).fetchone() != (
+                body,
+            ):
+                raise ValueError("Event key reused with different values")
+        return self.poll()
+
+    def poll(self, *, force=False):
+        """Drain complete, expired or interrupted batches in FIFO order."""
+        if (
+            self.cursor.connection.in_transaction
+            or not self.cursor.connection.autocommit
+        ):
+            raise ValueError("Dedicated autocommit cursor required")
+        sent = 0
+        conflicts = 0
+        while True:
+            with self.db as d:
+                d.execute("BEGIN IMMEDIATE")
+                rows = d.execute(
+                    "SELECT seq,created,op FROM events WHERE done=0 ORDER BY seq LIMIT ?",
+                    (self.size,),
+                ).fetchall()
+                if not rows:
+                    return sent
+                _, start, op = rows[0]
+                if op is None:
+                    age = time.time_ns() // 1000000 - start
+                    if not force and len(rows) < self.size and 0 <= age < self.wait:
+                        return sent
+                    op = _operation()
+                    d.execute(
+                        "UPDATE events SET op=? WHERE done=0 AND seq<=?",
+                        (op, rows[-1][0]),
+                    )
+            # The ID and exact membership are durable before any network I/O.
+            with self.db as d:
+                d.execute("BEGIN IMMEDIATE")
+                values = d.execute(
+                    "SELECT body FROM events WHERE done=0 AND op=? ORDER BY seq",
+                    (op,),
+                ).fetchall()
+                if not values:
+                    continue
+                try:
+                    self.cursor.execute(
+                        self.prefix + ",".join(v[0] for v in values), operation_id=op
+                    )
+                except Error as exc:
+                    if exc.code != "COMMIT_CONFLICT" or conflicts:
+                        raise
+                    conflicts += 1
+                    d.execute("UPDATE events SET op=? WHERE done=0 AND op=?", (_operation(), op))
+                else:
+                    d.execute("UPDATE events SET done=1 WHERE done=0 AND op=?", (op,))
+                    sent += len(values)
+                    conflicts = 0
+
+    def flush(self):
+        return self.poll(force=True)

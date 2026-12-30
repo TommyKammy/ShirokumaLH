@@ -1,0 +1,68 @@
+from types import SimpleNamespace
+
+import pytest
+from shirokumalh.batch import InsertQueue
+from shirokumalh.errors import Error
+
+
+class Cursor:
+    connection = SimpleNamespace(origin="local", in_transaction=False, autocommit=True)
+
+    def __init__(self, *errors):
+        self.errors = list(errors)
+        self.calls = []
+
+    def execute(self, sql, *, operation_id):
+        self.calls.append((sql, operation_id))
+        if self.errors:
+            raise Error(code=self.errors.pop(0))
+
+
+def queue(path, c, size=2):
+    return InsertQueue(path, c, "d.s.t", scope="source", size=size, wait_ms=1000)
+
+
+@pytest.mark.parametrize(
+    "code", ["OPERATION_OUTCOME_UNKNOWN", "OPERATION_ID_EXPIRED", "INTERNAL_ERROR"]
+)
+def test_restart(tmp_path, code):
+    path = tmp_path / "queue"
+    c = Cursor(code)
+    q = queue(path, c)
+    q.add("a", (1, "O'Brien"))
+    with pytest.raises(Error):
+        q.add("b", (2, None))
+    q.close()
+    q = queue(path, c, 1)
+    assert q.add("c", (3, "雪")) == 3
+    assert c.calls[0] == c.calls[1]
+    assert c.calls[0][0] == "INSERT INTO d.s.t VALUES (1,'O''Brien'),(2,NULL)"
+    assert c.calls[2][1] != c.calls[1][1]
+    assert q.add("b", (2, None)) == 0
+    with pytest.raises(ValueError):
+        q.add("b", (4, None))
+    q.close()
+    with pytest.raises(ValueError):
+        InsertQueue(path, c, "d.s.other", scope="source")
+
+
+def test_deadline(tmp_path, monkeypatch):
+    now = 0
+    monkeypatch.setattr("shirokumalh.batch.time.time_ns", lambda: now)
+    q = queue(tmp_path / "file", Cursor())
+    assert q.add("a", (1,)) == 0
+    now = 999999999
+    assert q.poll() == 0
+    now += 1
+    assert q.poll() == 1
+    q.close()
+
+
+def test_conflict_bounded(tmp_path):
+    c = Cursor("COMMIT_CONFLICT", "COMMIT_CONFLICT")
+    q = queue(tmp_path / "file", c, 1)
+    with pytest.raises(Error):
+        q.add("a", (1,))
+    assert len(c.calls) == 2 and c.calls[0][1] != c.calls[1][1]
+    assert q.flush() == 1 and c.calls[1] == c.calls[2]
+    q.close()
