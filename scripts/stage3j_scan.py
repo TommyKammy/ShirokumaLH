@@ -1,27 +1,100 @@
 """Measure local object response bytes separately from Arrow memory."""
 
 import http.client
+import json
 import os
 import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 
 import shirokumalh as lh
 from stage3f_restart import admin_token
 from stage3i import CATEGORIES, load
 
 
-def run(port, pid, work):
+@contextmanager
+def monitor(pid):
+    stop = Event()
+
+    def reading():
+        return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]))
+
+    rss = [reading()]
+
+    def sample():
+        while not stop.wait(0.02):
+            rss.append(reading())
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = executor.submit(sample)
+        try:
+            yield rss
+        finally:
+            stop.set()
+        task.result()
+        rss.append(reading())
+
+
+def stats(engine, reset=False):
+    conn = http.client.HTTPConnection("127.0.0.1", engine, timeout=10)
+    try:
+        conn.request(
+            "POST" if reset else "GET", "/v1/stats/reset" if reset else "/v1/stats"
+        )
+        response = conn.getresponse()
+        assert response.status == 200
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def spill(c, n, engine, pid):
+    # Order IDs by residue then quotient. The first n%997 buckets have
+    # one extra row, so each rank is predictable without a second sort.
+    sql = f"""SELECT COUNT(*), SUM(CASE WHEN id>=0 AND id<{n} AND rn =
+        (id%997)*{n // 997}+LEAST(id%997,{n % 997})+FLOOR(id/997)+1 THEN 1 ELSE 0 END)
+        FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id%997,id) AS rn FROM mart_sales) ranked"""
+    initial = stats(engine, True)
+    assert initial["spill_used"] == initial["spill_files"] == 0
+    with monitor(pid) as rss:
+        start = time.perf_counter()
+        row = c.execute(sql).fetchone()
+        duration = time.perf_counter() - start
+    st = stats(engine)
+    profile = c.execute(
+        f"SELECT operator_type,spill_bytes FROM TABLE(GET_QUERY_OPERATOR_STATS('{c.query_id}'))"
+    ).fetchall()
+    written = sum(b or 0 for op, b in profile if op == "SortExec")
+    print(
+        "SPILL",
+        row,
+        round(duration, 3),
+        round(max(rss) / 1024, 1),
+        profile,
+        st,
+        flush=True,
+    )
+    assert row == (n, n)
+    assert (
+        written > 0
+        and st["spill_peak"] > 0
+        and st["spill_used"] == st["spill_files"] == 0
+    )
+
+
+def run(port, pid, work, engine):
     if not __debug__:
         raise RuntimeError("assertions required")
     n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
     parts = int(os.getenv("LH_PARTS", "128"))
-    assert 120 <= n <= 50000000 and 2 <= parts <= n // 2
+    assert 120 <= n <= 100000000 and 2 <= parts <= n // 2
     totals = [0] * 120
     for i in range(n):
         totals[i % 120] += i % 997 + 1
@@ -70,7 +143,23 @@ def run(port, pid, work):
         load(c, n, parts)
         for phase in ("before", "after"):
             if phase == "after":
-                c.execute("ALTER TABLE mart_sales COMPACT")
+                stats(engine, True)
+                with monitor(pid) as samples:
+                    time.sleep(0.15)
+                    start = time.perf_counter()
+                    c.execute("ALTER TABLE mart_sales COMPACT")
+                    elapsed_s = time.perf_counter() - start
+                    time.sleep(1)
+                print(
+                    "COMPACT",
+                    stats(engine),
+                    round(elapsed_s, 3),
+                    [
+                        round(x / 1024, 1)
+                        for x in (samples[0], max(samples), samples[-1])
+                    ],
+                    flush=True,
+                )
                 (record,) = [
                     line
                     for line in (work / "engine.log").read_text().splitlines()
@@ -82,30 +171,12 @@ def run(port, pid, work):
             elapsed = []
             for i in range(4):
                 offset = boundary()
-                stop = Event()
-                rss = []
-
-                def sample(rss=rss, stop=stop):
-                    while True:
-                        rss.append(
-                            int(
-                                subprocess.check_output(["ps", "-o", "rss=", "-p", pid])
-                            )
-                        )
-                        if stop.wait(0.02):
-                            break
-
-                t = Thread(target=sample)
-                t.start()
-                try:
+                with monitor(pid) as rss:
                     start = time.perf_counter()
                     rows = c.execute(
                         "SELECT sold_month,category,COUNT(*),SUM(net_sales) FROM mart_sales WHERE id>=0 GROUP BY sold_month,category"
                     ).fetchall()
                     elapsed.append(round((time.perf_counter() - start) * 1000, 1))
-                finally:
-                    stop.set()
-                    t.join()
                 assert len(rows) == 120 and set(rows) == expected and rss
                 io = None
                 if offset is not None:
@@ -147,7 +218,9 @@ def run(port, pid, work):
                 previous = verify(c, cat, db, old, n, phase, previous, sizes)
         if stream:
             db.close()
+        if os.getenv("LH_SPILL_CHECK") == "1":
+            spill(c, n, engine, pid)
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    run(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]))

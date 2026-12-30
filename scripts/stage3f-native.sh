@@ -37,8 +37,10 @@ YAML
   if [[ "${LH_STORE_TMPFS:-}" == 1 ]]; then
     # Reserve volume slots for the filer log as well as the warehouse.
     # The tmpfs remains the hard storage ceiling for this disposable stack.
-    cat >>"$work/ports.yaml" <<'YAML'
-    tmpfs: ["/data:size=5g"]
+    size=${LH_STORE_TMPFS_GIB:-5}
+    [[ "$size" =~ ^[1-9][0-9]?$ ]] || exit 2
+    cat >>"$work/ports.yaml" <<YAML
+    tmpfs: ["/data:size=${size}g"]
     command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=1024", "-volume.max=16"]
 YAML
   fi
@@ -195,6 +197,7 @@ if [[ "${1:-}" == --3i-gc ]]; then
 fi
 if [[ "${1:-}" == --3j-scan ]]; then
   export SHIROKUMA_TRACE_REWRITES=1
+  export SHIROKUMA_SPILL_DIR="$work/spill"
   [[ -n "$project" ]] || exit 2
   if [[ "${LH_METER:-1}" == 1 ]]; then
     go build -o "$work/meter" scripts/stage3j_io.go
@@ -221,11 +224,23 @@ if [[ "${1:-}" == --3j-scan ]]; then
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
-  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work" || {
+  store_diagnostics() {
+    if ! bench_compose logs --no-color seaweedfs >"$work/store.log" || [[ ! -s "$work/store.log" ]]; then
+      echo 'STORE unavailable' >&2
+      return 0
+    fi
+    awk '
+      /metadata log write failed/ {failed++}
+      /No writable volumes/ {unavailable++}
+      END {print "STORE metadata_failures=" failed+0, "no_volume=" unavailable+0}' "$work/store.log"
+  }
+  PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work" "$engine" || {
+    store_diagnostics
     tail -10 "$work/engine.log" >&2
     tail -10 "$work/edge.log" >&2
     exit 1
   }
+  store_diagnostics
   exit 0
 fi
 if [[ "${1:-}" == --3i-gc ]]; then
