@@ -33,11 +33,39 @@ def refresh(cur, baseline, build, *, images=None):
     return mode
 
 
-def read(cur):
-    """Never serve a known dirty ledger. Use an uncached connection."""
+def queries(*, by_sku=False, start=None, stop=None, sku=None, counts=False):
+    """Generate equivalent SQL for the supported monthly shapes only."""
+    dims = "period,sku" if by_sku else "period"
+    order = "period NULLS LAST" + (",sku NULLS LAST" if by_sku else "")
+    conditions = []
+    for predicate, value in (("period>=", start), ("period<", stop), ("sku=", sku)):
+        if value is not None:
+            if type(value) is not int or not -(2**63) <= value < 2**63:
+                raise ValueError("expected BIGINT filter")
+            conditions.append(predicate + str(value))
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
 
+    def query(table, amount, extra):
+        return (
+            f"SELECT {dims}, SUM({amount}) AS net{extra if counts else ''} FROM GD.S.{table}{where}\n"
+            f"GROUP BY {dims} ORDER BY {order}"
+        )
+
+    return (
+        query("raw_orders", "cents", ", COUNT(*) AS lines, COUNT(cents) AS priced"),
+        query(
+            "ledger",
+            "net",
+            ", CAST(SUM(lines) AS BIGINT) AS lines, CAST(SUM(priced) AS BIGINT) AS priced",
+        ),
+    )
+
+
+def read(cur, **options):
+    """Single refresh writer. Use an uncached connection and check twice."""
+    raw, ledger = queries(**options)
     if not dirty(cur):
-        rows = cur.execute(MONTHLY).fetchall()
+        rows = cur.execute(ledger).fetchall()
         if not dirty(cur):
             return "ledger", rows
-    return "raw", cur.execute(RAW).fetchall()
+    return "raw", cur.execute(raw).fetchall()

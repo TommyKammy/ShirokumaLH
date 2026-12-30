@@ -49,3 +49,12 @@ class MonthlyTests(unittest.TestCase):
                 "SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')"
             )
             build.assert_called_once_with("ledger", True, full)
+
+    def test_filtered_shapes(self):
+        for value in (True, 1.2, "1", 2**63):
+            with self.assertRaises(ValueError):
+                monthly.queries(sku=value)
+        raw, ledger = monthly.queries(start=1, stop=5, sku=0, counts=True, by_sku=True)
+        for sql in (raw, ledger):
+            self.assertIn("period>=1 AND period<5 AND sku=0", sql)
+            self.assertIn("GROUP BY period,sku", sql)
