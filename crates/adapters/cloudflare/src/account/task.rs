@@ -276,12 +276,10 @@ impl Account {
             Json::Null
         };
         let analysis = parse(&r.body)?;
-        if analysis.route != Route::Warehouse
-            || !(analysis.is_insert_select() || analysis.is_insert_values())
-        {
+        if analysis.route != Route::Warehouse || !analysis.task_write(&r.body)? {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "A task body must be INSERT INTO ... SELECT or INSERT INTO ... VALUES.",
+                "A task body must be INSERT INTO ... SELECT, INSERT INTO ... VALUES or MERGE INTO.",
             ));
         }
         if !matches!(

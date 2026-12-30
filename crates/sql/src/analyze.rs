@@ -36,6 +36,17 @@ impl Analysis {
         )
     }
 
+    /// Task admission and execution must agree. Joined UPDATE/DELETE
+    /// also lower to MERGE, so require the original command here.
+    pub fn task_write(&self, body: &str) -> Result<bool> {
+        Ok(self.is_insert_select()
+            || self.is_insert_values()
+            || (self.is_merge()
+                && crate::lexer::tokenize(body)?
+                    .first()
+                    .is_some_and(|t| t.is_word("MERGE"))))
+    }
+
     pub fn is_merge(&self) -> bool {
         matches!(&self.statement, Statement::Query(s) if matches!(s.as_ref(),sqlparser::ast::Statement::Merge(_)))
     }
