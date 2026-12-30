@@ -6,6 +6,7 @@ import os
 import select
 import time
 import uuid
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import shirokumalh as lh
@@ -18,8 +19,10 @@ def verify_replay(port, token, c):
     op = operation()
     original = c.execute("SELECT cents FROM sales WHERE id=1").fetchone()[0]
 
-    def send():
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    def send(stack):
+        conn = stack.enter_context(
+            closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30))
+        )
         conn.request(
             "POST",
             "/v1/sql",
@@ -34,40 +37,45 @@ def verify_replay(port, token, c):
         )
         return conn
 
-    arm.touch()
-    first = send()
-    try:
-        deadline = time.monotonic() + 20
-        while not arm.with_suffix(".lost").exists():
-            if time.monotonic() > deadline:
-                raise RuntimeError("Catalog hold not reached")
-            time.sleep(0.02)
-        first.close()
-        retry = send()
-        # Give Edge time to process the second request before unblocking
-        # the first. A serialized server may defer its reply until release.
-        ready, _, _ = select.select([retry.sock], [], [], 2)
-        print("Reply available while first acknowledgement held:", bool(ready))
-    finally:
-        first.close()
-        arm.with_suffix(".release").touch()
-    try:
+    with ExitStack() as stack:
+        arm.touch()
+        first = send(stack)
+        try:
+            deadline = time.monotonic() + 20
+            while not arm.with_suffix(".lost").exists():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Catalog hold not reached")
+                time.sleep(0.02)
+            first.close()
+            retry = send(stack)
+            # Give Edge time to process the second request before unblocking
+            # the first. A serialized server may defer its reply until release.
+            ready, _, _ = select.select([retry.sock], [], [], 2)
+            print("Reply available while first acknowledgement held:", bool(ready))
+        finally:
+            first.close()
+            arm.with_suffix(".release").touch()
         response = retry.getresponse()
         body = response.read()
         status = response.status
         if not 200 <= status < 300:
-            code = json.loads(body).get("code")
+            try:
+                payload = json.loads(body)
+            except (ValueError, UnicodeError) as error:
+                raise RuntimeError(
+                    f"Replay HTTP {status}: non-JSON response ({len(body)} bytes)"
+                ) from error
+            code = payload.get("code") if isinstance(payload, dict) else None
             print("Overlapping replay", status, code, flush=True)
             if code != "OPERATION_OUTCOME_UNKNOWN":
                 raise RuntimeError(f"Unexpected replay status {status}: {code}")
-    finally:
-        retry.close()
-    for attempt in range(20):
+    deadline = time.monotonic() + 20
+    while True:
         try:
             c.execute(sql, operation_id=op)
             break
         except lh.Error as e:
-            if e.code != "OPERATION_OUTCOME_UNKNOWN" or attempt == 19:
+            if e.code != "OPERATION_OUTCOME_UNKNOWN" or time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
     c.execute(sql, operation_id=op)

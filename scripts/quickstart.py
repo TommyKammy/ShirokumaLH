@@ -64,7 +64,7 @@ def run(port, mode):
     token = admin_token(port)
     with (
         duckdb.connect() as db,
-        lh.connect(f"http://localhost:{port}", token=token) as conn,
+        lh.connect(f"http://127.0.0.1:{port}", token=token) as conn,
     ):
         c = conn.cursor()
         for sql in (
