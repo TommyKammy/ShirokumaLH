@@ -213,6 +213,14 @@ impl SnapshotRead<'_> {
             batches
                 .extend(dml::read_file(&task, self.table.file_io(), self.physical_schema).await?);
         }
+        // Standard streams without guards or timestamp views can compare
+        // physical rows directly. Append-only reads still use decode().
+        if self.policies.is_empty() && self.zones.is_empty() {
+            return Ok(SnapshotRows {
+                raw: rows_from_batches(&batches, self.hidden_id, self.hidden_name, self.user)?,
+                visible: Default::default(),
+            });
+        }
         self.decode(batches).await
     }
 
@@ -310,6 +318,7 @@ pub(crate) async fn evaluate(
     policies: &crate::policy::ResolvedPolicies,
     security: &SecurityContext,
 ) -> Result<StreamOutput> {
+    let timer = std::time::Instant::now();
     let metadata = table.metadata();
     if metadata.uuid().to_string() != stream.source_table_uuid {
         return Err(EngineError::new(
@@ -414,55 +423,92 @@ pub(crate) async fn evaluate(
         }
         let initial = reader.read_tasks(old).await?;
         let end_rows = reader.read_tasks(new).await?;
-        let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
-        ids.extend(end_rows.raw.keys().cloned());
-        for row_id in ids {
-            match (
-                initial.raw.get(&row_id),
-                end_rows.raw.get(&row_id),
-                initial.visible.get(&row_id),
-                end_rows.visible.get(&row_id),
-            ) {
-                (None, Some(_), _, Some(new)) => out.push(OutputRow {
-                    values: new.clone(),
-                    action: "INSERT",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(_), None, Some(old), _) => out.push(OutputRow {
-                    values: old.clone(),
-                    action: "DELETE",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(old_raw), Some(new_raw), Some(old), Some(new)) if old_raw != new_raw => {
-                    out.push(OutputRow {
-                        values: old.clone(),
-                        action: "DELETE",
-                        is_update: true,
-                        row_id: row_id.clone(),
-                    });
-                    out.push(OutputRow {
+        if policies.is_empty() && source.timestamp_zones.is_empty() {
+            // Merge sorted identities in one pass, moving only changed rows.
+            let mut old = initial.raw.into_iter().peekable();
+            let mut new = end_rows.raw.into_iter().peekable();
+            while old.peek().is_some() || new.peek().is_some() {
+                use std::cmp::Ordering;
+                let order = match (old.peek(), new.peek()) {
+                    (Some((a, _)), Some((b, _))) => a.cmp(b),
+                    (Some(_), None) => Ordering::Less,
+                    _ => Ordering::Greater,
+                };
+                let before = if order != Ordering::Greater {
+                    old.next()
+                } else {
+                    None
+                };
+                let after = if order != Ordering::Less {
+                    new.next()
+                } else {
+                    None
+                };
+                if before == after {
+                    continue;
+                }
+                for (row, action) in [(before, "DELETE"), (after, "INSERT")] {
+                    if let Some((row_id, values)) = row {
+                        out.push(OutputRow {
+                            row_id,
+                            values,
+                            action,
+                            is_update: order == Ordering::Equal,
+                        });
+                    }
+                }
+            }
+        } else {
+            let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
+            ids.extend(end_rows.raw.keys().cloned());
+            for row_id in ids {
+                match (
+                    initial.raw.get(&row_id),
+                    end_rows.raw.get(&row_id),
+                    initial.visible.get(&row_id),
+                    end_rows.visible.get(&row_id),
+                ) {
+                    (None, Some(_), _, Some(new)) => out.push(OutputRow {
                         values: new.clone(),
                         action: "INSERT",
-                        is_update: true,
+                        is_update: false,
                         row_id,
-                    });
+                    }),
+                    (Some(_), None, Some(old), _) => out.push(OutputRow {
+                        values: old.clone(),
+                        action: "DELETE",
+                        is_update: false,
+                        row_id,
+                    }),
+                    (Some(old_raw), Some(new_raw), Some(old), Some(new)) if old_raw != new_raw => {
+                        out.push(OutputRow {
+                            values: old.clone(),
+                            action: "DELETE",
+                            is_update: true,
+                            row_id: row_id.clone(),
+                        });
+                        out.push(OutputRow {
+                            values: new.clone(),
+                            action: "INSERT",
+                            is_update: true,
+                            row_id,
+                        });
+                    }
+                    // Only one side is visible: do not reveal the invisible side's existence.
+                    (Some(_), Some(_), Some(old), None) => out.push(OutputRow {
+                        values: old.clone(),
+                        action: "DELETE",
+                        is_update: false,
+                        row_id,
+                    }),
+                    (Some(_), Some(_), None, Some(new)) => out.push(OutputRow {
+                        values: new.clone(),
+                        action: "INSERT",
+                        is_update: false,
+                        row_id,
+                    }),
+                    _ => {}
                 }
-                // Only one side is visible: do not reveal the invisible side's existence.
-                (Some(_), Some(_), Some(old), None) => out.push(OutputRow {
-                    values: old.clone(),
-                    action: "DELETE",
-                    is_update: false,
-                    row_id,
-                }),
-                (Some(_), Some(_), None, Some(new)) => out.push(OutputRow {
-                    values: new.clone(),
-                    action: "INSERT",
-                    is_update: false,
-                    row_id,
-                }),
-                _ => {}
             }
         }
     }
@@ -504,6 +550,13 @@ pub(crate) async fn evaluate(
         )));
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
+    if std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!(
+            "stream rows={} us={}",
+            batch.num_rows(),
+            timer.elapsed().as_micros()
+        );
+    }
     Ok(StreamOutput {
         schema,
         batches: vec![batch],
