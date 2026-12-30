@@ -82,7 +82,7 @@ def check_chart(api, chart_id, profile, parts, expected):
 
 
 @contextmanager
-def saved_chart(origin, pat, parts, fields, identifier, *, second_user=False):
+def saved_chart(origin, pat, parts, fields, identifier, *, second_user=False, metric="NET_SALES"):
     db = parts[0]
     server = bi.SupersetFixtureServer(
         bi_python=sys.executable, pat=pat,
@@ -103,8 +103,8 @@ def saved_chart(origin, pat, parts, fields, identifier, *, second_user=False):
         columns = {c["column_name"]: c["type"] for c in dataset["data"]["columns"]}
         assert set(columns) == fields, columns
         profile = bi.choose_profile([{"name": k, "type": columns[k]}
-                                     for k in (identifier, "NET_SALES", "CATEGORY")])
-        assert profile["metric_label"] == "SUM(NET_SALES)"
+                                     for k in (identifier, metric, "CATEGORY")])
+        assert profile["metric_label"] == f"SUM({metric})"
         params, context = bi.build_chart_payload(ds_id, profile)
         chart_id = api.create_chart(ds_id, "Sales by category", params, context)
         if second_user:

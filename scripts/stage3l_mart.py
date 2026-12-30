@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -79,6 +80,81 @@ def task(c):
     print("OK task", flush=True)
 
 
+def concurrent(port, work, c, size, expected, build):
+    c.execute(
+        "CREATE DYNAMIC TABLE GD.S.MART_SALES TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS SELECT category,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.RAW_ORDERS GROUP BY category"
+    )
+    env = dict(os.environ, PYTHONPATH="clients/python:clients/bi/tests")
+    env.pop("LH_TOKEN", None)
+    child = subprocess.Popen(
+        [
+            os.environ["LH_BI_PYTHON"],
+            "-B",
+            "scripts/stage3l_bi.py",
+            str(port),
+            str(work),
+            str(size),
+        ],
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not (work / "ready").exists():
+            if child.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("BI not ready")
+            time.sleep(0.2)
+        c.execute("UPDATE raw_orders SET cents=cents+1 WHERE period=4")
+        for sku in range(10):
+            count, net = expected[4, sku]
+            expected[4, sku] = (count, net + count)
+        os.environ["LH_READ_BARRIER"] = str(work)
+        try:
+            delta = build("ledger", True)
+        finally:
+            os.environ.pop("LH_READ_BARRIER")
+        offset = time.time() - time.monotonic()
+        start, end = (
+            offset + int(x) / 1e9 for x in (work / "merge").read_text().split()
+        )
+        (work / "done").touch()
+        assert child.wait(150) == 0
+        runs = json.loads((work / "reads").read_text())
+        windows = [
+            tuple(float(x) / 1000 for x in line.split()[1:])
+            for line in (work / "edge.log").read_text().splitlines()
+            if line.startswith("TASK_WINDOW ")
+        ]
+        print("TASK WINDOW", windows, "dbt", start, end, flush=True)
+        assert len(windows) == 1, windows
+        start = max(start, windows[0][0])
+        end = min(end, windows[0][1])
+        assert start < end
+        for run in runs:
+            assert any(a < end and b > start for a, b, _ in run)
+        print(
+            "BI",
+            [
+                (
+                    len(r),
+                    sum(a < end and b > start for a, b, _ in r),
+                    round(max(b - a for a, b, _ in r), 3),
+                )
+                for r in runs
+            ],
+            flush=True,
+        )
+        assert delta == build("rebuilt", False)
+        assert c.execute("SELECT COUNT(*) FROM changes").fetchone() == (0,)
+        assert c.execute("SELECT COUNT(*) FROM mart_sales_lh_changes").fetchone() == (
+            0,
+        )
+        print("OK concurrent", size * 20, flush=True)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(15)
+
+
 def run(port, work):
     n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
     if not __debug__:
@@ -100,6 +176,9 @@ def run(port, work):
     runner = dbtRunner()
     with lh.connect(f"http://localhost:{port}", token=token) as conn:
         c = conn.cursor()
+        live = bool(os.getenv("LH_3L_LIVE"))
+        extra = ",category VARCHAR" if live else ""
+        group = ",CAST(i%10 AS VARCHAR) AS category" if live else ""
         for sql in [
             "CREATE WAREHOUSE WH",
             "USE WAREHOUSE WH",
@@ -107,7 +186,7 @@ def run(port, work):
             "CREATE SCHEMA GD.S",
             "USE SCHEMA GD.S",
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
-            "CREATE TABLE raw_orders(id BIGINT NOT NULL, period BIGINT, sku BIGINT NOT NULL, cents BIGINT)",
+            f"CREATE TABLE raw_orders(id BIGINT NOT NULL, period BIGINT, sku BIGINT NOT NULL, cents BIGINT{extra})",
         ]:
             c.execute(sql)
 
@@ -153,7 +232,7 @@ def run(port, work):
             c.execute(f"""INSERT INTO raw_orders WITH d AS (SELECT * FROM (VALUES {digits}) t(x)),
               ids AS (SELECT a.x+10*b.x+100*c.x+1000*d1.x+10000*e.x+100000*f.x AS i
               FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d d1 CROSS JOIN d e CROSS JOIN d f)
-              SELECT i+{b * size}, {0 if b == 18 else b}, i%10, {"CAST(NULL AS BIGINT)" if b == 20 else f"(i%10+1)*{-100 if b == 18 else 100}"} FROM ids WHERE i<{size}""")
+              SELECT i+{b * size}, {0 if b == 18 else b}, i%10, {"CAST(NULL AS BIGINT)" if b == 20 else f"(i%10+1)*{-100 if b == 18 else 100}"}{group} FROM ids WHERE i<{size}""")
             for sku in range(10):
                 expected[0 if b == 18 else b, sku] = (
                     (size // 5, 0)
@@ -163,6 +242,8 @@ def run(port, work):
             if b == 19:
                 build("ledger", False)
                 c.execute("CREATE STREAM changes ON TABLE raw_orders")
+                if live:
+                    return concurrent(port, work, c, size, expected, build)
                 c.execute("DELETE FROM raw_orders WHERE period=1")
                 for sku in range(10):
                     del expected[1, sku]

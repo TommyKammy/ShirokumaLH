@@ -226,7 +226,7 @@ fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -315,6 +315,11 @@ fi
 if [[ "${1:-}" == --3l-native ]]; then
   PYTHONPATH=clients/python python3 -B scripts/stage3l_native.py "$edge"
   exit 0
+fi
+if [[ "${1:-}" == --3l-live ]]; then
+  export LH_3L_LIVE=1 LH_TASK_TIMING=1
+  : "${LH_BI_PYTHON:?Superset environment required}"
+  set -- --3l-mart
 fi
 if [[ "${1:-}" == --3l-mart ]]; then
   [[ -n "$project" ]] || exit 2

@@ -20,7 +20,7 @@ class DuckDBAdapter(BaseAdapter):
             cursor = connection.cursor()
             statement = sql.lstrip()[len(marker):].strip()
             op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
-            observe = os.getenv("LH_READ_BARRIER") and statement.lower().startswith("merge into monthly ")
+            observe = os.getenv("LH_READ_BARRIER") and statement.lower().startswith(("merge into monthly ", "merge into gd.s.ledger "))
             if observe:
                 import time
                 from pathlib import Path
