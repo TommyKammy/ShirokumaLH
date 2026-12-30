@@ -37,8 +37,16 @@ func main() {
 	if e = os.WriteFile(os.Args[2], []byte(l.Addr().String()), 0600); e != nil {
 		panic(e)
 	}
-	var mu sync.Mutex
+	var boundary sync.RWMutex
 	if e = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__lh_meter_boundary" {
+			boundary.Lock()
+			defer boundary.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		boundary.RLock()
+		defer boundary.RUnlock()
 		c := &counter{ResponseWriter: w}
 		t := time.Now()
 		p.ServeHTTP(c, r)
@@ -47,9 +55,9 @@ func main() {
 			if strings.HasSuffix(r.URL.Path, ".parquet") {
 				kind = "data"
 			}
-			mu.Lock()
+
 			fmt.Println(kind, c.n, time.Since(t).Microseconds())
-			mu.Unlock()
+
 		}
 	})); e != nil {
 		panic(e)

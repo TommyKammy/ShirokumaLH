@@ -179,6 +179,7 @@ if [[ "${1:-}" == --3i-gc ]]; then
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
 if [[ "${1:-}" == --3j-scan ]]; then
+  export SHIROKUMA_TRACE_REWRITES=1
   [[ -n "$project" ]] || exit 2
   if [[ "${LH_METER:-1}" == 1 ]]; then
     go build -o "$work/meter" scripts/stage3j_io.go

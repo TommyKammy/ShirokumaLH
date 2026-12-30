@@ -1,5 +1,6 @@
 """Measure local object response bytes separately from Arrow memory."""
 
+import http.client
 import os
 import statistics
 import subprocess
@@ -34,6 +35,19 @@ def run(port, pid, work):
         for i, v in enumerate(totals)
     }
     log = work / "io"
+
+    def boundary():
+        if not log.exists():
+            return None
+        port = int((work / "io.port").read_text().split(":")[-1])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request("GET", "/__lh_meter_boundary")
+            assert conn.getresponse().status == 204
+            return log.stat().st_size
+        finally:
+            conn.close()
+
     with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as con:
         c = con.cursor()
         for sql in [
@@ -49,9 +63,17 @@ def run(port, pid, work):
         for phase in ("before", "after"):
             if phase == "after":
                 c.execute("ALTER TABLE mart_sales COMPACT")
+                (record,) = [
+                    line
+                    for line in (work / "engine.log").read_text().splitlines()
+                    if line.startswith("maintenance files=")
+                ]
+                sizes = dict(x.split("=") for x in record.split()[1:])
+                print("LAYOUT", record, flush=True)
+                assert int(sizes["files"]) >= parts and int(sizes["output_files"]) > 0
             elapsed = []
             for i in range(4):
-                offset = log.stat().st_size if log.exists() else None
+                offset = boundary()
                 stop = Event()
                 rss = []
 
@@ -79,6 +101,7 @@ def run(port, pid, work):
                 assert len(rows) == 120 and set(rows) == expected and rss
                 io = {}
                 if offset is not None:
+                    boundary()
                     with log.open() as f:
                         f.seek(offset)
                         for line in f:
@@ -87,6 +110,12 @@ def run(port, pid, work):
                             a[0] += 1
                             a[1] += int(b)
                             a[2] += int(us)
+                if i in (0, 3):
+                    profile = c.execute(
+                        "SELECT operator_type,output_rows,bytes_scanned,elapsed_ns,spill_bytes "
+                        f"FROM TABLE(GET_QUERY_OPERATOR_STATS('{c.query_id}'))"
+                    ).fetchall()
+                    print("PROFILE", phase, i, profile, flush=True)
                 print(
                     "SCAN",
                     phase,
