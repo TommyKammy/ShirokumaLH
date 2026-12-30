@@ -23,6 +23,13 @@ def merge(port, project, op):
         LH_DBT_OPERATION=op,
         LH_DBT_WAREHOUSE="CW",
     )
+    if os.getenv("LH_N4_JOB"):
+        os.environ.pop("LH_DBT_OPERATION")
+        os.environ.update(
+            LH_DBT_JOB=op,
+            LH_DBT_SCOPE="cd.s.monthly",
+            LH_DBT_MERGE_JOURNAL=str(project / "runs.sqlite"),
+        )
     Plugin.adapter = DuckDBAdapter
     result = dbtRunner().invoke(
         [
@@ -118,14 +125,21 @@ def run(port, phase, path):
 
             before = bool(os.getenv("LH_BEFORE"))
             op = path.read_text()
-            try:
-                c.execute(SQL, operation_id=op)
-            except lh.Error as e:
-                assert before and e.code == "COMMIT_CONFLICT", e
-                check(10, 1)
-                op = operation()
+            if not os.getenv("LH_N4_JOB"):
+                try:
+                    c.execute(SQL, operation_id=op)
+                except lh.Error as e:
+                    assert before and e.code == "COMMIT_CONFLICT", e
+                    check(10, 1)
+                    op = operation()
+                else:
+                    assert not before, "uncommitted operation reported success"
             else:
-                assert not before, "uncommitted operation reported success"
+                # Catalog commit and durable Stream acknowledgement are distinct.
+                pending = r.execute("SELECT COUNT(*) FROM changes").fetchone()[0]
+                print("PRE-REPLAY PENDING", pending, flush=True)
+                assert pending == 1 if before else pending in (0, 1)
+                check(10 if before else 12, pending)
             merge(port, project, op)
             check(12, 0)
             r.execute("INSERT INTO items VALUES(1,3)")

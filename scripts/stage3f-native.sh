@@ -128,12 +128,16 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_N3_DBT LH_N3_OBSERVE LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
+unset LH_N4_JOB LH_N3_DBT LH_N3_OBSERVE LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED LH_CLIENT_KILL LH_COMPACT_CRASH
 n3=""
 if [[ "${1:-}" == --3n-batch ]]; then
   n3=batch
   export LH_CLIENT_KILL=1 LH_N3_DBT=1
   set -- --merge-crash "${2:?before or after}"
+fi
+if [[ "${1:-}" == --3n-resume ]]; then
+  export LH_N4_JOB=1
+  set -- --3n-dbt "${2:?before or after}"
 fi
 if [[ "${1:-}" == --3n-dbt ]]; then
   n3=dbt
