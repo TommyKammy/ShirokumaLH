@@ -2,10 +2,22 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from stage3j_scan import monitor, spill
+from stage3j_scan import monitor, run, spill
 
 
 class MeasurementTest(unittest.TestCase):
+    def test_unbounded_spill_rejected_before_loading(self):
+        with (
+            patch.dict(
+                os.environ, {"LH_SPILL_CHECK": "1", "LH_FLOW_ROWS": "100000000"}
+            ),
+            patch("stage3j_scan.stats", return_value={"memory_limit": None}),
+            patch("stage3j_scan.load") as load,
+            self.assertRaisesRegex(RuntimeError, "SHIROKUMA_MEMORY_LIMIT"),
+        ):
+            run(1, "1", None, 1)
+        load.assert_not_called()
+
     def test_sample_failure_is_not_ignored(self):
         with (
             patch(

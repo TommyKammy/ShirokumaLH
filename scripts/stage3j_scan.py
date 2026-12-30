@@ -95,6 +95,9 @@ def run(port, pid, work, engine):
     n = int(os.getenv("LH_FLOW_ROWS", "10000000"))
     parts = int(os.getenv("LH_PARTS", "128"))
     assert 120 <= n <= 100000000 and 2 <= parts <= n // 2
+    check_spill = os.getenv("LH_SPILL_CHECK") == "1"
+    if check_spill and not stats(engine)["memory_limit"]:
+        raise RuntimeError("LH_SPILL_CHECK requires SHIROKUMA_MEMORY_LIMIT (e.g. 128M)")
     totals = [0] * 120
     for i in range(n):
         totals[i % 120] += i % 997 + 1
@@ -218,7 +221,7 @@ def run(port, pid, work, engine):
                 previous = verify(c, cat, db, old, n, phase, previous, sizes)
         if stream:
             db.close()
-        if os.getenv("LH_SPILL_CHECK") == "1":
+        if check_spill:
             spill(c, n, engine, pid)
 
 

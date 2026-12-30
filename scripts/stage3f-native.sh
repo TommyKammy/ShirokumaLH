@@ -99,7 +99,7 @@ run_engine() {
   fi
   # Local macOS benchmark only. Avoid retaining released large allocations
   # after Parquet rewrites. Respect explicit allocator settings.
-  if [[ "${LH_LOW_RSS:-}" == 1 && "$(uname -s)" == Darwin ]]; then
+  if [[ -n "$project" && "${LH_LOW_RSS:-}" == 1 && "$(uname -s)" == Darwin ]]; then
     export MallocLargeCache="${MallocLargeCache:-0}"
   fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/$profile/shirokuma-server"
@@ -232,7 +232,9 @@ if [[ "${1:-}" == --3j-scan ]]; then
     awk '
       /metadata log write failed/ {failed++}
       /No writable volumes/ {unavailable++}
-      END {print "STORE metadata_failures=" failed+0, "no_volume=" unavailable+0}' "$work/store.log"
+      /SendHeartbeat.Recv.*no heartbeat/ {heartbeat++}
+      /unregister disconnected volume server/ {disconnects++}
+      END {print "STORE metadata_failures=" failed+0, "no_volume=" unavailable+0, "heartbeat_timeouts=" heartbeat+0, "disconnects=" disconnects+0}' "$work/store.log"
   }
   PYTHONPATH=clients/python python3 -B scripts/stage3j_scan.py "$edge" "$engine_pid" "$work" "$engine" || {
     store_diagnostics
