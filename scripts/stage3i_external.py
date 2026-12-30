@@ -1,7 +1,9 @@
 """Read only the managed Iceberg tables in an isolated local test stack."""
 
 import os
+import statistics
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
@@ -13,6 +15,7 @@ import shirokumalh as lh
 from pyiceberg.catalog import load_catalog
 from pyiceberg.table import StaticTable
 from stage3f_restart import admin_token
+from stage3i import load
 
 
 def clients():
@@ -170,6 +173,107 @@ def typed(c, cat, db):
     print("OK types, column reuse and historical metadata", flush=True)
 
 
+def reference(c, count):
+    # Stay within the normal result-size limit. Compare all SQL values, not hashes.
+    parts = []
+    for start in range(0, count, 200_000):
+        end = min(start + 200_000, count)
+        data = c.execute(
+            f"SELECT * FROM mart_sales WHERE id>={start} AND id<{end} ORDER BY id"
+        ).fetch_arrow_table()
+        assert (
+            data["ID"]
+            .combine_chunks()
+            .equals(pa.array(range(start, end), type=pa.int64()))
+        )
+        parts.append(data)
+    result = pa.concat_tables(parts)
+    assert result.column_names == ["ID", "SOLD_MONTH", "CATEGORY", "UNITS", "NET_SALES"]
+    return result
+
+
+def verify(c, db, t, ref, label):
+    names = ref.column_names
+    source = "iceberg_scan(?)"
+    params = [t.metadata_location]
+    for name, read in (
+        ("PyIceberg", lambda: t.scan(selected_fields=tuple(names)).to_arrow()),
+        (
+            "DuckDB",
+            lambda: db.execute(
+                f"SELECT {','.join(names)} FROM {source}", params
+            ).fetch_arrow_table(),
+        ),
+        ("PyArrow", lambda: arrow_scan(t, names)),
+    ):
+        data = read()
+        assert data.num_rows == ref.num_rows and data.column_names == names
+        assert data.schema.field("NET_SALES").type == pa.decimal128(12, 2)
+        ordered = data.sort_by("ID").cast(ref.schema)
+        for col in names:
+            assert ordered[col].equals(ref[col]), (label, name, col)
+        del data, ordered
+        print("OK", label, name, ref.num_rows, "x 5", flush=True)
+
+    keys = ["SOLD_MONTH", "CATEGORY"]
+
+    def aggregate(data):
+        grouped = data.group_by(keys).aggregate(
+            [([], "count_all"), ("NET_SALES", "sum")]
+        )
+        return sorted(zip(*(col.to_pylist() for col in grouped.columns), strict=True))
+
+    def statement(relation, trial):
+        return f"SELECT sold_month,category,COUNT(*),SUM(net_sales) FROM {relation} WHERE id >= {-trial} GROUP BY sold_month,category"
+
+    expected = aggregate(ref)
+    assert len(expected) == 120 and sum(row[2] for row in expected) == len(ref)
+    cols = keys + ["NET_SALES"]
+    for name, query in (
+        ("Native", lambda i: sorted(c.execute(statement("mart_sales", i)).fetchall())),
+        (
+            "DuckDB",
+            lambda i: sorted(db.execute(statement(source, i), params).fetchall()),
+        ),
+        (
+            "PyIceberg+Arrow",
+            lambda i: aggregate(t.scan(selected_fields=tuple(cols)).to_arrow()),
+        ),
+        ("PyArrow", lambda i: aggregate(arrow_scan(t, cols))),
+    ):
+        timings = []
+        for trial in range(4):
+            start = time.perf_counter()
+            rows = query(trial)
+            timings.append(round(1000 * (time.perf_counter() - start), 1))
+            assert rows == expected, (name, rows[:2], expected[:2])
+        print(
+            "RESULT", label, name, timings, statistics.median(timings[1:]), flush=True
+        )
+
+
+def benchmark(c, cat, db):
+    count = int(os.getenv("LH_FLOW_ROWS", "10000000"))
+    parts = int(os.getenv("LH_PARTS", "128"))
+    assert 120 <= count <= 10_000_000 and 2 <= parts <= count // 2
+    old = tables(cat)
+    load(c, count, parts)
+    (identifier,) = tables(cat) - old
+    ref = reference(c, count)
+    for phase in ("before", "after"):
+        if phase == "after":
+            c.execute("ALTER TABLE mart_sales COMPACT")
+        t = pin(cat, identifier)
+        files = len(list(t.scan().plan_files()))
+        if phase == "before":
+            initial = files
+            assert files >= parts
+        else:
+            assert 0 < files < initial
+        print("FILES", phase, files, flush=True)
+        verify(c, db, t, ref, phase)
+
+
 def run(port):
     cat, db = clients()
     with db, lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
@@ -183,6 +287,7 @@ def run(port):
         ):
             c.execute(sql)
         typed(c, cat, db)
+        benchmark(c, cat, db)
 
 
 if __name__ == "__main__":

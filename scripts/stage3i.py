@@ -7,7 +7,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from stage3f_million import CATEGORIES
+CATEGORIES = ("Books", "Food", "日用品", "Home", "Tools")
 
 
 def load(cur, count, parts):
