@@ -9,6 +9,12 @@
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
 
+## PR #148 後の互換範囲（3M-01）
+
+- 単一Nativeのセッション拡張では、BEGIN直後の `CONSUME STREAM name` と複数表の確定、同一セッションの `SHOW LAST STREAM COMMIT` を提供する。Edgeと物理カタログの公開には時間差がある。
+- Pythonの通常実行は全件取得を維持する。追加の `execute_batches` はHTTPページ単位で読み、Arrow・Pandas・Polarsへの変換は順次消費する。TIMESTAMP_TZはUTC時刻と分オフセットの構造体を保持する。BIの反映型とSQL結果の物理型は区別する。
+- [TRY_TO_NUMERIC](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) はTRY_TO_NUMBER・TRY_TO_DECIMALと同じ文字列からの固定小数変換。既存の精度・小数桁制限と書式引数非対応を引き継ぐ。
+
 ## PR #146 後の互換範囲（段階3K-01）
 
 - COALESCEと2引数のNVL・IFNULLで、文字列と整数・固定小数の共通型を決める。文字列には整数13桁・小数5桁を見込み、符号付き64ビット整数との組合せはNUMBER(24,5)、NUMBER(38,0)との組合せはNUMBER(38,5)とする。整数表記の定数とBIGINTのみの場合は従来のBIGINTを維持する。精度は最大38桁。小数部を確保した結果、整数部が収まらない場合はエラー。空文字・符号だけの入力をゼロと扱わない。
@@ -1178,7 +1184,7 @@ DROP TASK collect_changes;
 - 単一Node Edge、共有エンジン、`SHIROKUMA_SESSION_TX=1`、`SHIROKUMA_TASK_COMMAND` 指定時の通常SQLセッションで提供する。明示トランザクション外、操作ID指定なし、引用符なしの完全修飾名。初回DDLとその対象の変更を並行させない。
 - `CREATE DYNAMIC TABLE GD.S.TOTALS TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS SELECT ID,COUNT(*) AS LINES,SUM(CENTS) AS NET FROM GD.S.ORDERS GROUP BY ID` は標準Stream、CTAS、定期MERGE Taskを順に作る。1〜1440分または整数分相当の秒指定（数字は最大4桁）。Stream名は出力名に `_LH_CHANGES` を付け、Task名は `LH_DT_` を前置する。定期処理は入力の変更を確認し、原本集約と変更キーを結合して置換する。
 - `SHOW DYNAMIC TABLES` は登録したTask名とIDが一致し、利用者から見えるTaskの状態をTask列形式で返す。`ALTER DYNAMIC TABLE GD.S.TOTALS REFRESH` はそのTaskを実行する。登録はEdgeのSQLiteに保存する。
-- **Snowflakeとの差異**　目標遅延は実行間隔に変換する。鮮度保証、依存グラフ、専用オブジェクトとしての権限・DROP、一括DDLの原子性は対象外。作成失敗時は作成済みの要素を逆順で削除するが、途中停止・削除失敗時には残ることがある。出力や内部Task・Streamを直接変更しない。Workers・Rust単体のSQL入口は非対応。
+- **Snowflakeとの差異**　目標遅延は実行間隔に変換する。同じ更新間隔の登録済み単一親をAFTERで連鎖し、SHOWで入力表と直接列依存を返す。鮮度保証、複数親の依存グラフ、専用オブジェクトとしての権限・DROP、一括DDLの原子性は対象外。作成失敗時は作成済みの要素を逆順で削除するが、途中停止・削除失敗時には残ることがある。出力や内部Task・Streamを直接変更しない。Workers・Rust単体のSQL入口は非対応。
 
 #### 9.13.3 Resource Monitor の契約（2-03）
 
