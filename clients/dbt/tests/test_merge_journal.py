@@ -45,3 +45,46 @@ def test_conflict(tmp_path):
     assert len(c.ops) == 2 and c.ops[0] != c.ops[1]
     assert apply_merge(*args)
     assert c.ops[2] == c.ops[1]
+
+
+def test_correct_only_rejected(tmp_path):
+    c = Cursor("OBJECT_NOT_FOUND")
+    path = tmp_path / "state"
+    with pytest.raises(Error):
+        apply_merge(c, "bad", path, "one", "scope")
+    with pytest.raises(ValueError):
+        apply_merge(c, "ok", path, "two", "scope")
+    with pytest.raises(ValueError):
+        apply_merge(c, "ok", path, "one", "scope", replace_rejected="wrong")
+    assert apply_merge(c, "ok", path, "one", "scope", replace_rejected="bad")
+    assert c.ops[0] != c.ops[1]
+    assert not apply_merge(c, "ok", path, "one", "scope")
+    assert apply_merge(c, "next", path, "two", "scope")
+
+
+@pytest.mark.parametrize("code", ["OPERATION_OUTCOME_UNKNOWN", "OPERATION_ID_EXPIRED"])
+def test_rejection_on_replay_is_not_proof(tmp_path, code):
+    c = Cursor(code, "OBJECT_NOT_FOUND")
+    args = (tmp_path / "state", "one", "scope")
+    for _ in range(2):
+        with pytest.raises(Error):
+            apply_merge(c, "old", *args)
+    with pytest.raises(ValueError):
+        apply_merge(c, "new", *args, replace_rejected="old")
+    assert apply_merge(c, "old", *args)
+    assert len(set(c.ops)) == 1
+
+
+def test_discard_requires_rejected_identity(tmp_path):
+    from merge_journal import discard_rejected
+
+    c = Cursor("SYNTAX_ERROR")
+    path = tmp_path / "journal"
+    with pytest.raises(Error):
+        apply_merge(c, "bad", path, "j", "s")
+    with pytest.raises(ValueError):
+        discard_rejected(c, path, "j", "other", "bad")
+    discard_rejected(c, path, "j", "s", "bad")
+    assert apply_merge(c, "ok", path, "next", "s")
+    with pytest.raises(ValueError):
+        discard_rejected(c, path, "next", "s", "ok")
