@@ -868,6 +868,26 @@ pub(crate) async fn evaluate(
         if policies.is_empty() {
             prune_shared(&mut old, &mut new);
         }
+        // Recovery may publish a fence before retrying COMPACT. The fence
+        // reuses its parent manifest list. Keep the actual comparison tasks
+        // and pinned end, but omit these no-op edges from UPDATE hints.
+        let mut chain = chain;
+        while let [rest @ .., last] = chain
+            && let Some(fence) = metadata.snapshot_by_id(*last)
+            && fence.summary().operation == iceberg::spec::Operation::Append
+            && fence
+                .summary()
+                .additional_properties
+                .iter()
+                .any(|(k, v)| k.starts_with("shirokuma.fence.") && v == "true")
+            && let Some(parent) = fence
+                .parent_snapshot_id()
+                .and_then(|id| metadata.snapshot_by_id(id))
+            && parent.manifest_list() == fence.manifest_list()
+            && parent.schema_id() == fence.schema_id()
+        {
+            chain = rest;
+        }
         let ranges = if policies.is_empty()
             && source.timestamp_zones.is_empty()
             && (1..=64).contains(&chain.len())
