@@ -19,7 +19,7 @@ EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
 SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
-SOURCES = "905c3a78e3a2882c40f8635f174aaf16e985476cece504453dec33e125f768e9"
+SOURCES = "4357502ec5fffea9b9b15cda17bee8d4a931a22778c4b2c9e2d478cbe6a9dbad"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 

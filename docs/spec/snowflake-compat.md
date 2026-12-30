@@ -534,7 +534,8 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 - 構文: `AT(TIMESTAMP => t)`、`AT(OFFSET => -秒)`、`AT(STATEMENT => 'query_id')`、`BEFORE(STATEMENT => 'query_id')`。テーブル名の直後に書く。
 - Icebergのスナップショットを選んで読む。`TIMESTAMP` と `OFFSET` は、その時刻以前で最新のスナップショット。`STATEMENT` は、そのクエリがコミットしたスナップショット（`AT` はコミット後、`BEFORE` はコミット直前）。クエリIDとスナップショットIDの対応は、コミット時に制御プレーンへ記録する。
-- 列定義は、時刻または相対秒で指定した時点で公開済みのものを使う。空表やデータ更新を伴わない列変更も対象とする。DMLのクエリIDで指定した場合は、直前・直後ともそのDMLで使った列定義を使う。テーブルの過去時点のCLONEにも同じ規則を適用する。
+- SQLの過去照会は文の束縛時に公開された列定義で、選択した時点の行を返す。[Snowflake AT / BEFORE](https://docs.snowflake.com/en/sql-reference/constructs/at-before) の現在定義の規則を採用。改名された列は新しい名前で読み、削除列は表示しない。同じ名前を再利用してもIcebergの列IDが違えば値を継承しない。過去に存在しなかった列は対応する型のNULL。DEFAULTを履歴へ補完する動作は未対応。型は対応する拡大の範囲で現在の型に合わせる。過去にNULLを含み得る列では現在のNOT NULLを根拠に過去の行を除外しない。
+- 過去のテーブル単体の[CLONE](https://docs.snowflake.com/en/sql-reference/sql/create-clone)では、時刻指定ならその時点で公開済みの列定義を使う。空表やデータ更新を伴わない列変更も対象。DMLのクエリID指定なら直前・直後ともそのDMLで使った定義で、BEFOREの行は親版から読む。SQLの現在列への投影は複製に適用しない。これは本製品の復元規則で、Snowflake実機との完全一致は未確認。
 - 保持期間（`DATA_RETENTION_TIME_IN_DAYS`）より古い時点を指定すると `TIME_TRAVEL_DATA_NOT_AVAILABLE`。
 - Time Travelで読む場合も、ポリシーは現在の定義で評価する（過去の時点のポリシーではない）。ポリシーのマッピングテーブルは、文の開始時点のものを読む（§4.3の13）。
 - 過去の時点のテーブルに、現在のポリシーが入力に使う列がない場合（列を後から追加した場合など）は、照会を `POLICY_VIOLATION` で拒否する。ポリシーを適用できないデータを返さない。
@@ -1441,7 +1442,8 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | ビュー | Icebergカタログには現れない | 同じく、Icebergカタログを直接読む外部エンジンからは見えない | definer/invokerとSecureの意味（§3.2） |
 | 監査のデータベース | `SNOWFLAKE.ACCOUNT_USAGE` | `SHIROKUMA.ACCOUNT_USAGE` | 他社の製品名を使わない |
 | 外部エンジンからの直接読み取り | Iceberg・カタログ連携で外部エンジンから読める | 初版では管理テーブルのデータファイルを読む資格情報を発行しない | マスク前の値と見えない行がファイルに含まれるため（§1の7） |
-| スキーマ変更をまたぐ過去照会 | [AT / BEFORE](https://docs.snowflake.com/en/sql-reference/constructs/at-before) は現在の表定義で過去データを返す | 内部で過去のschema IDを固定し、現ポリシーは列IDで解決 | 列追加・改名・削除・同名再作成時のSQL出力と履歴CLONEを3I-02で別々に照合する |
+| スキーマ変更をまたぐ過去照会 | 現在の表定義 | 管理表の公開済み列を列IDで解決。過去にないポリシー入力は拒否 | DEFAULTの補完は未対応。§7.1 |
+| 数値のビット論理演算 | [BITAND](https://docs.snowflake.com/en/sql-reference/functions/bitand)、[BITOR](https://docs.snowflake.com/en/sql-reference/functions/bitor)、[BITXOR](https://docs.snowflake.com/en/sql-reference/functions/bitxor)、[BITNOT](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | 第十三次でスカラー4関数の出力をBIGINTからNUMBER(38,0)に変更。PythonはDecimal、Arrowはdecimal128(38,0)。不正文字列はNULL、有効な数値の入力・結果が38桁を超えるとNUMERIC_VALUE_OUT_OF_RANGE | BINARYと左右のパディングは未対応。ビット集計の整数範囲は従来どおり |
 | 過去の時点のCLONE | データベース・スキーマも可 | 段階1Bではテーブル単体だけ | 名前と定義の履歴が要る（§7.2） |
 | ポリシー付きテーブルの全体置き換え | `TRUNCATE`・`INSERT OVERWRITE` が使える | 行アクセスポリシーのあるテーブルでは拒否 | 見えない行まで消えるため（§8.4） |
 | CLONEとポリシー | テーブル単体のCLONEは元のポリシーを参照する。スキーマ・データベースのCLONEでは、中のポリシーも複製され、複製先を指す | どのCLONEでも、ポリシーとマッピングテーブルは複製せず、複製先は元のポリシーを参照し続ける。継承した割り当ての解除には§4.3の14の権限が要り、参照されている元のポリシーは削除できない | 複製した人が保護を緩められないようにするため（§7.2） |
