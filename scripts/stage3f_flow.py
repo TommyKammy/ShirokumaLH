@@ -42,9 +42,14 @@ def dbt_runner(port, token, directory, *, events=False):
             "--vars",
             json.dumps({"initial": low == 0, "low": low, "high": high, "events": events}),
         ]
+        if name == "preflight":
+            args.extend(["--select", "event_inputs"])
         child = env.copy()
         child.pop("LH_DBT_PAUSE", None)
         child.pop("LH_DBT_OPERATION", None)
+        child.pop("LH_READ_BARRIER", None)
+        if events and name == "delta":
+            child["LH_READ_BARRIER"] = str(dest)
         if op:
             child["LH_DBT_OPERATION"] = op
         if interrupt:
@@ -73,8 +78,10 @@ def dbt_runner(port, token, directory, *, events=False):
         expected = {
             "seed": ["category_map"],
             "run": (["customer_history"] if events else []) + ["delta_months", "monthly"],
-            "test": ["keys", "reconcile"],
+            "test": (["event_inputs"] if events else []) + ["keys", "reconcile"],
         }[command]
+        if name == "preflight":
+            expected = ["event_inputs"]
         if sorted(r["unique_id"].split(".")[-1] for r in result["results"]) != expected:
             raise RuntimeError("incomplete dbt invocation")
         if not all(
@@ -86,9 +93,10 @@ def dbt_runner(port, token, directory, *, events=False):
         if command == "run":
             lineage = json.loads((folder / "lineage.json").read_text())["events"]
             model = next(e for e in lineage if e["table"] == "monthly")
-            if not events and model["origins"]["net_sales"] != ["mart_sales.net_sales"] or model[
-                "origins"
-            ]["code"] != ["category_map.code"]:
+            sources = ["mart_sales.net_sales"]
+            if events:
+                sources.extend(["sale_events.amount", "sale_events.kind"])
+            if model["origins"]["net_sales"] != sources or model["origins"]["code"] != ["category_map.code"]:
                 raise RuntimeError("incomplete lineage")
         return result
 

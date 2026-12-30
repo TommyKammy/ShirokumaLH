@@ -10,7 +10,7 @@ import shirokumalh as lh
 
 
 @contextmanager
-def readers(origin, pat, parts, users, cid, profile, versions, timings):
+def readers(origin, pat, parts, users, cid, profile, versions, timings, *, barrier=None):
     stop = Event()
     resume = Event()
     labels = ("python", "admin", "analyst2")
@@ -20,6 +20,7 @@ def readers(origin, pat, parts, users, cid, profile, versions, timings):
     def observe(name, query, index):
         current = 0
         while not stop.is_set():
+            pending = barrier is not None and (barrier / "ready").exists()
             restarting = resume.is_set()
             start = time.perf_counter()
             result = query()
@@ -28,6 +29,8 @@ def readers(origin, pat, parts, users, cid, profile, versions, timings):
                 current = 1
             elif current or result != versions[0][index]:
                 raise RuntimeError(f"{name}: partial version or regression")
+            if pending and not current:
+                (barrier / name).touch()
             samples[name].append((current, duration))
             if restarting and current:
                 seen[name].set()

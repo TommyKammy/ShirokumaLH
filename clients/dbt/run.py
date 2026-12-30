@@ -24,6 +24,17 @@ class DuckDBAdapter(BaseAdapter):
             # Local fault injection between server success and dbt acknowledgement.
             pause = os.getenv("LH_DBT_STAGE", "monthly")
             delta = statement.lower().startswith("insert overwrite into delta_months ")
+            if delta and os.getenv("LH_READ_BARRIER"):
+                import time
+                from pathlib import Path
+
+                barrier = Path(os.environ["LH_READ_BARRIER"])
+                (barrier / "ready").touch(exist_ok=False)
+                deadline = time.monotonic() + 20
+                while not all((barrier / user).exists() for user in ("python", "admin", "analyst2")):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("missing pre-publication read")
+                    time.sleep(0.02)
             if os.getenv("LH_DBT_PAUSE") and (
                 (op and pause == "monthly") or (delta and pause == "delta")
             ):
