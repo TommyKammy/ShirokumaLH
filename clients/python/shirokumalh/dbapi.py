@@ -432,10 +432,13 @@ class Connection:
             if not schema.equals(page.schema, check_metadata=False):
                 raise client_error(OperationalError, "Result pages have inconsistent schemas.",
                                    code="INVALID_RESPONSE", query_id=query_id)
+            headers = response.headers
+            del response
             yield page
-            if "x-shirokuma-next-page" not in response.headers:
+            del page
+            if "x-shirokuma-next-page" not in headers:
                 break
-            next_link = response.headers.get("x-shirokuma-next-page")
+            next_link = headers.get("x-shirokuma-next-page")
             if not isinstance(next_link, str) or not next_link:
                 raise client_error(
                     OperationalError,
@@ -951,13 +954,13 @@ class Cursor:
         """Yield Arrow-backed pandas frames without converting decimals to float."""
         import pandas as pd
 
-        return (batch.to_pandas(types_mapper=pd.ArrowDtype) for batch in self.fetch_arrow_batches())
+        return map(lambda batch: batch.to_pandas(types_mapper=pd.ArrowDtype), self.fetch_arrow_batches())
 
     def fetch_polars_batches(self) -> Iterator[Any]:
         """Yield Polars frames and retain the UTC/offset pair for zoned values."""
         import polars as pl
 
-        return (pl.from_arrow(_arrow.polars_batch(batch), rechunk=False) for batch in self.fetch_arrow_batches())
+        return map(lambda batch: pl.from_arrow(_arrow.polars_batch(batch), rechunk=False), self.fetch_arrow_batches())
 
     def _batches(self, request: str | None) -> Iterator[pa.RecordBatch]:
         while True:
@@ -974,6 +977,7 @@ class Cursor:
                     if self._client_request_id != request:
                         raise client_error(ProgrammingError, "Result was replaced.")
                 yield batch
+                del batch
             del page
 
     def fetchone(self) -> tuple[Any, ...] | None:

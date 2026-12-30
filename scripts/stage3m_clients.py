@@ -10,8 +10,10 @@ from stage3f_restart import admin_token
 
 
 def typed(port):
+    from datetime import UTC, datetime
     from decimal import Decimal
 
+    instant = datetime(2024, 1, 1, tzinfo=UTC)
     sql = """SELECT id, CAST(v AS NUMBER(38,0)) AS amount, TO_TIMESTAMP_TZ(z) AS stamp,txt
         FROM (VALUES (1,'99999999999999999999999999999999999999','2024-01-01T05:45:00+05:45','雪'),
         (2,'-1','2023-12-31T20:30:00-03:30','氷'),(3,NULL,NULL,NULL)) t(id,v,z,txt) ORDER BY id"""
@@ -23,6 +25,7 @@ def typed(port):
             assert c.description[1][4:6] == (38, 0)
             if mode == "rows":
                 rows = c.fetchall()
+                assert all(x[2] == instant for x in rows[:2])
                 assert [x[2].utcoffset().total_seconds() for x in rows[:2]] == [
                     20700,
                     -12600,
@@ -33,6 +36,10 @@ def typed(port):
                 if mode == "pandas":
                     import pyarrow as pa
 
+                    assert all(
+                        frame.dtypes.iloc[1].pyarrow_dtype == pa.decimal128(38, 0)
+                        for frame in frames
+                    )
                     rows = [
                         tuple(r.values())
                         for frame in frames
@@ -41,9 +48,13 @@ def typed(port):
                         ).to_pylist()
                     ]
                 else:
+                    import polars as pl
+
+                    assert all(frame.dtypes[1] == pl.Decimal(38, 0) for frame in frames)
                     rows = [r for frame in frames for r in frame.rows()]
                 assert [x[2]["__lh_offset_minutes"] for x in rows[:2]] == [345, -210]
-                assert rows[0][2]["__lh_utc_us"] == rows[1][2]["__lh_utc_us"]
+                assert rows[0][2]["__lh_utc_us"] == rows[1][2]["__lh_utc_us"] == instant
+            assert all(isinstance(r[1], Decimal) for r in rows[:2])
             assert [(x[0], x[1], x[3]) for x in rows] == [
                 (1, Decimal("9" * 38), "雪"),
                 (2, Decimal(-1), "氷"),
@@ -51,6 +62,10 @@ def typed(port):
             ]
             assert rows[2][2] is None
             print("TYPED", mode, flush=True)
+        c.execute_batches(sql, page_size=1)
+        next(c.fetch_arrow_batches())
+        c.close()
+        assert conn.cursor().execute("SELECT 1").fetchone() == (1,)
 
 
 def measure(port, mode, digits):
