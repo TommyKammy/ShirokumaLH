@@ -1,0 +1,188 @@
+"""Run dbt Core against a disposable Quickstart session."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from quickstart import check
+
+ROOT = Path(__file__).resolve().parents[1]
+MODELS = {"fact", "by_category"}
+TESTS = {"fact_keys", "category_counts", "reconcile"}
+DETAIL = "SELECT id,category,cents FROM {} ORDER BY id"
+GROUPS = "SELECT category,n,priced,total FROM by_category ORDER BY category"
+REFERENCE = "SELECT category,count(id),count(cents),sum(cents) FROM sales GROUP BY category ORDER BY category"
+
+
+def invoke(tmp, env, phase, variables, test=False):
+    project = tmp / "project"
+    dest = tmp / phase
+    cmd = [
+        sys.executable,
+        "-B",
+        str(ROOT / "clients/dbt/run.py"),
+        "test" if test else "run",
+        "--project-dir",
+        str(project),
+        "--profiles-dir",
+        str(tmp),
+        "--target-path",
+        str(dest),
+        "--log-path",
+        str(tmp / "logs"),
+        "--vars",
+        json.dumps(variables),
+    ]
+    if not test and not variables:
+        cmd.append("--full-refresh")
+    subprocess.run(cmd, cwd=tmp, env=env, check=True, timeout=150)
+    events = json.loads((dest / "lineage.json").read_text())["events"]
+    expected = TESTS if test else MODELS
+    if (
+        len(events) != len(expected)
+        or {e["node"].split(".")[-1] for e in events} != expected
+        or any(e["status"] != ("pass" if test else "success") for e in events)
+    ):
+        raise ValueError(f"Unexpected dbt results in {phase}")
+    print("PASS dbt", phase, sorted(expected), flush=True)
+    return events
+
+
+def snapshot(c, db, phase):
+    result = []
+    for sql, oracle in [
+        (DETAIL.format("fact"), DETAIL.format("sales")),
+        (GROUPS, REFERENCE),
+    ]:
+        rows = c.execute(sql).fetchall()
+        check(rows, db.execute(oracle).fetchall(), phase + " vs DuckDB")
+        result.append(rows)
+    return result
+
+
+def run_mart(port, token, c, db, tlc):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBT_")}
+    env.update(
+        PYTHONPATH=str(ROOT / "clients/python"),
+        LH_PORT=str(port),
+        LH_TOKEN=token,
+        LH_DBT_WAREHOUSE="WH",
+        DBT_SEND_ANONYMOUS_USAGE_STATS="false",
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        shutil.copytree(ROOT / "samples/quickstart/dbt", tmp / "project")
+        shutil.copy(ROOT / "clients/dbt/profiles.yml", tmp)
+        shutil.copy(ROOT / "clients/dbt/macros/quality.sql", tmp / "project/macros")
+        history = {}
+
+        def build(phase, variables):
+            events = invoke(tmp, env, phase, variables)
+            tests = invoke(tmp, env, phase + "_tests", variables, True)
+            history[phase] = snapshot(c, db, phase), events, tests
+            return history[phase]
+
+        initial, _, _ = build("initial", {})
+        late = 10001 if tlc else 1001
+        categories = {row[1] for row in initial[0][:3]}
+        new_category = max(row[0] for row in initial[1]) + 1
+        for sql in [
+            f"UPDATE sales SET cents=12345,category={new_category} WHERE id=1",
+            "UPDATE sales SET cents=NULL WHERE id=2",
+            "DELETE FROM sales WHERE id=3",
+            f"INSERT INTO sales VALUES ({late},{new_category},555)",
+        ]:
+            c.execute(sql)
+            db.execute(sql)
+        variables = {
+            "ids": [1, 2, 3, late],
+            "categories": sorted(categories | {new_category}),
+        }
+        incremental, _, _ = build("incremental", variables)
+        replay, _, _ = build("repeat", variables)
+        check(replay, incremental, "repeat")
+        for table in ("by_category", "fact"):
+            c.execute("DROP TABLE " + table)
+        rebuilt, _, _ = build("rebuilt", {})
+        check(rebuilt, incremental, "incremental vs rebuilt")
+        publish(tlc, history)
+
+
+def report_html(tlc, history):
+    name = "NYC TLC · 2019-01" if tlc else "合成売上"
+    stages = []
+    for phase, (data, events, tests) in history.items():
+        models = {e["table"]: e for e in events}
+        for table, parent, origins in [
+            (
+                "fact",
+                "source.quick_mart.raw.sales",
+                {
+                    "id": ["sales.id"],
+                    "category": ["sales.category"],
+                    "cents": ["sales.cents"],
+                },
+            ),
+            (
+                "by_category",
+                "model.quick_mart.fact",
+                {
+                    "category": ["sales.category"],
+                    "n": ["sales.id"],
+                    "priced": ["sales.cents"],
+                    "total": ["sales.cents"],
+                },
+            ),
+        ]:
+            if (
+                models[table]["parents"] != [parent]
+                or models[table]["origins"] != origins
+            ):
+                raise ValueError(f"Unexpected lineage: {models[table]}")
+        passed = {t["node"].split(".")[-1] for t in tests if t["status"] == "pass"}
+        if passed != TESTS:
+            raise ValueError("Incomplete quality checks")
+        stages.append(
+            f"<tr><th>{phase}</th><td>{len(data[0]):,}</td><td>{len(data[1])}</td>"
+            + "".join("<td>✓ 合格</td>" for _ in sorted(passed))
+            + "</tr>"
+        )
+    lines = "".join(
+        f"<li>{origin[0]} → {table}.{key}</li>"
+        for table in ("fact", "by_category")
+        for key, origin in models[table]["origins"].items()
+    )
+    totals = "".join(
+        f"<tr><th>{key}</th><td>{n:,}</td><td>{priced:,}</td><td>{total if total is not None else 'NULL'}</td></tr>"
+        for key, n, priced, total in data[1]
+    )
+    return f"""<!doctype html><html lang="ja"><meta charset="utf-8">
+<title>{name} | dbt</title>
+<style>body{{font:16px/1.7 system-ui;color:#143445;max-width:900px;margin:4% auto;padding:1rem}}
+h2{{margin-top:2rem}}table{{border-collapse:collapse;width:100%}}th,td{{padding:.55rem;border-bottom:1px solid #bed1db;text-align:right}}
+th:first-child{{text-align:left}}p,thead{{background:#e7f6f3;color:#095b52;padding:1em}}li{{font-family:monospace}}</style>
+<main><small>SHIROKUMALH / DBT QUICKSTART</small><h1>{name}</h1>
+<p>✓ 増分更新・再適用・全再構築の明細と集計が一致。各段階で DuckDB と照合済み。</p>
+<h2>品質検査</h2><table><thead><tr><th>工程</th><th>明細</th><th>区分</th><th>集計の妥当性</th><th>明細キー</th><th>件数照合</th></tr></thead>
+{"".join(stages)}</table>
+<h2>リネージュ</h2><p>sales（入力） → fact（明細） → by_category（集計）</p>
+全再構築時の値の由来。絞り込み・グループ化条件を除く。<ul>{lines}</ul>
+<h2>変更後の集計</h2>訂正・取消・遅着は模擬データです。追加区分は実在の支払方法を表しません。
+<table><thead><tr><th>区分</th><th>件数</th><th>金額あり</th><th>合計（セント）</th></tr></thead>{totals}</table></main></html>"""
+
+
+def publish(tlc, history):
+    out = ROOT / "target/demo-dbt"
+    if out.is_symlink() or out.parent.is_symlink():
+        raise ValueError("Unexpected report directory symlink")
+    out.mkdir(parents=True, exist_ok=True)
+    report = out / ("tlc.html" if tlc else "sales.html")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        path = Path(tmp) / report.name
+        path.write_text(report_html(tlc, history), encoding="utf-8")
+        path.replace(report)
+    print(f"PASS dbt lineage and quality: {report}", flush=True)

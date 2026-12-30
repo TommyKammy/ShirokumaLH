@@ -81,6 +81,11 @@ def run(port, mode):
         ):
             c.execute(sql)
         seed = load(c, db, mode.endswith("-tlc"))
+        if mode.startswith("demo-dbt"):
+            from quickstart_dbt import run_mart
+
+            run_mart(port, token, c, db, mode.endswith("-tlc"))
+            return
         if mode.startswith("demo-python"):
             from quickstart_notebook import run_notebook
 
