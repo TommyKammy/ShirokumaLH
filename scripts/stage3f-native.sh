@@ -285,7 +285,11 @@ run_edge() {
 start edge "$edge" run_edge
 if [[ "${1:-}" == --quickstart ]]; then
   [[ -n "$project" ]] || exit 2
-  PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2"
+  if [[ "$2" == demo-python* ]]; then
+    PYTHONPATH= python3 -B scripts/quickstart.py "$edge" "$2"
+  else
+    PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2"
+  fi
   exit 0
 fi
 if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then

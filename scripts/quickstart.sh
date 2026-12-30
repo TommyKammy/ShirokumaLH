@@ -13,7 +13,7 @@ check_mount() {
       exit 1
     }
 }
-if [[ "${1:-}" == clean || "${1:-}" == demo-tlc ]]; then
+if [[ "${1:-}" == clean || "${1:-}" == *-tlc ]]; then
   for entry in target "$cache" "$cache/01.parquet"; do
     [[ ! -L "$entry" ]] || { echo "Refusing symbolic link: $entry" >&2; exit 1; }
   done
@@ -53,6 +53,9 @@ case "${1:-}" in
     bash apps/edge/scripts/build-core.sh
     pnpm --dir apps/edge build:node
     exit 0 ;;
+  demo-python|demo-python-tlc)
+    runner+=(--with ./clients/python --with ./clients/bi --with pandas==3.1.2 --with polars==2.2.0 --with SQLAlchemy==1.4.54 --with nbclient==0.11.0 --with nbformat==5.11.1 --with ipykernel==7.4.0)
+    ;;
   demo|demo-test|demo-tlc|ci-test) ;;
   *) exit 2 ;;
 esac

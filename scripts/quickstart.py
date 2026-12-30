@@ -26,9 +26,8 @@ def compare(c, db, label):
             print("category | rows | cents", *actual, sep="\n")
 
 
-def load(c, db, tlc):
+def source(db, tlc):
     db.execute(f"CREATE TABLE sales ({COLUMNS})")
-    c.execute(f"CREATE TABLE sales ({COLUMNS})")
     if tlc:
         from pathlib import Path
 
@@ -48,7 +47,12 @@ def load(c, db, tlc):
     else:
         db.execute("""INSERT INTO sales SELECT i, i%4,
                  CASE WHEN i%97=0 THEN NULL ELSE 100+i%500 END FROM range(1,1001) t(i)""")
-    rows = db.execute(ALL).fetchall()
+    return db.execute(ALL).fetchall()
+
+
+def load(c, db, tlc):
+    rows = source(db, tlc)
+    c.execute(f"CREATE TABLE sales ({COLUMNS})")
     if len(rows) != (10000 if tlc else 1000):
         raise RuntimeError("Unexpected source length")
     for start in range(0, len(rows), 250):
@@ -76,7 +80,12 @@ def run(port, mode):
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
         ):
             c.execute(sql)
-        seed = load(c, db, mode == "demo-tlc")
+        seed = load(c, db, mode.endswith("-tlc"))
+        if mode.startswith("demo-python"):
+            from quickstart_analysis import analyze
+
+            analyze(port, mode.endswith("-tlc"))
+            return
         compare(c, db, "initial")
         db.execute("CREATE TABLE baseline AS SELECT * FROM sales")
         c.execute("CREATE TABLE baseline CLONE sales")
