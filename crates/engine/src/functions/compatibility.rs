@@ -338,7 +338,9 @@ impl ScalarUDFImpl for Compatible {
 
     fn return_type(&self, types: &[DataType]) -> DFResult<DataType> {
         let text = |ty: &DataType| is_string_like(ty) || *ty == DataType::Null;
-        let integer = |ty: &DataType| ty.is_integer() || *ty == DataType::Null;
+        let integer = |ty: &DataType| {
+            ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null)
+        };
         match (&self.op, types) {
             (Operation::Initcap | Operation::Translate, args) if args.iter().all(text) => {
                 Ok(DataType::Utf8)
@@ -459,10 +461,8 @@ impl ScalarUDFImpl for Compatible {
                     first @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)),
                     amount,
                 ],
-            ) if amount.is_integer() || *amount == DataType::Null => Ok(first.clone()),
-            (Operation::AddMonths, [DataType::Null, amount])
-                if amount.is_integer() || *amount == DataType::Null =>
-            {
+            ) if integer(amount) => Ok(first.clone()),
+            (Operation::AddMonths, [DataType::Null, amount]) if integer(amount) => {
                 Ok(DataType::Date32)
             }
             (
@@ -484,24 +484,20 @@ impl ScalarUDFImpl for Compatible {
                     | DataType::Null,
                 ],
             ) => Ok(DataType::Int64),
-            (Operation::TimeFromParts, [_, _, _] | [_, _, _, _])
-                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
-            {
+            (Operation::TimeFromParts, [_, _, _] | [_, _, _, _]) if types.iter().all(integer) => {
                 Ok(DataType::Time64(TimeUnit::Microsecond))
             }
             (Operation::TimestampFromParts, [_, _, _, _, _, _] | [_, _, _, _, _, _, _])
-                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
+                if types.iter().all(integer) =>
             {
                 Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
             }
-            (Operation::DateFromParts, [_, _, _])
-                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
-            {
+            (Operation::DateFromParts, [_, _, _]) if types.iter().all(integer) => {
                 Ok(DataType::Date32)
             }
             (Operation::TryDouble, [a]) if text(a) => Ok(DataType::Float64),
             (Operation::SplitPart | Operation::Strtok, [a, b, pos])
-                if text(a) && text(b) && (pos.is_integer() || *pos == DataType::Null) =>
+                if text(a) && text(b) && integer(pos) =>
             {
                 Ok(DataType::Utf8)
             }
@@ -630,7 +626,7 @@ impl ScalarUDFImpl for Compatible {
                                 engine_error(invalid_type("Expected a date or timestamp"))
                             })?;
                         let result = if self.op == Operation::AddMonths {
-                            let amount = i64::try_from(arg.cast_to(&DataType::Int64)?)?;
+                            let amount = integer_arg(&arg)?;
                             add_calendar_months(value, amount).map_err(engine_error)?
                         } else {
                             let day = arg.try_as_str().flatten().ok_or_else(|| {
@@ -678,9 +674,7 @@ impl ScalarUDFImpl for Compatible {
                             0
                         };
                         for (a, n) in arrays.iter().zip(&mut parts[start..]) {
-                            *n = i64::try_from(
-                                ScalarValue::try_from_array(a, i)?.cast_to(&DataType::Int64)?,
-                            )?;
+                            *n = integer_arg(&ScalarValue::try_from_array(a, i)?)?;
                         }
                         clock_from_parts(parts, start == 0).map_err(engine_error)?
                     }
@@ -693,11 +687,7 @@ impl ScalarUDFImpl for Compatible {
                     {
                         ScalarValue::Date32(None)
                     } else {
-                        let part = |a: &ArrayRef| {
-                            i64::try_from(
-                                ScalarValue::try_from_array(a, i)?.cast_to(&DataType::Int64)?,
-                            )
-                        };
+                        let part = |a: &ArrayRef| integer_arg(&ScalarValue::try_from_array(a, i)?);
                         let date = date_from_parts(
                             part(&arrays[0])?,
                             part(&arrays[1])?,
@@ -825,7 +815,7 @@ impl ScalarUDFImpl for Compatible {
                         (Some((s, delimiter)), pos) if !pos.is_null() => {
                             let n = match pos {
                                 ScalarValue::UInt64(Some(n)) => i128::from(n),
-                                _ => i128::from(i64::try_from(pos.cast_to(&DataType::Int64)?)?),
+                                _ => i128::from(integer_arg(&pos)?),
                             };
                             if self.op == Operation::Strtok {
                                 n.checked_sub(1)
@@ -1036,7 +1026,7 @@ fn text_operation(
             // string offset or output budget on this target.
             return Ok(usize::try_from(n).unwrap_or(usize::MAX));
         }
-        let n = i64::try_from(args[i].cast_to(&DataType::Int64)?)?;
+        let n = integer_arg(&args[i])?;
         usize::try_from(n).map_err(|_| invalid())
     };
     let mut reserve = |size: usize| -> DFResult<()> {
@@ -1050,7 +1040,7 @@ fn text_operation(
             let limit = match args.get(2) {
                 None => usize::MAX,
                 Some(ScalarValue::UInt64(Some(n))) => usize::try_from(*n).unwrap_or(usize::MAX),
-                Some(v) => i64::try_from(v.cast_to(&DataType::Int64)?)?.max(0) as usize,
+                Some(v) => integer_arg(v)?.max(0) as usize,
             };
             return Ok(ScalarValue::Int64(Some(
                 edit_distance(text(0)?, text(1)?, limit)? as i64,
@@ -1439,6 +1429,18 @@ fn rounded_flag(v: ScalarValue) -> DFResult<Option<bool>> {
     }))
 }
 
+fn integer_arg(v: &ScalarValue) -> DFResult<i64> {
+    if let ScalarValue::Decimal128(Some(n), _, 0) = v {
+        return i64::try_from(*n).map_err(|_| {
+            engine_error(EngineError::new(
+                ErrorCode::NumericValueOutOfRange,
+                "Integer argument exceeds BIGINT",
+            ))
+        });
+    }
+    i64::try_from(v.cast_to(&DataType::Int64)?)
+}
+
 fn bit_result(value: Option<i128>) -> DFResult<ScalarValue> {
     if value.is_some_and(|v| v.unsigned_abs() >= 10u128.pow(38)) {
         return Err(engine_error(EngineError::new(
@@ -1454,7 +1456,17 @@ fn wide_integer(v: ScalarValue) -> DFResult<Option<i128>> {
         return Ok(None);
     }
     if let Some(text) = v.try_as_str().flatten() {
-        return Ok(decimal(text, 38, 0));
+        if let Some(n) = decimal(text, 38, 0) {
+            return Ok(Some(n));
+        }
+        // Only classify the failed parse. The exact value never goes through f64.
+        if text.trim().parse::<f64>().is_ok() && text.bytes().any(|b| b.is_ascii_digit()) {
+            return Err(engine_error(EngineError::new(
+                ErrorCode::NumericValueOutOfRange,
+                "Bit input exceeds NUMBER(38,0)",
+            )));
+        }
+        return Ok(None);
     }
     if let ScalarValue::Decimal128(Some(n), _, scale @ 0..=38) = v {
         let d = 10i128.pow(scale as u32);

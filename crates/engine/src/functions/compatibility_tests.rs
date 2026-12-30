@@ -892,6 +892,10 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
         &[Some("1"), Some("0"), None]).await;
     assert!(query("SELECT BITNOT(1,2)").await.is_err());
     for sql in [
+        "SELECT BITAND('1e38',1)",
+        "SELECT BITXOR('99999999999999999999999999999999999999.5',1)",
+        "SELECT SPACE(BITSHIFTLEFT(1,80))",
+        "SELECT SPLIT_PART('a,b',',',BITSHIFTLEFT(1,80))",
         "SELECT BITNOT('99999999999999999999999999999999999999')",
         "SELECT BITOR(BITSHIFTLEFT(1,126),BITSHIFTLEFT(1,125))",
     ] {
@@ -900,4 +904,10 @@ async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
             ErrorCode::NumericValueOutOfRange
         );
     }
+}
+
+#[tokio::test]
+async fn scalar_bits_can_feed_integer_arguments() {
+    check("SELECT SPLIT_PART('a,b',',',BITAND(3,1)),STRTOK('a b',' ',BITOR(2,0)),SPACE(BITXOR(3,1)),BITNOT('oops')",
+          &[Some("a"),Some("b"),Some("  "),None]).await;
 }
