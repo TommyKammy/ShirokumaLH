@@ -4150,13 +4150,21 @@ async fn maintain_rewrite_with_budget(
     let input_files = tasks.len();
     let input_bytes = tasks.iter().map(|t| t.file_size_in_bytes()).sum::<u64>();
     let io = table.file_io();
+    // Prefetched batches sit outside BatchGroup. A compressed file size is
+    // only a heuristic, so also bound rows and avoid delete readers.
+    let small = order_override.is_none()
+        && tasks.iter().all(|task| {
+            task.file_size_in_bytes() <= 4 * 1024 * 1024
+                && task.record_count().is_some_and(|n| n <= 100_000)
+                && task.deletes().is_empty()
+        });
     let readers = futures::stream::iter(tasks)
         .map(|task| async move {
             let mut rows = dml::read_task(task, io.clone())?;
             let first = rows.next().await;
             Ok::<_, EngineError>((first, rows))
         })
-        .buffered(if order_override.is_none() { 4 } else { 1 });
+        .buffered(if small { 4 } else { 1 });
     futures::pin_mut!(readers);
     while let Some(opened) = readers.next().await {
         let (first, rest) = opened?;
