@@ -19,64 +19,100 @@ pub(super) fn small_scan(files: &[&Arc<FilePart>]) -> bool {
 #[derive(Default)]
 pub(crate) struct Cache(Mutex<VecDeque<Entry>>, pub(crate) Recent);
 
-// Bounded, advisory only. A recent rewrite of an immutable path makes
-// speculative encoding likely to be discarded at lease acquisition.
+// Scoped to the live write preparation. Abandoning the scan drops its
+// registration, so no timeout or global suppression across tables is needed.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Recent(Arc<Mutex<Footprint>>);
+pub(crate) struct Recent(Arc<Mutex<Vec<std::sync::Weak<Footprint>>>>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Footprint {
-    files: VecDeque<(String, Instant)>,
-    broad: Option<Instant>,
+    table: uuid::Uuid,
+    snapshot: Option<i64>,
+    files: std::sync::OnceLock<Vec<String>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Admission {
+    registry: Recent,
+    footprint: Arc<Footprint>,
 }
 
 impl Recent {
-    pub(super) fn admit(&self, paths: &[&str], preview: bool) -> bool {
-        let Ok(mut q) = self.0.lock() else {
-            return !preview;
-        };
-        let window = Duration::from_secs(2);
-        q.files.retain(|(_, t)| t.elapsed() < window);
-        if preview {
-            return !paths.is_empty()
-                && !q.broad.is_some_and(|t| t.elapsed() < window)
-                && !q
-                    .files
-                    .iter()
-                    .any(|(path, _)| paths.contains(&path.as_str()));
+    pub(crate) fn register(
+        &self,
+        table: uuid::Uuid,
+        snapshot: Option<i64>,
+        preview: bool,
+    ) -> Admission {
+        let footprint = Arc::new(Footprint {
+            table,
+            snapshot,
+            files: Default::default(),
+        });
+        if !preview && let Ok(mut active) = self.0.lock() {
+            active.retain(|w| w.strong_count() > 0);
+            active.push(Arc::downgrade(&footprint));
         }
-        // Never use a truncated set as proof of disjointness. This only
-        // gates speculation; actual writes always revalidate their inputs.
-        let now = Instant::now();
-        if paths.len() > 32 {
-            q.broad = Some(now);
+        Admission {
+            registry: self.clone(),
+            footprint,
+        }
+    }
+}
+
+impl Admission {
+    pub(super) fn admit(&self, paths: &[&str], preview: bool) -> bool {
+        if !preview {
+            // 33 paths is a sentinel for an unbounded footprint.
+            self.footprint
+                .files
+                .get_or_init(|| paths.iter().take(33).map(|s| s.to_string()).collect());
             return true;
         }
-        for path in paths {
-            q.files.retain(|(p, _)| p != path);
-            if q.files.len() >= 32 {
-                q.broad = Some(now);
-                q.files.pop_front();
+        let Ok(active) = self.registry.0.lock() else {
+            return false;
+        };
+        let mut found = false;
+        for writer in active.iter().filter_map(std::sync::Weak::upgrade) {
+            if writer.table != self.footprint.table {
+                continue;
             }
-            q.files.push_back((path.to_string(), now));
+            let Some(files) = writer.files.get() else {
+                return false;
+            };
+            if writer.snapshot != self.footprint.snapshot
+                || files.len() > 32
+                || files.iter().any(|p| paths.contains(&p.as_str()))
+            {
+                return false;
+            }
+            found = true;
         }
-        true
+        found && !paths.is_empty()
     }
 }
 
 #[test]
 fn hot_file_suppresses_preview_only() {
-    let recent = Recent::default();
-    assert!(recent.admit(&["file1"], false));
-    assert!(!recent.admit(&["file2", "file1"], true));
-    assert!(recent.admit(&["file1"], false));
-    assert!(recent.admit(&["file2"], true));
-    assert!(recent.admit(&["file2", "file3", "file4"], false));
-    assert!(!recent.admit(&["file4"], true));
-    assert!(recent.admit(&["file5"], true));
-    assert!(recent.admit(&["wide"; 33], false));
-    assert!(!recent.admit(&["file5"], true));
-    assert!(recent.admit(&["file5"], false));
+    let registry = Recent::default();
+    let id = uuid::Uuid::nil();
+    let preview = registry.register(id, Some(1), true);
+    assert!(!preview.admit(&["x"], true));
+    let write = registry.register(id, Some(1), false);
+    assert!(!preview.admit(&["x"], true));
+    assert!(write.admit(&["a", "b", "c"], false));
+    assert!(!preview.admit(&["x", "c"], true));
+    let other = registry.register(uuid::Uuid::now_v7(), Some(1), false);
+    assert!(other.admit(&["wide"; 33], false));
+    assert!(preview.admit(&["x"], true));
+    assert!(!registry.register(id, Some(2), true).admit(&["x"], true));
+    let wide = registry.register(id, Some(1), false);
+    assert!(wide.admit(&["wide"; 33], false));
+    assert!(!preview.admit(&["x"], true));
+    drop(wide);
+    assert!(preview.admit(&["x"], true));
+    drop(write);
+    assert!(!preview.admit(&["x"], true));
 }
 
 struct Entry {

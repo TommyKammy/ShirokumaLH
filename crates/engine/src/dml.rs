@@ -244,7 +244,7 @@ pub struct RawFiles {
     candidates: Option<crate::pinned::PinnedTable>,
     complete: Option<Arc<CompleteFiles>>,
     pub(crate) preview: bool,
-    pub(crate) recent: Option<staged::Recent>,
+    pub(crate) recent: Option<staged::Admission>,
 }
 
 impl RawFiles {

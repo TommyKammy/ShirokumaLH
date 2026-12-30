@@ -4563,7 +4563,13 @@ fn prepare_rewrite<'a>(
             .collect::<Result<Vec<_>>>()?;
         crate::access::record_modified(&target.name, modified);
         raw.recent = match mode {
-            dml::staged::Mode::Preview(c) | dml::staged::Mode::Write(Some(c)) => Some(c.1.clone()),
+            dml::staged::Mode::Preview(c) | dml::staged::Mode::Write(Some(c)) => {
+                Some(c.1.register(
+                    table.metadata().uuid(),
+                    target.pinned.version().snapshot_id,
+                    matches!(mode, dml::staged::Mode::Preview(_)),
+                ))
+            }
             _ => None,
         };
         raw.preview = matches!(mode, dml::staged::Mode::Preview(_));
