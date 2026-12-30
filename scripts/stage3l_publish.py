@@ -8,7 +8,7 @@ from threading import Event
 
 import shirokumalh as lh
 from stage3f_restart import admin_token
-from stage3l_quality import adjustments
+from stage3l_quality import adjustments, settlement_lineage
 
 TABLES = ("sales", "refunds", "inventory", "progress")
 READ = """SELECT s.val,r.val,i.val,p.val FROM sales s JOIN refunds r ON s.id=r.id
@@ -76,6 +76,13 @@ def run(port, phase, path):
             else:
                 raise AssertionError("over-refund accepted")
             assert len(b.execute("SELECT * FROM events").fetchall()) == 1
+            a.execute("UPDATE adjustments SET refund=NULL WHERE id=1")
+            try:
+                stage(a)
+            except ValueError as e:
+                assert "missing" in str(e)
+            else:
+                raise AssertionError("NULL refund accepted")
             a.execute("UPDATE adjustments SET refund=10 WHERE id=1")
             stage(a)
             assert snapshot() == 0
@@ -89,6 +96,10 @@ def run(port, phase, path):
             a.execute("COMMIT", operation_id=path.read_text())
             assert snapshot() == 1
             assert b.execute("SELECT id FROM events").fetchall() == [(2,)]
+        paths = settlement_lineage(a.execute("SHOW LAST STREAM COMMIT").fetchall())
+        assert paths["SALES.VAL"][0] == path.read_text()
+        assert paths["INVENTORY.VAL"][2] == "EVENTS.UNITS"
+        assert b.execute("SHOW LAST STREAM COMMIT").fetchall() == []
         done = Event()
         ready = Event()
 

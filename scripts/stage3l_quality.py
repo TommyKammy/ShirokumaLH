@@ -22,3 +22,34 @@ def adjustments(rows, last_order):
     if max(seen) != last_order + len(seen):
         raise ValueError("missing order in settlement sequence")
     return -refund, refund, units, len(seen)
+
+
+def settlement_lineage(receipt):
+    """Trace the four published values to the exact consumed input interval."""
+    source_columns = {
+        "SALES": "REFUND",
+        "REFUNDS": "REFUND",
+        "INVENTORY": "UNITS",
+        "PROGRESS": "ID",
+    }
+    if len(receipt) != 4 or len({tuple(row[:4]) for row in receipt}) != 1:
+        raise ValueError("incomplete or mixed commit")
+    paths = {}
+    for operation, stream, start, end, target, snapshot in receipt:
+        if (
+            target not in source_columns
+            or target + ".VAL" in paths
+            or not snapshot
+            or not end
+        ):
+            raise ValueError("invalid target or snapshot")
+        paths[target + ".VAL"] = (
+            operation,
+            snapshot,
+            stream + "." + source_columns[target],
+            start,
+            end,
+        )
+    if len(paths) != 4:
+        raise ValueError("duplicate target")
+    return paths

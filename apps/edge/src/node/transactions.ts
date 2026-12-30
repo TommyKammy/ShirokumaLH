@@ -18,6 +18,7 @@ interface Batch {
   pending?: string;
   releaseInterval?: string;
   prepared?: string;
+  outputs?: Record<string,string>;
   confirmed?: import("../core/types").AtomicChange[];
   aborted?: boolean;
   touched?: number;
@@ -46,6 +47,7 @@ function groups(core: CoreWasm, statements: string[]) {
 export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic, dynamic = false) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
+  db.exec("CREATE TABLE IF NOT EXISTS interval_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, outputs TEXT NOT NULL, PRIMARY KEY(id,operation))");
   db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
   const directBusy = new Set<string>();
   // Point increments share the durable UPDATE queue (including its preview
@@ -60,6 +62,12 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
+    const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
+    if (!row && !allowed && !operation && cmd === "SHOW LAST STREAM COMMIT") {
+      const receipt=db.prepare("SELECT outputs FROM interval_receipts WHERE id=? AND context=? ORDER BY rowid DESC LIMIT 1").get(key,context);
+      const columns=["OPERATION","STREAM","START_SNAPSHOT","END_SNAPSHOT","TARGET","TARGET_SNAPSHOT"].map(name=>({name,type:"text"}));
+      return Response.json({columns,rows:receipt?JSON.parse(String(receipt.outputs)):[]});
+    }
     if (!row && !begin && !(cmd === "COMMIT" && operation)) {
       const plan = dynamic && dynamicPlan(sql);
       if (plan) {
@@ -119,7 +127,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       db.prepare("INSERT OR REPLACE INTO point_batches VALUES (?,?)").run(key, JSON.stringify({ ...batch, touched: clock() }));
     };
     const clear = () => db.prepare("DELETE FROM point_batches WHERE id=?").run(key);
-    const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
+
     try {
       // Reuse the ledger path (including its authorization checks) on lost replies.
       if (cmd === "COMMIT" && !operation && row)
@@ -258,10 +266,16 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                     !bindings.every(b=>ack.changes!.some(c=>"t_"+c.table===(b as Record<string,unknown>).table))) throw unknown();
                 // A crash after publishing the pins must not require rebinding
                 // the old version. Only a verified engine reply reaches here.
+                if(state.input) state.outputs=Object.fromEntries(bindings.map(b=>[String((b as Record<string,unknown>).table),b.name]));
                 state.confirmed = ack.changes;
                 save(state);
               }
               try { atomic.account.publishAtomic(id,state.confirmed,state.input?.stream); } catch { throw unknown(); }
+              if(state.input && state.outputs){
+                const {name,start,end}=state.input;
+                const rows=state.confirmed.map(c=>[id,name,start,end,state.outputs!["t_"+c.table],c.snapshot]);
+                db.prepare("INSERT OR IGNORE INTO interval_receipts VALUES (?,?,?,?)").run(key,id,context,JSON.stringify(rows));
+              }
               db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)").run(key,id,context,"ATOMIC");
               clear();
               return await run("COMMIT");
