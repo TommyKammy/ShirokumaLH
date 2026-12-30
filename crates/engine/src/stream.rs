@@ -209,6 +209,88 @@ impl SnapshotRead<'_> {
 
     // As in rewrite_file, positions are relative to the physical file,
     // not the batch. Stop polling once the changed span has been read.
+    // A managed, order-preserving UPDATE supplies physical row positions.
+    // Never decode evolved types or missing fields outside the Iceberg reader.
+    async fn projected_span(
+        &self,
+        task: &FileScanTask,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        use datafusion::parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+        use futures::TryStreamExt;
+        use iceberg::{arrow::ArrowFileReader, io::FileMetadata};
+        if task.start() != 0 || task.length() != task.file_size_in_bytes() {
+            return Ok(None);
+        }
+        let input = self.table.file_io().new_input(task.data_file_path())?;
+        let reader = ArrowFileReader::new(
+            FileMetadata {
+                size: task.file_size_in_bytes(),
+            },
+            input.reader().await?,
+        );
+        let err = |_| EngineError::internal("Cannot read Stream Parquet span");
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(err)?;
+        if Some(builder.metadata().file_metadata().num_rows() as u64) != task.record_count() {
+            return Ok(None);
+        }
+        let mut roots = Vec::new();
+        for field in self.physical_schema.fields() {
+            let Some(id) = field.metadata().get(FIELD_ID_KEY) else {
+                return Ok(None);
+            };
+            let Some(pos) = builder.schema().fields().iter().position(|f| {
+                f.metadata().get(FIELD_ID_KEY) == Some(id)
+                    && f.data_type() == field.data_type()
+                    && !f.data_type().is_nested()
+            }) else {
+                return Ok(None);
+            };
+            roots.push(pos);
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        let mut start = 0;
+        let mut skip = 0;
+        let mut groups = vec![];
+        for (i, group) in builder.metadata().row_groups().iter().enumerate() {
+            let end = start + group.num_rows() as usize;
+            if end > lo && start < hi {
+                if groups.is_empty() {
+                    skip = lo - start;
+                }
+                groups.push(i);
+            }
+            start = end;
+        }
+        if std::env::var_os("LH_DELTA_COST").is_some() {
+            eprintln!(
+                "stream span groups={}/{} columns={}/{}",
+                groups.len(),
+                builder.metadata().num_row_groups(),
+                self.physical_schema.fields().len(),
+                builder.schema().fields().len()
+            );
+        }
+        let mut batches = builder
+            .with_projection(mask)
+            .with_row_groups(groups)
+            .with_offset(skip)
+            .with_limit(hi - lo)
+            .build()
+            .map_err(err)?;
+        let mut out = vec![];
+        while let Some(batch) = batches.try_next().await.map_err(err)? {
+            out.push(dml::align(&batch, self.physical_schema)?);
+        }
+        if out.iter().map(RecordBatch::num_rows).sum::<usize>() != hi - lo {
+            return Err(EngineError::internal("Incomplete projected Stream span"));
+        }
+        Ok(Some(out))
+    }
+
     async fn read_interval(
         &self,
         task: FileScanTask,
@@ -216,6 +298,9 @@ impl SnapshotRead<'_> {
         hi: usize,
     ) -> Result<Vec<RecordBatch>> {
         use futures::StreamExt;
+        if let Some(rows) = self.projected_span(&task, lo, hi).await? {
+            return Ok(rows);
+        }
         let mut stream = dml::read_task(task, self.table.file_io().clone())?;
         let mut start = 0;
         let mut result = vec![];
@@ -592,8 +677,13 @@ pub(crate) async fn evaluate(
                     && b.deletes().is_empty()
                     && a.key_metadata().is_none()
                     && b.key_metadata().is_none()
-                    && a.project_field_ids() == b.project_field_ids()
-                    && a.schema() == b.schema()
+                    // Older files can still contain dropped fields. Restrict
+                    // positional reads to unchanged live field IDs and types.
+                    && b.project_field_ids().iter().all(|id| {
+                        a.project_field_ids().contains(id)
+                            && a.schema().field_by_id(*id).is_some()
+                            && a.schema().field_by_id(*id)==b.schema().field_by_id(*id)
+                    })
                     && a.record_count() == b.record_count() =>
             {
                 metadata

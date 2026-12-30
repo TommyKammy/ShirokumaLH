@@ -903,6 +903,7 @@ fn parquet_properties(schema: &Schema, identity: Option<i32>) -> WriterPropertie
         return WriterProperties::default();
     };
     WriterProperties::builder()
+        .set_max_row_group_row_count(Some(131_072))
         .set_column_dictionary_enabled(ColumnPath::new(vec![field.name.clone()]), false)
         .build()
 }
