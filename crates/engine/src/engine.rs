@@ -4145,8 +4145,22 @@ async fn maintain_rewrite_with_budget(
     let read_schema = maintain_read_schema(table.metadata(), vectors)?;
     let mut group = dml::BatchGroup::new();
     let mut files = Vec::new();
-    for task in &tasks {
-        let mut stream = dml::read_task(task.clone(), table.file_io().clone())?;
+    // Overlap opening small Parquet files, preserving scan order and the
+    // existing group budget. Never materialize a whole file for prefetch.
+    let input_files = tasks.len();
+    let input_bytes = tasks.iter().map(|t| t.file_size_in_bytes()).sum::<u64>();
+    let io = table.file_io();
+    let readers = futures::stream::iter(tasks)
+        .map(|task| async move {
+            let mut rows = dml::read_task(task, io.clone())?;
+            let first = rows.next().await;
+            Ok::<_, EngineError>((first, rows))
+        })
+        .buffered(if order_override.is_none() { 4 } else { 1 });
+    futures::pin_mut!(readers);
+    while let Some(opened) = readers.next().await {
+        let (first, rest) = opened?;
+        let mut stream = futures::stream::iter(first).chain(rest);
         while let Some(batch) = stream.next().await {
             let batch = dml::align(&batch?, &read_schema)?;
             if batch.num_rows() == 0 {
@@ -4191,8 +4205,8 @@ async fn maintain_rewrite_with_budget(
     if std::env::var_os("SHIROKUMA_TRACE_REWRITES").is_some() {
         eprintln!(
             "maintenance files={} bytes={} output_files={} output_bytes={}",
-            tasks.len(),
-            tasks.iter().map(|t| t.file_size_in_bytes()).sum::<u64>(),
+            input_files,
+            input_bytes,
             files.len(),
             files.iter().map(|f| f.file_size_in_bytes()).sum::<u64>()
         );
