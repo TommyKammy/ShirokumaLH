@@ -207,21 +207,136 @@ impl SnapshotRead<'_> {
         self.decode(batches).await
     }
 
-    async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<SnapshotRows> {
+    async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<Vec<RecordBatch>> {
         let mut batches = Vec::new();
         for task in tasks {
             batches
                 .extend(dml::read_file(&task, self.table.file_io(), self.physical_schema).await?);
         }
-        // Standard streams without guards or timestamp views can compare
-        // physical rows directly. Append-only reads still use decode().
-        if self.policies.is_empty() && self.zones.is_empty() {
-            return Ok(SnapshotRows {
-                raw: rows_from_batches(&batches, self.hidden_id, self.hidden_name, self.user)?,
-                visible: Default::default(),
-            });
+        Ok(batches)
+    }
+
+    // Borrow row IDs and retain only their physical batch and row positions.
+    // Never assume that rewrites preserve file order or row positions.
+    fn positions<'b>(&self, batches: &'b [RecordBatch]) -> Result<Vec<(&'b str, usize, usize)>> {
+        let mut idx = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+        for (b, batch) in batches.iter().enumerate() {
+            let column = batch
+                .schema()
+                .fields()
+                .iter()
+                .position(|f| is_hidden(f, self.hidden_id, self.hidden_name))
+                .ok_or_else(|| EngineError::internal("Missing stream row identity column"))?;
+            let ids = batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| EngineError::internal("Invalid stream row identity column"))?;
+            if ids.null_count() != 0 {
+                return Err(EngineError::internal("Missing stream row identity value"));
+            }
+            idx.extend((0..ids.len()).map(|i| (ids.value(i), b, i)));
         }
-        self.decode(batches).await
+        idx.sort_unstable_by_key(|v| v.0);
+        if idx.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(EngineError::internal(
+                "Duplicate row identity in stream source",
+            ));
+        }
+        Ok(idx)
+    }
+
+    fn indexed_diff(
+        &self,
+        old: &[RecordBatch],
+        new: &[RecordBatch],
+        out: &mut Vec<OutputRow>,
+    ) -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use std::cmp::Ordering;
+        let project = |batches: &[RecordBatch]| -> Result<Vec<Vec<ArrayRef>>> {
+            batches
+                .iter()
+                .map(|batch| {
+                    self.user
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            let c = batch.column(batch.schema().index_of(field.name())?);
+                            if c.data_type() == field.data_type() {
+                                Ok(c.clone())
+                            } else {
+                                Ok(cast_with_options(
+                                    c,
+                                    field.data_type(),
+                                    &CastOptions {
+                                        safe: false,
+                                        ..Default::default()
+                                    },
+                                )?)
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let left = project(old)?;
+        let right = project(new)?;
+        let mut a = self.positions(old)?.into_iter().peekable();
+        let mut b = self.positions(new)?.into_iter().peekable();
+        loop {
+            let order = match (a.peek(), b.peek()) {
+                (None, None) => break,
+                (Some((x, ..)), Some((y, ..))) => x.cmp(y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+            };
+            let before = if order != Ordering::Greater {
+                a.next()
+            } else {
+                None
+            };
+            let after = if order != Ordering::Less {
+                b.next()
+            } else {
+                None
+            };
+            if let (Some((_, p, i)), Some((_, q, j))) = (before, after) {
+                let mut same = true;
+                for (x, y) in left[p].iter().zip(&right[q]) {
+                    let eq = if let (Some(x), Some(y)) = (
+                        x.as_any().downcast_ref::<Int64Array>(),
+                        y.as_any().downcast_ref::<Int64Array>(),
+                    ) {
+                        x.is_null(i) == y.is_null(j) && (x.is_null(i) || x.value(i) == y.value(j))
+                    } else {
+                        ScalarValue::try_from_array(x, i)? == ScalarValue::try_from_array(y, j)?
+                    };
+                    if !eq {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    continue;
+                }
+            }
+            for (pos, cols, action) in [(before, &left, "DELETE"), (after, &right, "INSERT")] {
+                if let Some((id, p, i)) = pos {
+                    let values = cols[p]
+                        .iter()
+                        .map(|c| ScalarValue::try_from_array(c, i))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    out.push(OutputRow {
+                        row_id: id.into(),
+                        values,
+                        action,
+                        is_update: order == Ordering::Equal,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn decode(&self, batches: Vec<RecordBatch>) -> Result<SnapshotRows> {
@@ -424,41 +539,10 @@ pub(crate) async fn evaluate(
         let initial = reader.read_tasks(old).await?;
         let end_rows = reader.read_tasks(new).await?;
         if policies.is_empty() && source.timestamp_zones.is_empty() {
-            // Merge sorted identities in one pass, moving only changed rows.
-            let mut old = initial.raw.into_iter().peekable();
-            let mut new = end_rows.raw.into_iter().peekable();
-            while old.peek().is_some() || new.peek().is_some() {
-                use std::cmp::Ordering;
-                let order = match (old.peek(), new.peek()) {
-                    (Some((a, _)), Some((b, _))) => a.cmp(b),
-                    (Some(_), None) => Ordering::Less,
-                    _ => Ordering::Greater,
-                };
-                let before = if order != Ordering::Greater {
-                    old.next()
-                } else {
-                    None
-                };
-                let after = if order != Ordering::Less {
-                    new.next()
-                } else {
-                    None
-                };
-                if before == after {
-                    continue;
-                }
-                for (row, action) in [(before, "DELETE"), (after, "INSERT")] {
-                    if let Some((row_id, values)) = row {
-                        out.push(OutputRow {
-                            row_id,
-                            values,
-                            action,
-                            is_update: order == Ordering::Equal,
-                        });
-                    }
-                }
-            }
+            reader.indexed_diff(&initial, &end_rows, &mut out)?;
         } else {
+            let initial = reader.decode(initial).await?;
+            let end_rows = reader.decode(end_rows).await?;
             let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
             ids.extend(end_rows.raw.keys().cloned());
             for row_id in ids {
