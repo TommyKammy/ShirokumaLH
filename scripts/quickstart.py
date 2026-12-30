@@ -103,6 +103,12 @@ def run(port, mode):
         expected = db.execute("""SELECT id,cents,'DELETE' AS action FROM baseline WHERE id IN (1,2)
             UNION ALL SELECT id,cents,'INSERT' FROM sales WHERE id IN (1,2) ORDER BY id,action""").fetchall()
         check(delta, expected, "Stream")
+        if mode == "demo-test":
+            from quickstart_replay import verify_replay
+
+            verify_replay(port, token, c)
+            db.execute("UPDATE sales SET cents=cents+7 WHERE id=1")
+            compare(c, db, "replayed")
         print("PASS Quickstart", mode)
 
 

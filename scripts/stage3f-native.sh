@@ -223,6 +223,7 @@ if [[ "${1:-}" == --lost-commit ]]; then
   [[ -n "$project" ]] || exit 2
   shift
   export LH_ARM="$work/arm"
+  if [[ "${1:-}" == --quickstart ]]; then export LH_N3_DBT=1; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then export LH_ATOMIC_ARM="$LH_ARM"; fi
   python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
   proxy=$!
