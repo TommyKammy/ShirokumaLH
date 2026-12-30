@@ -1429,6 +1429,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | 認証 | `PASSWORD`、キーペア、SSOをSQLで設定 | ログインはBetter Authが扱う。SQLではユーザーとログインIDの対応と属性だけを扱う | 認証はIdentity層に任せる |
 | トランザクション | 複数の文にまたがるトランザクション | 既定は自動コミット。Nativeのセッション機能有効時はBEGIN・COMMIT・ROLLBACK、整数ID指定・条件更新、2表JOIN、2〜16表の原子的バッチに対応 | 単一Edgeと共有エンジンに限定 |
 | 整数型 | `NUMBER(38,0)` の別名 | 64ビット整数と明示的なNUMBER(38,s)を区別。混合演算と高精度集計に対応 | 暗黙変換の全組合せは未検証 |
+| ビット位置・シフト | [GETBIT](https://docs.snowflake.com/en/sql-reference/functions/getbit)、[BITSHIFTLEFT](https://docs.snowflake.com/en/sql-reference/functions/bitshiftleft)、[BITSHIFTRIGHT](https://docs.snowflake.com/en/sql-reference/functions/bitshiftright) | GETBITはBIGINT、左右シフトはNUMBER(38,0)。位置0〜127、数値シフトの別名BIT_SHIFTLEFT・BIT_SHIFTRIGHTにも対応 | BINARY未対応。128ビット演算後に39桁が必要ならエラー。第十二次は数値中心の16式 |
 | `TIMESTAMP_TZ` | オフセットを保持 | 新規列はUTCマイクロ秒と分単位のオフセットを保持。比較はUTC、暦演算は行の時差を使用 | 旧UTC列の元の時差は復元不可 |
 | Fail-safe | 保持期間の後に7日間 | なし | 個人運用のスコープ外 |
 | `TIMEZONE` の既定 | `America/Los_Angeles` | `UTC` | デプロイ先の地域に依らない値にする |
