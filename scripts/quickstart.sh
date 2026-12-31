@@ -9,7 +9,8 @@ store_image=chrislusf/seaweedfs:4.55
 if [[ "${QUICKSTART_LOCKED:-}" == 1 && "${1:-}" != clean ]]; then
   compose+=(-f "$locks/compose.yaml")
   store_image=$(awk '/image: &store / {print $3}' "$locks/compose.yaml")
-  case "$1" in
+  [[ -n "$store_image" ]] || { echo "Missing store digest" >&2; exit 1; }
+  case "${1:-}" in
     demo-python*) profile=notebook ;;
     demo-*-*m-tlc) profile=large ;;
     demo-bi*|demo-dbt*) profile=dbt ;;
@@ -87,6 +88,9 @@ if [[ "$1" == ci-test ]]; then
 else
   unset CARGO_TARGET_DIR
   export LH_RELEASE=1
+fi
+if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
+  runner+=(python -I -B scripts/preview_env.py "$profile")
 fi
 args=(--isolated)
 if [[ "$1" == demo-test ]]; then

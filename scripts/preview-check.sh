@@ -18,12 +18,19 @@ export PYTHONNOUSERSITE=1
 export QUICKSTART_LOCKED=1
 bash scripts/quickstart.sh build
 venv=$(mktemp -d "$PWD/target/preview-bi.XXXXXXXX")
-trap 'rm -rf "$venv"' EXIT
+cleanup() {
+  trap '' INT TERM
+  rm -rf "$venv"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 uv venv --python 3.11.14 "$venv/py"
 export SUPERSET_PYTHON="$venv/py/bin/python"
 uv pip sync --python "$SUPERSET_PYTHON" samples/quickstart/locks/superset.txt
 uv pip install --python "$SUPERSET_PYTHON" --no-deps --no-build-isolation --offline clients/bi
 uv pip check --python "$SUPERSET_PYTHON"
+"$SUPERSET_PYTHON" -I -B scripts/preview_env.py superset
 for mode in demo-test demo-python demo-dbt demo-bi; do
   bash scripts/quickstart.sh "$mode"
   echo "PASS preview $mode"

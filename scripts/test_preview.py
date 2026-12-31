@@ -6,18 +6,21 @@ import sys
 import tarfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-LOCKS = ROOT / "samples/quickstart/locks"
-
 
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
 
 
-def check_versions():
+def check_versions(bundle, name):
+    def read(path):
+        member = bundle.getmember(f"{name}/samples/quickstart/locks/{path}")
+        require(member.isfile(), path)
+        with bundle.extractfile(member) as stream:
+            return stream.read().decode()
+
     for profile in ("sql", "notebook", "dbt", "large", "superset"):
-        lines = (LOCKS / f"{profile}.txt").read_text().splitlines()
+        lines = read(f"{profile}.txt").splitlines()
         require(
             lines
             and all(re.fullmatch(r"[a-z0-9.-]+==[\w.+-]+", line) for line in lines),
@@ -25,22 +28,24 @@ def check_versions():
         )
         pinned = dict(line.split("==") for line in lines)
         require(len(lines) == len(pinned), f"duplicate pin in {profile}")
-        for line in (LOCKS / f"{profile}.in").read_text().splitlines():
+        for line in read(f"{profile}.in").splitlines():
             if line.startswith("-r "):
-                base = (LOCKS / line[3:]).with_suffix(".txt")
-                require(set(base.read_text().splitlines()) <= set(lines), line)
+                base = Path(line[3:]).with_suffix(".txt")
+                require(set(read(base).splitlines()) <= set(lines), line)
             else:
                 key, value = line.lower().split("==")
                 require(pinned[key.split("[")[0]] == value, line)
-    refs = re.findall(r"@sha256:[0-9a-f]{64}", (LOCKS / "compose.yaml").read_text())
+    refs = re.findall(r"@sha256:[0-9a-f]{64}", read("compose.yaml"))
     require(len(set(refs)) == 4, "expected four pinned container images")
 
 
 def check_bundle(archive):
     name = archive.name.removesuffix(".tar.gz")
-    checksum = archive.with_name(name + ".sha256").read_text().split()[0]
+    checksum, filename = archive.with_name(name + ".sha256").read_text().split()
+    require(filename == archive.name, "checksum filename")
     require(hashlib.sha256(archive.read_bytes()).hexdigest() == checksum, "checksum")
     with tarfile.open(archive) as bundle:
+        check_versions(bundle, name)
         members = bundle.getmembers()
         for m in members:
             parts = Path(m.name).parts
@@ -78,5 +83,4 @@ def check_bundle(archive):
 
 
 if __name__ == "__main__":
-    check_versions()
     check_bundle(Path(sys.argv[1]))

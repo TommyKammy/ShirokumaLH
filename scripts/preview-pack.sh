@@ -9,7 +9,13 @@ out=target/preview
 [[ ! -L target && ! -L "$out" ]] || exit 2
 mkdir -p "$out"
 stage=$(mktemp -d "$out/pack.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+cleanup() {
+  trap '' INT TERM
+  rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 git archive --format=tar.gz --prefix="$name/" -o "$stage/$name.tar.gz" "$rev" -- \
   .cargo .gitignore Cargo.lock Cargo.toml LICENSE Makefile README.md apps clients \
   crates deploy docs native package.json pnpm-lock.yaml pnpm-workspace.yaml \
