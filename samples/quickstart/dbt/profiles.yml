@@ -1,0 +1,11 @@
+lh_sales:
+  target: local
+  outputs:
+    local:
+      type: shirokumalh
+      port: "{{ env_var('LH_PORT') | int }}"
+      token: "{{ env_var('DBT_ENV_SECRET_LH_TOKEN') }}"
+      warehouse: WH
+      database: GD
+      schema: S
+      threads: 1

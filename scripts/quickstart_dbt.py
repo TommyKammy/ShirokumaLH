@@ -2,9 +2,9 @@
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -22,14 +22,14 @@ def invoke(tmp, env, phase, variables, test=False):
     project = tmp / "project"
     dest = tmp / phase
     cmd = [
-        sys.executable,
-        "-B",
-        str(ROOT / "clients/dbt/run.py"),
+        "dbt",
         "test" if test else "run",
+        "--exclude",
+        "path:models/checks",
         "--project-dir",
         str(project),
         "--profiles-dir",
-        str(tmp),
+        str(project),
         "--target-path",
         str(dest),
         "--log-path",
@@ -40,7 +40,7 @@ def invoke(tmp, env, phase, variables, test=False):
     if not test and not variables:
         cmd.append("--full-refresh")
     subprocess.run(cmd, cwd=tmp, env=env, check=True, timeout=150)
-    events = json.loads((dest / "lineage.json").read_text())["events"]
+    events = runpy.run_path(str(ROOT / "clients/dbt/trace_model.py"))["record"](dest)
     expected = TESTS if test else MODELS
     if (
         len(events) != len(expected)
@@ -67,17 +67,28 @@ def snapshot(c, db, phase):
 def run_mart(port, token, c, db, tlc):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DBT_", "LH_"))}
     env.update(
-        PYTHONPATH=str(ROOT / "clients/python"),
+        PYTHONPATH="",
         LH_PORT=str(port),
-        LH_TOKEN=token,
-        LH_DBT_WAREHOUSE="WH",
+        DBT_ENV_SECRET_LH_TOKEN=token,
         DBT_SEND_ANONYMOUS_USAGE_STATS="false",
     )
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         shutil.copytree(ROOT / "samples/quickstart/dbt", tmp / "project")
-        shutil.copy(ROOT / "clients/dbt/profiles.yml", tmp)
-        shutil.copy(ROOT / "clients/dbt/macros/quality.sql", tmp / "project/macros")
+        project = tmp / "project"
+        for args in [["seed"], ["run", "--select", "path:models/checks"]]:
+            subprocess.run(
+                ["dbt", *args, "--profiles-dir", str(project)],
+                cwd=project,
+                env=env,
+                check=True,
+                timeout=150,
+            )
+        check(
+            c.execute("SELECT code,label FROM code_copy ORDER BY code").fetchall(),
+            [(10, "standard"), (20, "特別")],
+            "seed → view → table",
+        )
         history = {}
 
         def build(phase, variables):

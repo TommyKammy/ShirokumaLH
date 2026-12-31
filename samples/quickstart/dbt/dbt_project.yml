@@ -3,4 +3,8 @@ version: '1.0'
 profile: lh_sales
 models:
   quick_mart:
-    +materialized: quick_merge
+    +materialized: incremental
+quoting:
+  database: false
+  schema: false
+  identifier: false

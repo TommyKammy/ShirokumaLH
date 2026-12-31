@@ -1,21 +1,26 @@
-{% materialization quick_merge, adapter='duckdb' %}
-  {% set detail = model.name == 'fact' %}
-  {% set key = 'id' if detail else 'category' %}
-  {% set fields = ['category','cents'] if detail else ['n','priced','total'] %}
-  {% if flags.FULL_REFRESH %}
+{% materialization incremental, adapter='shirokumalh' %}
+  {% set key = config.require('unique_key') %}
+  {% set fields = config.require('value_columns') %}
+  {% set changes = var(config.require('change_var'), []) %}
+  {% set existing = load_relation(this) %}
+  {% if existing is none or should_full_refresh() %}
     {% call statement('reset', auto_begin=false) %}
-      /*lh*/ drop table if exists {{ this.identifier }}
+       drop table if exists {{ this.identifier }}
     {% endcall %}
   {% endif %}
   {% call statement('main', auto_begin=false) %}
-    /*lh*/
-    {% if flags.FULL_REFRESH %}
+
+    {% if existing is none or should_full_refresh() %}
       create table {{ this.identifier }} as {{ sql }}
     {% else %}
+      {% if not changes %}{{ exceptions.raise_compiler_error('Missing change keys') }}{% endif %}
+      {% for value in changes %}
+        {% if value is not integer %}{{ exceptions.raise_compiler_error('Expected integer changes') }}{% endif %}
+      {% endfor %}
       merge into {{ this.identifier }} t using (
         select k.changed_key, m.* from (
-          {% for value in var('ids' if detail else 'categories') | map('int') | unique %}
-            select cast({{ value | int }} as bigint) as changed_key
+          {% for value in changes | unique %}
+            select cast({{ value }} as bigint) as changed_key
             {% if not loop.last %} union all {% endif %}
           {% endfor %}
         ) k left join ({{ sql }}) m on k.changed_key=m.{{ key }}
