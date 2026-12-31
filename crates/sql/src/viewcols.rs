@@ -754,7 +754,7 @@ impl<'a> ExprTypes<'a> {
                         let places = match args.get(1) {
                             None => Some(0),
                             Some(e) if null_round_scale(e) == Some(true) => Some(0),
-                            Some(e) => e.to_string().parse::<i64>().ok(),
+                            Some(e) => round_places(e),
                         };
                         fixed_shape(&self.typed(args[0])?.0)
                             .zip(places)
@@ -824,8 +824,42 @@ impl<'a> ExprTypes<'a> {
     }
 }
 
-/// For a NULL scale, tell the planner whether every cast is to an integer.
+fn integer_alias(ty: &str) -> bool {
+    matches!(
+        ty,
+        "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT"
+    )
+}
+
+/// Only strip casts that preserve the entire supported scale range.
+pub fn round_places(e: &Expr) -> Option<i64> {
+    use sqlparser::ast::{UnaryOperator, Value};
+    match e {
+        Expr::Nested(x) => round_places(x),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => round_places(expr),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => round_places(expr)?.checked_neg(),
+        Expr::Cast {
+            expr, data_type, ..
+        } if integer_alias(&data_type.to_string().to_ascii_uppercase()) => {
+            round_places(expr).filter(|v| (-38..=38).contains(v))
+        }
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A literal NULL may be converted from text to an integer scale.
 pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
+    let mut outer = true;
     let mut valid = true;
     loop {
         match e {
@@ -833,16 +867,24 @@ pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
             Expr::Cast {
                 expr, data_type, ..
             } => {
-                valid &= matches!(
-                    data_type.to_string().to_ascii_uppercase().as_str(),
-                    "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT"
-                );
+                let ty = data_type.to_string().to_ascii_uppercase();
+                valid &= integer_alias(&ty)
+                    || matches!(fixed_shape(&ty), Some((_, 0)))
+                    || (!outer && matches!(ty.as_str(), "VARCHAR" | "TEXT" | "STRING"));
+                outer = false;
                 e = expr;
             }
             Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null) => return Some(valid),
             _ => return None,
         }
     }
+}
+
+pub fn ntz_microseconds(ty: &str) -> bool {
+    matches!(
+        ty,
+        "TIMESTAMP_NTZ" | "TIMESTAMP_NTZ(6)" | "TIMESTAMPNTZ" | "DATETIME" | "DATETIME(6)"
+    )
 }
 
 // Mirror the fixed-point analyzer only for explicit, valid decimal shapes.
@@ -859,6 +901,9 @@ fn fixed_shape(ty: &str) -> Option<(u8, u8)> {
 
 fn cast_type_name(text: &str) -> Result<String> {
     let upper = text.trim().to_ascii_uppercase();
+    if ntz_microseconds(&upper) {
+        return Ok("TIMESTAMP_NTZ".into());
+    }
     let (base, has_args) = match upper.split_once('(') {
         Some((base, _)) => (base.trim(), true),
         None => (upper.as_str(), false),

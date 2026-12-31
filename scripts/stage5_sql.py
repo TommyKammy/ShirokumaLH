@@ -21,6 +21,25 @@ TS = pa.timestamp("us")
 ERR = "INVALID_VALUE_FOR_TYPE"
 RANGE = "NUMERIC_VALUE_OUT_OF_RANGE"
 GAP = [
+    ("ROUND(COALESCE(NULL,'1.234567',1),2,'HALF_TO_EVEN')", D("1.23"), DEC(38, 2)),
+    (
+        "ROUND(COALESCE(NULL,'1.234567',1),2,'HALF_AWAY_FROM_ZERO')",
+        D("1.23"),
+        DEC(38, 2),
+    ),
+    ("ROUND(1.25::NUMBER(4,2),CAST(NULL::VARCHAR AS INT))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),TRY_CAST(NULL::VARCHAR AS INT))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),NULL::BYTEINT)", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),NULL::NUMBER(4,0))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),1::INT,'HALF_TO_EVEN')", D("1.2"), DEC(38, 1)),
+    ("ROUND(1.25::NUMBER(4,2),DATE '2024-01-01','HALF_TO_EVEN')", ERR, None),
+    (
+        "TRY_CAST('2024-02-29 01:02:03' AS TIMESTAMP_NTZ(6))",
+        dt(2024, 2, 29, 1, 2, 3),
+        TS,
+    ),
+    ("TRY_CAST('2024-02-29 01:02:03' AS TIMESTAMPNTZ)", dt(2024, 2, 29, 1, 2, 3), TS),
+    ("TRY_CAST('2024-02-29 01:02:03' AS DATETIME)", dt(2024, 2, 29, 1, 2, 3), TS),
     ("TRY_TO_TIMESTAMP_NTZ('1704067200')", dt(2024, 1, 1), TS),
     ("TO_TIMESTAMP_NTZ('1704067200000')", dt(2024, 1, 1), TS),
     ("TRY_TO_TIMESTAMP_NTZ('1704067200000001')", dt(2024, 1, 1, 0, 0, 0, 1), TS),
@@ -145,7 +164,10 @@ def gap(c):
 QUERY = """SELECT 1 AS id, ROUND(12.345::NUMBER(12,3),2) AS a,
 1.2::NUMBER(6,2)*3::NUMBER(4,0) AS b, TIMEADD(m,1,DATE '2024-01-01') AS t,
 COALESCE(NULL::NUMBER(8,2),1.23::NUMBER(8,2)) AS n, NULL::NUMBER(8,2) AS z,
-CONVERT_TIMEZONE('UTC','America/New_York',TIMESTAMP '2024-03-10 07:00:00') AS local_at"""
+CONVERT_TIMEZONE('UTC','America/New_York',TIMESTAMP '2024-03-10 07:00:00') AS local_at,
+ROUND(1.25::NUMBER(4,2),(1),'HALF_TO_EVEN') AS tie,
+ROUND(1.25::NUMBER(4,2),NULL::BYTEINT) AS absent,
+TRY_CAST('2024-02-29 01:02:03' AS TIMESTAMP_NTZ(6)) AS parsed_at"""
 EXPECTED = (
     1,
     D("12.35"),
@@ -154,8 +176,22 @@ EXPECTED = (
     D("1.23"),
     None,
     dt(2024, 3, 10, 3),
+    D("1.2"),
+    None,
+    dt(2024, 2, 29, 1, 2, 3),
 )
-TYPES = [pa.int64(), DEC(38, 2), DEC(10, 2), TS, DEC(8, 2), DEC(8, 2), TS]
+TYPES = [
+    pa.int64(),
+    DEC(38, 2),
+    DEC(10, 2),
+    TS,
+    DEC(8, 2),
+    DEC(8, 2),
+    TS,
+    DEC(38, 1),
+    DEC(38, 0),
+    TS,
+]
 LOGICAL = [
     "BIGINT",
     "NUMBER(38,2)",
@@ -163,6 +199,9 @@ LOGICAL = [
     "TIMESTAMP_NTZ",
     "NUMBER(8,2)",
     "NUMBER(8,2)",
+    "TIMESTAMP_NTZ",
+    "NUMBER(38,1)",
+    "NUMBER(38,0)",
     "TIMESTAMP_NTZ",
 ]
 
@@ -217,6 +256,23 @@ def check(rows, types, sql):
 
 
 def boundaries(c):
+    c.execute("CREATE TABLE scales(n NUMBER(8,2))")
+    c.execute("INSERT INTO scales VALUES (14.25),(16.25)")
+    c.execute("""CREATE VIEW rounded AS SELECT ROUND(n,0,'HALF_TO_EVEN') AS a,
+    ROUND(n,(-1),'HALF_TO_EVEN') AS b,ROUND(n,1::INT,'HALF_TO_EVEN') AS c FROM scales""")
+    c.execute("CREATE TABLE rounded_copy AS SELECT * FROM rounded")
+    for kind, table in (("VIEW", "rounded"), ("TABLE", "rounded_copy")):
+        c.execute(f"DESC {kind} {table}")
+        desc = [row[1].replace(" ", "") for row in c.fetchall()]
+        if desc != ["NUMBER(38,0)", "NUMBER(38,0)", "NUMBER(38,1)"]:
+            raise AssertionError(desc)
+        c.execute(f"SELECT * FROM {table} ORDER BY a")
+        rows = c.fetchall()
+        if rows != [
+            (D(14), D(10), D("14.2")),
+            (D(16), D(20), D("16.2")),
+        ] or c.arrow_table.schema.types != [DEC(38, 0), DEC(38, 0), DEC(38, 1)]:
+            raise AssertionError((table, rows))
     c.execute("CREATE TABLE samples (id BIGINT, n NUMBER(8,2))")
     c.execute("INSERT INTO samples VALUES (0,2.50),(1,-3.50),(2,2.51),(3,NULL)")
     c.execute(
@@ -327,7 +383,7 @@ def run(port):
                     QUERY,
                     "SELECT * FROM typed_view",
                     "SELECT * FROM typed_table",
-                    "SELECT l.id,l.a,l.b,l.t,l.n,l.z,l.local_at FROM typed_table l JOIN typed_view r ON l.id=r.id",
+                    "SELECT l.id,l.a,l.b,l.t,l.n,l.z,l.local_at,l.tie,l.absent,l.parsed_at FROM typed_table l JOIN typed_view r ON l.id=r.id",
                 ]:
                     c.execute(sql)
                     check(c.fetchall(), c.arrow_table.schema.types, sql)

@@ -677,7 +677,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         format: None,
         ..
     } = expr
-        && data_type.to_string().eq_ignore_ascii_case("TIMESTAMP_NTZ")
+        && shirokuma_sql::viewcols::ntz_microseconds(&data_type.to_string().to_ascii_uppercase())
     {
         *expr = parse_expr_sql(&format!("TRY_TO_TIMESTAMP_NTZ({input})"))?;
         return Ok(());
@@ -843,17 +843,20 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
 
-        "ROUND"
-            if positional_exprs(f).is_some_and(|args| {
-                args.get(1)
-                    .and_then(shirokuma_sql::viewcols::null_round_scale)
-                    == Some(false)
-            }) =>
-        {
-            return Err(invalid_type("Expected integer ROUND scale"));
-        }
-        "ROUND" if positional_exprs(f).is_some_and(|a| a.len() == 3) => {
+        "ROUND" if positional_exprs(f).is_some_and(|a| matches!(a.len(), 2 | 3)) => {
             let mut args = positional_exprs(f).unwrap();
+            match shirokuma_sql::viewcols::null_round_scale(&args[1]) {
+                Some(false) => return Err(invalid_type("Expected integer ROUND scale")),
+                Some(true) => args[1] = parse_expr_sql("NULL")?,
+                None => {
+                    if let Some(n) = shirokuma_sql::viewcols::round_places(&args[1]) {
+                        args[1] = parse_expr_sql(&n.to_string())?;
+                    }
+                }
+            }
+            if args.len() == 2 {
+                return replace_args(f, args);
+            }
             let Some(Expr::Value(mode)) = args.pop() else {
                 return Err(invalid_type("ROUND requires a literal rounding mode"));
             };

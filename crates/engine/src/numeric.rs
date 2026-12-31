@@ -1401,6 +1401,10 @@ fn rewrite_with_formats(
         if let Expr::ScalarFunction(f) = &e
             && matches!(f.func.name(), "__lh_round_even" | "__lh_round_away")
         {
+            let ty=f.args[1].get_type(schema)?;
+            if ty!=DataType::Null && !is_integer(&ty) {
+                return Err(datafusion::arrow::error::ArrowError::CastError("Expected integer ROUND scale".into()).into());
+            }
             return Err(DataFusionError::NotImplemented(
                 "ROUND mode requires Decimal128 NUMBER and a constant scale".into(),
             ));
