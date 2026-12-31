@@ -1680,7 +1680,7 @@ export class WarehouseGate {
   /** 手元の写しだけでの確認（awaitしない）。 */
   private localCheck(session: string, sql: string, allowed: Capability[] | undefined): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
     const reader = this.account.localReader ?? this.replica;
-    if (reader === undefined || this.version === 0) return { kind: "unknown" };
+    if (reader === undefined || (!this.account.localReader && this.version === 0)) return { kind: "unknown" };
     try {
       const w = reader.call({ op: "session", session }).warehouse_id;
       if (w === null) return { kind: "unknown" };

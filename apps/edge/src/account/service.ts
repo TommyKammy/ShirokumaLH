@@ -1684,7 +1684,8 @@ export class AccountService {
       return this.checkedState().call(request);
     } catch (error) {
       if (error instanceof CoreTrap) this.core = undefined;
-      throw error;
+      if (error instanceof CoreTrap || error instanceof CoreFailure) throw error;
+      throw edgeError("AUTHORIZATION_UNAVAILABLE", "The local account state is unavailable.");
     }
   }
 

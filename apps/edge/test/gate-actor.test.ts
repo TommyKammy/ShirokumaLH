@@ -18,12 +18,13 @@ describe("ウェアハウスの実行直前の監査主体", () => {
     expect(h.engine("WH").received).toHaveLength(1);
   });
 
-  it("監査の配信中にロールが変わったら、同じ履歴を読める権限が残っても送らない", async () => {
+  it.each([false,true])("監査配信中のロール変更を送信前に検出 local=%s", async (local) => {
     const h = new Harness();
     const { admin } = await standardSetup(h);
     await h.ok(admin, "GRANT ROLE analyst TO USER admin");
     const session = await sessionKey(admin);
     const actor = { userId: h.account.sessionInfo(session).user_id!, role: "ACCOUNTADMIN" };
+    if (local) Object.assign(h.link("WH"), { localReader: { call: h.account.localRead.bind(h.account) } });
     const flushing = deferred();
     const release = deferred<string>();
     Object.assign(h.link("WH"), { auditNamespace: () => {
