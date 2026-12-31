@@ -1059,7 +1059,12 @@ impl<'a> ScopeCastPass<'a> {
                     {
                         return (self.expr_type(arg).0, true);
                     }
-                    if name.as_str() == "DATEADD" {
+                    if matches!(name.as_str(), "CONVERT_TIMEZONE" | "__LH_CONVERT_TIMEZONE")
+                        && matches!(&f.args,FunctionArguments::List(list) if list.args.len()==3)
+                    {
+                        return ("TIMESTAMP_NTZ".into(), true);
+                    }
+                    if matches!(name.as_str(), "DATEADD" | "TIMEADD" | "TIMESTAMPADD") {
                         if let FunctionArguments::List(list) = &f.args
                             && let [p, _, value] = list.args.as_slice()
                             && let FunctionArg::Unnamed(FunctionArgExpr::Expr(p)) = p

@@ -604,6 +604,26 @@ impl<'a> ExprTypes<'a> {
             }
             Expr::JsonAccess { .. } => Ok(("VARIANT".into(), true)),
             Expr::Nested(inner) => self.typed(inner),
+            Expr::BinaryOp { left, op, right } => {
+                use sqlparser::ast::BinaryOperator::*;
+                let (Some((p, a)), Some((q, b))) = (
+                    fixed_shape(&self.typed(left)?.0),
+                    fixed_shape(&self.typed(right)?.0),
+                ) else {
+                    return Ok((UNKNOWN.into(), true));
+                };
+                let (x, y) = (p - a, q - b);
+                let (leading, scale) = match op {
+                    Multiply => (x + y, (a + b).min(a.max(b).max(12))),
+                    Divide => (x + b, a.max((a + 6).min(12))),
+                    Plus | Minus => (x.max(y) + 1, a.max(b)),
+                    _ => return Ok((UNKNOWN.into(), true)),
+                };
+                Ok((
+                    format!("NUMBER({},{scale})", (leading + scale).min(38)),
+                    true,
+                ))
+            }
             Expr::Cast { data_type, .. } => Ok((cast_type_name(&data_type.to_string())?, true)),
             Expr::TypedString(typed) => {
                 let text = typed
@@ -725,7 +745,18 @@ impl<'a> ExprTypes<'a> {
                     "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
                     "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),
                     "DATEDIFF" => Some("BIGINT".to_string()),
-                    "DATEADD" if args.len() == 3 => {
+                    "ROUND" if (1..=3).contains(&args.len()) => {
+                        let places = match args.get(1) {
+                            None => Some(0),
+                            Some(e) if e.to_string().eq_ignore_ascii_case("NULL") => Some(0),
+                            Some(e) => e.to_string().parse::<i64>().ok(),
+                        };
+                        fixed_shape(&self.typed(args[0])?.0)
+                            .zip(places)
+                            .map(|((_, s), n)| format!("NUMBER(38,{})", n.clamp(0, s.into())))
+                    }
+                    "CONVERT_TIMEZONE" if args.len() == 3 => Some("TIMESTAMP_NTZ".into()),
+                    "DATEADD" | "TIMEADD" | "TIMESTAMPADD" if args.len() == 3 => {
                         let part = date_part_name(args[0]);
                         let input = self.typed(args[2]).map(|(t, _)| t)?;
                         Some(
@@ -786,6 +817,18 @@ impl<'a> ExprTypes<'a> {
             _ => Ok((UNKNOWN.into(), true)),
         }
     }
+}
+
+// Mirror the fixed-point analyzer only for explicit, valid decimal shapes.
+fn fixed_shape(ty: &str) -> Option<(u8, u8)> {
+    let (name, args) = ty.strip_suffix(')')?.split_once('(')?;
+    if !matches!(name.trim(), "NUMBER" | "DECIMAL" | "NUMERIC") {
+        return None;
+    }
+    let (p, s) = args.split_once(',')?;
+    let p = p.trim().parse().ok()?;
+    let s = s.trim().parse().ok()?;
+    (p > 0 && p <= 38 && s <= p).then_some((p, s))
 }
 
 fn cast_type_name(text: &str) -> Result<String> {
