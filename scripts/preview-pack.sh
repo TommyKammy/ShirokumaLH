@@ -2,6 +2,7 @@
 # Package only reviewed, committed sources. Never upload or tag the result.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || exit 2
 rev=$(git rev-parse --verify HEAD)
 name=ShirokumaLH-${rev:0:12}
 out=target/preview
@@ -26,5 +27,6 @@ git archive --format=tar.gz --prefix="$name/" -o "$stage/$name.tar.gz" "$rev" --
   done
   shasum -a 256 "$name.tar.gz" > "$name.sha256"
 )
+python3 -B scripts/test_preview.py "$stage/$name.tar.gz"
 mv "$stage/$name".* "$out/"
 echo "$out/$name.tar.gz ($rev)"

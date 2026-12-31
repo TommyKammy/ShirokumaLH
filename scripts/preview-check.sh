@@ -13,6 +13,8 @@ require_version "$(rustc --version | cut -d' ' -f2)" 1.97.1
 require_version "$(node -v)" v26.13.0
 require_version "$(pnpm -v)" 12.23.0
 require_version "$(uv -V | cut -d' ' -f2)" 0.9.28
+unset VIRTUAL_ENV PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
 export QUICKSTART_LOCKED=1
 bash scripts/quickstart.sh build
 venv=$(mktemp -d "$PWD/target/preview-bi.XXXXXXXX")

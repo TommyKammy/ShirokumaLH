@@ -15,7 +15,7 @@ if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
     demo-bi*|demo-dbt*) profile=dbt ;;
     *) profile=sql ;;
   esac
-  runner=(uv run --no-project --python 3.11.14 --with-requirements "$locks/$profile.txt")
+  runner=(uv run --no-project --isolated --python 3.11.14 --with-requirements "$locks/$profile.txt")
 fi
 check_mount() {
   local src
