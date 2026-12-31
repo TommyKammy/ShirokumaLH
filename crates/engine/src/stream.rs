@@ -609,10 +609,11 @@ fn compatible_pair(a: &FileScanTask, b: &FileScanTask) -> bool {
         && a.record_count() == b.record_count()
 }
 
+const MAX_HINT_DEPTH: usize = 4096;
 const HINT_BYTES: usize = 64 * 65536;
 
 fn within_hint_depth(depth: usize) -> bool {
-    (1..=4096).contains(&depth)
+    (1..=MAX_HINT_DEPTH).contains(&depth)
 }
 
 fn remaining_hint_bytes(remaining: usize, bytes: usize) -> Option<usize> {
@@ -981,7 +982,7 @@ pub(crate) async fn evaluate(
                     chain.len(),
                     old.len(),
                     new.len(),
-                    chain.len() > 4096
+                    chain.len() > MAX_HINT_DEPTH
                 );
             }
             (reader.read_tasks(old).await?, reader.read_tasks(new).await?)

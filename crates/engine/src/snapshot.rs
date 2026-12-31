@@ -355,10 +355,7 @@ async fn build_commit_inner(
             let (mf, manifest) = entry?;
             // Older delete-only data manifests describe no live files.
             // Keep them in their original snapshot, never unlink them here.
-            if mf.content == ManifestContentType::Data
-                && mf.added_files_count == Some(0)
-                && mf.existing_files_count == Some(0)
-            {
+            if obsolete_data_manifest(mf.content, mf.added_files_count, mf.existing_files_count) {
                 continue;
             }
             let Some(manifest) = manifest else {
@@ -729,9 +726,28 @@ pub(crate) fn range_checksum(json: &str) -> String {
     format!("{hash:016x}")
 }
 
+fn obsolete_data_manifest(
+    content: ManifestContentType,
+    added: Option<u32>,
+    existing: Option<u32>,
+) -> bool {
+    content == ManifestContentType::Data && added == Some(0) && existing == Some(0)
+}
+
 #[cfg(test)]
 mod sequence_tests {
     use super::*;
+
+    #[test]
+    fn omit_only_proven_empty_parent_data_manifests() {
+        use ManifestContentType::{Data, Deletes};
+        assert!(obsolete_data_manifest(Data, Some(0), Some(0)));
+        assert!(!obsolete_data_manifest(Deletes, Some(0), Some(0)));
+        for n in [None, Some(1)] {
+            assert!(!obsolete_data_manifest(Data, n, Some(0)));
+            assert!(!obsolete_data_manifest(Data, Some(0), n));
+        }
+    }
 
     #[test]
     fn missing_or_invalid_bounds_keep_manifests_and_gaps_are_skipped() {
