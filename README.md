@@ -25,6 +25,9 @@ make demo-dbt  # 合成売上のdbtマートと品質レポート
 make demo-tlc
 make demo-python-tlc  # NYC TLCのNotebookを実行
 make demo-dbt-tlc  # NYC TLCのdbtマートと品質レポート
+# 大規模な測定は必要時のみ個別に実行
+# make demo-dbt-1m-tlc
+# make demo-dbt-10m-tlc
 make demo-clean
 ```
 
