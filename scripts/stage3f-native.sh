@@ -266,6 +266,7 @@ if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan 
     store=$(cat "$work/io.port")
   fi
 fi
+if [[ "${1:-}" == --4-history ]]; then export LH_DELTA_COST=1; fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
@@ -410,6 +411,12 @@ if [[ "${1:-}" == --3m-span ]]; then
 fi
 if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --4-history ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage4_history.py "$edge"
+  grep -E "^stream indexed .*snapshots=70 " "$work/engine.log"
   exit 0
 fi
 if [[ "${1:-}" == --4-generated ]]; then
