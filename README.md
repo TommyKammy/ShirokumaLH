@@ -8,11 +8,13 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 **公開リポジトリで個人開発中の実験的なプロジェクトです。** [段階3Fの開発手順とローカル試験](docs/plans/stage-3f-development.md)から、機能ごとに試せます。
 
-**未リリース・本番未公開です。** 3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照してください（判定記録は配布物に同梱しません）。このリポジトリの配布物・導入ガイド・ローカル回帰試験はローカル検証の範囲であり、本番配備・運用・公開を保証しません。今回のローカル実装・検証では実デプロイ・実アカウント操作を行っていません。計画は[段階3 実装計画](docs/plans/stage-3.md)を参照してください。
+**未リリース・本番未公開です。** 3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照してください（3D 用の配布物には同梱しません）。このリポジトリの配布物・導入ガイド・ローカル回帰試験はローカル検証の範囲であり、本番配備・運用・公開を保証しません。今回のローカル実装・検証では実デプロイ・実アカウント操作を行っていません。計画は[段階3 実装計画](docs/plans/stage-3.md)を参照してください。
 
 **導入前に** [データ保持・削除と個人 PAT の制約](docs/ops/stage3e-data-and-pat.md)を確認してください。初回の評価は合成データに限ります。個人データの完全消去保証と、個人に依存しないアプリの常時連携は初回サポート対象外です。
 
-## ローカルQuickstart（段階4-01）
+## ローカルQuickstart（段階4）
+
+**プレビュー候補は Apple Silicon Mac 上の単一 Native 構成です。** [固定版での再現手順と既知の制限](samples/quickstart/PREVIEW.md)に従い、`make preview-check` で合成売上の SQL・Python・dbt・Superset を順番に検証できます。外部公開と本番利用の判断は別です。下記の個別デモは通常の開発用です。
 
 初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
 
@@ -35,7 +37,7 @@ make demo-dbt-tlc  # NYC TLCのdbtマートと品質レポート
 make demo-clean
 ```
 
-[段階4の開発計画](docs/plans/stage-4.md) · [互換範囲と残る差](docs/measurements/stage-3f-gap-refresh.md) · [3Nのローカル検証結果](docs/measurements/stage-3n-07.md)
+[段階4の検証結果](docs/measurements/stage-4-07.md) · [段階4の開発計画](docs/plans/stage-4.md) · [互換範囲と残る差](docs/measurements/stage-3f-gap-refresh.md) · [3Nのローカル検証結果](docs/measurements/stage-3n-07.md)
 
 ## Cloudflare 構成（3E実環境検証は凍結中）
 

@@ -9,6 +9,14 @@
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
 
+## 段階4のローカル互換範囲
+
+単一 Native を対象とする。以下は過去の測定値に優先する。仕様に対する試験と Snowflake 実機での照合は区別する。
+
+- [SQL](../measurements/stage-4-04.md) は第23次までの選定550式をローカルの期待値で検査する。数値と混在する COALESCE の文字列定数は指数と有効桁を考慮し、必要なら整数から最大38桁、小数部最大37桁の固定小数へ拡張する。範囲外の定数で選択されない枝や0行を失敗させない。文字列列の暗黙変換には小数5桁の制約が残る。日時単位の m は分、mm は月とする。
+- [Python](../measurements/stage-4-02.md) は DB-API、Arrow、Pandas、Polars、SQLAlchemy の投影・集計を確認する。[dbt](../measurements/stage-4-03.md) は専用アダプターのモデルと変更キーを使用する。Stream の受信箱への取込みと下流モデルの確定は別操作である。
+- [Superset](../measurements/stage-4-06.md) の2ログインは同じ SQL 読取りロールを使用する。単一集計表の旧版・新版を確認する。原表・明細・集計表を同時点で読むには別途公開制御が必要となる。
+
 ## PR #148 後の互換範囲（3M-02）
 
 - 単一Nativeのセッション拡張では、BEGIN直後の `CONSUME STREAM name` と複数表の確定、同一セッションの `SHOW LAST STREAM COMMIT` を提供する。Edgeと物理カタログの公開には時間差がある。
@@ -1110,6 +1118,8 @@ DROP TAG sensitivity;
 
 #### 9.13.1 Stream の契約（2-01）
 
+[4-05](../measurements/stage-4-05.md) の位置索引による復元は最大4,096世代、位置情報は各64 KiB、合計4 MiBまで。これは履歴保持期間の保証ではない。位置が追えない削除や中間の再編成、上限超過では保持中の始点・終点を比較する。
+
 管理テーブルに対する変更を、各 Stream の前回消費位置から読み取る。通常版と APPEND_ONLY の区別は [Snowflake の Stream の種類](https://docs.snowflake.com/en/user-guide/streams-intro#types-of-streams) を参考にした。初版では直接の SELECT と単一出力先への INSERT ... SELECT を対象とする。Stream を入力にした MERGE・CTAS、ビューやポリシーの定義内からの参照は対象外。以下の例では、最初の SELECT の後も同じ 1 行を INSERT で読める。
 
 ```sql
@@ -1182,12 +1192,13 @@ DROP TASK collect_changes;
 - Cloudflare 版は [Cron Triggers から Workflows を起動](https://developers.cloudflare.com/workflows/build/trigger-workflows/)し、ネイティブ版は tokio のタイマーで起動する。どちらも同じアカウント台帳で起動権を確保する。GC の起動周期とは分ける。
 - Task の実行 ID を出力 DML の操作 ID にも使い、送信前に永続化する。再配信・再起動時に同じ実行を特定し、§3.6 と §9.13.1 の予約・確定・失敗処理を共有する。出力コミット直後に停止した場合、結果不明の間は区間を保持し、送信済みの証跡と照合する。成立時は不足している消費位置・履歴・子の起動だけを補い、同じ出力を再度書き込まない。失敗が確定した場合は未消費のまま解放する。
 
-##### Native SQL の Dynamic Table 限定対応（3L-03）
+##### Native SQL の Dynamic Table 限定対応（4-05）
 
 - 単一Node Edge、共有エンジン、`SHIROKUMA_SESSION_TX=1`、`SHIROKUMA_TASK_COMMAND` 指定時の通常SQLセッションで提供する。明示トランザクション外、操作ID指定なし、引用符なしの完全修飾名。初回DDLとその対象の変更を並行させない。
 - `CREATE DYNAMIC TABLE GD.S.TOTALS TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS SELECT ID,COUNT(*) AS LINES,SUM(CENTS) AS NET FROM GD.S.ORDERS GROUP BY ID` は標準Stream、CTAS、定期MERGE Taskを順に作る。1〜1440分または整数分相当の秒指定（数字は最大4桁）。Stream名は出力名に `_LH_CHANGES` を付け、Task名は `LH_DT_` を前置する。定期処理は入力の変更を確認し、原本集約と変更キーを結合して置換する。
+- 単一表の例では SUM の代わりに MIN または MAX を指定できる。COUNT(*) AS LINES と集計 AS NET の組に限定し、変更されたキーを再集計する。2親の形式は同一キーの内部結合、COUNT(*) と左右の列の和または差の SUM に限る。
 - `SHOW DYNAMIC TABLES` は登録したTask名とIDが一致し、利用者から見えるTaskの状態をTask列形式で返す。`ALTER DYNAMIC TABLE GD.S.TOTALS REFRESH` はそのTaskを実行する。登録はEdgeのSQLiteに保存する。
-- **Snowflakeとの差異**　目標遅延は実行間隔に変換する。同じ更新間隔の登録済み単一親をAFTERで連鎖し、SHOWで入力表と直接列依存を返す。鮮度保証、複数親の依存グラフ、専用オブジェクトとしての権限・DROP、一括DDLの原子性は対象外。作成失敗時は作成済みの要素を逆順で削除するが、途中停止・削除失敗時には残ることがある。出力や内部Task・Streamを直接変更しない。Workers・Rust単体のSQL入口は非対応。
+- **Snowflakeとの差異**　目標遅延は実行間隔に変換する。同じ更新間隔の登録済み単一親をAFTERで連鎖し、SHOWで入力表と直接列依存を返す。鮮度保証、任意の複数親の依存グラフ、専用オブジェクトとしての権限・DROP、一括DDLの原子性は対象外。作成失敗時は作成済みの要素を逆順で削除するが、途中停止・削除失敗時には残ることがある。出力や内部Task・Streamを直接変更しない。Workers・Rust単体のSQL入口は非対応。
 
 #### 9.13.3 Resource Monitor の契約（2-03）
 
@@ -1398,7 +1409,7 @@ COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON);
 - OBJECT_CONSTRUCT は SQL NULL 値を省き、[OBJECT_CONSTRUCT_KEEP_NULL](https://docs.snowflake.com/en/sql-reference/functions/object_construct_keep_null) は JSON null として残す。どちらも SQL NULL キーを省き、JSON null と文字列 'null' は区別する。位置引数のキーと値の組を使用し、重複キーはエラー。ワイルドカード展開は対象外。OBJECT_DELETE は指定したキーを除く。
 - [STRIP_NULL_VALUE](https://docs.snowflake.com/en/sql-reference/functions/strip_null_value) は最上位の JSON null を SQL NULL に変換する。ARRAY_CONSTRUCT_COMPACT は SQL NULL を除外し JSON null を保持する。ARRAY_CAT は2配列を順に連結し、SQL NULL 入力があれば SQL NULL。検証範囲は[第十八次](../measurements/stage-3k-02.md)を参照。
 - [パス参照](https://docs.snowflake.com/en/user-guide/querying-semistructured) は `[表別名.]列:key.child[0]`、二重引用符で囲んだキー、0 始まりの非負整数添字を扱う。JSON キーは大文字小文字を区別する。欠損、範囲外、構造の不一致は SQL NULL。パスの結果は JSON 表現で、`::VARCHAR` は文字列の引用符とエスケープを外し、`::BIGINT` は整数を返す。JSON null のこれらの変換は SQL NULL。文字列リテラルやコメントをパスとして置換しない。
-- [FLATTEN](https://docs.snowflake.com/en/sql-reference/functions/flatten) は上記の別名付きの相関した LATERAL 形式と `TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` を扱う。既定では1階層を展開し、SEQ（入力行の識別子）、KEY、PATH、INDEX、VALUE、THIS（展開元）を返す。配列では KEY は NULL、INDEX は 0 始まり。オブジェクトでは KEY がキー名で INDEX は NULL。空の配列・オブジェクト、スカラー、NULL は既定で 0 行。OUTER => TRUE では KEY・INDEX・VALUE が SQL NULL の行を 1 件残す。空の配列・オブジェクトでは THIS も SQL NULL。配列中の JSON null は INDEX を持つ通常行。`SELECT *` は元表の列と展開した 6 列、`e.*` は元表の列、`f.*` は展開した 6 列だけを返す。入力式は元の行ごとに一度だけ評価し、同じ展開元から VALUE と THIS を得る。1 入力値につき最大 100 万要素、展開時の推定サイズは 64 MiB まで。THIS を参照する場合は展開元の JSON のバイト数を要素数分、その推定に含める。超過時は `RESOURCE_LIMIT_EXCEEDED` とする。OUTER は真偽値リテラルを指定する。前段の VALUE を入力にした多段 LATERAL に対応。`RECURSIVE => TRUE` で配列・オブジェクトを深さ優先で展開し、PATH に `a[0].b` 形式の経路、THIS に直近の親を返す。上限は入力ごとの全階層合計。既定の非再帰展開ではオブジェクトの従来の括弧表記を維持。MODE・PATH 引数は対象外。
+- [FLATTEN](https://docs.snowflake.com/en/sql-reference/functions/flatten) は上記の別名付きの相関した LATERAL 形式と `TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` を扱う。既定では1階層を展開し、SEQ（入力行の識別子）、KEY、PATH、INDEX、VALUE、THIS（展開元）を返す。配列では KEY は NULL、INDEX は 0 始まり。オブジェクトでは KEY がキー名で INDEX は NULL。空の配列・オブジェクト、スカラー、NULL は既定で 0 行。OUTER => TRUE では KEY・INDEX・VALUE が SQL NULL の行を 1 件残す。空の配列・オブジェクトでは THIS も SQL NULL。配列中の JSON null は INDEX を持つ通常行。`SELECT *` は元表の列と展開した 6 列、`e.*` は元表の列、`f.*` は展開した 6 列だけを返す。入力式は元の行ごとに一度だけ評価し、同じ展開元から VALUE と THIS を得る。1 入力値につき最大 100 万要素、展開時の推定サイズは 64 MiB まで。THIS を参照する場合は展開元の JSON のバイト数を要素数分、その推定に含める。超過時は `RESOURCE_LIMIT_EXCEEDED` とする。OUTER は真偽値リテラルを指定する。前段の VALUE を入力にした多段 LATERAL に対応。`RECURSIVE => TRUE` で配列・オブジェクトを深さ優先で展開し、PATH に `a[0].b` 形式の経路、THIS に直近の親を返す。上限は入力ごとの全階層合計。既定の非再帰展開ではオブジェクトの従来の括弧表記を維持。PATH と MODE は文字列定数を受け付ける。PATH は入れ子のキー、引用キー、配列添字を扱う。MODE は OBJECT、ARRAY、BOTH を指定できる。動的なパス式は非対応。
 - JSON の COPY INTO は、列名照合を指定しない単一の VARIANT・OBJECT・ARRAY 列では 1 レコード全体を読み込む。既定は空行を除く 1 行 1 値。`STRIP_OUTER_ARRAY=TRUE` では外側の配列の各要素を 1 レコードとする。列名照合時は対象の半構造化列に対応する JSON 値を保存し、欠損と明示的な null を区別する。重複取り込み防止、エラー処理、通常列への照合は §9.8 に従う。
 - §8.1 のマスキングは元の列に適用する。パス抽出、展開（THIS を含む）、条件判定、集計のいずれも許可された行とマスキング後の値だけを使う。ロールやポリシーが変わった後に以前のキャッシュを流用しない。
 - ポリシー引数と Stream の元表列でも論理型に従って変換する。`CASE` の結果候補や `COALESCE` の引数が SQL NULL を除いて同じ半構造化型なら、その論理型を維持する。
@@ -1457,6 +1468,8 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 - 計画02で加えたエラーコード: `INVALID_PRIVILEGE`（対象に付けられない権限、`OWNERSHIP` の通常の付与、`READ` のない `WRITE` など）、`ROLE_GRANT_CYCLE`、`DEPENDENT_GRANTS_EXIST`、`CURRENT_GRANTS_EXIST`、`LAST_ACCOUNTADMIN`、`SYSTEM_OBJECT_PROTECTED`、`OBJECT_HAS_DEPENDENTS`、`INVALID_STATE`（ウェアハウスの状態の遷移、1つの列に2つ目のマスキングポリシーなど）、`INVALID_PARAMETER_VALUE`、`REGISTRATION_LIMIT_REACHED`、`INTERNAL_ERROR`。計画03で `INVALID_VALUE_FOR_TYPE`（列の型に変換できない値。`INSERT` の `'abc'` → `BIGINT` など）を加えた。計画07で `AUTHORIZATION_UNAVAILABLE`（権限の正本（Account DO）と通信できず、文の認可を確定できない。§4.3の13により推測で許可せず拒否する。SQLSTATE `08006`、HTTP 503）を加えた。計画1A-03で `RESOURCE_LIMIT_EXCEEDED`（費用の上限に達した。§6.4。SQLSTATE `53000`、HTTP 429）を加えた。SQLSTATEとの対応はコア（`crates/core/src/error.rs`）が持つ。
 
 ## 11. Snowflakeとの差異
+
+段階4では定型の Dynamic Tables、定数 PATH・MODE の FLATTEN、専用クライアントで実行する SQL を確認した。任意の更新グラフ、JSONPath 全般、すべての数値・日時変換や Snowflake 固有のクライアントプロトコルは保証範囲に含めない。[既知の制限](../../samples/quickstart/PREVIEW.md)を参照。
 
 | 項目 | Snowflake | ShirokumaLH | 理由 |
 |---|---|---|---|
