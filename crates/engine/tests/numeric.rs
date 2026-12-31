@@ -891,7 +891,7 @@ async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
         assert_eq!(err.code, ErrorCode::InvalidValueForType, "{err}");
     }
     for text in [
-        "1000000000000000000000000000000000.0",
+        "100000000000000000000000000000000000000.0",
         "3618502788666131106986593281521497120414687020801267626233049500247285301248.000000",
     ] {
         let err = run(&format!(
@@ -914,7 +914,24 @@ async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
             .value(0),
         10i128.pow(38) - 1
     );
-    for text in ["9223372036854775808", "-9223372036854775809"] {
+    // Exact integer literals above i64 now widen rather than failing.
+    for text in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "99999999999999999999999999999999999999",
+    ] {
+        let b = run(&format!("SELECT coalesce('{text}',1)")).await.unwrap();
+        let a = b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(
+            a.value(0),
+            text.parse::<i128>().unwrap() * 10i128.pow(a.scale() as u32)
+        );
+    }
+    for text in ["1e-38", "1e400", "100000000000000000000000000000000000000"] {
         let err = run(&format!("SELECT coalesce('{text}',1)"))
             .await
             .unwrap_err();
