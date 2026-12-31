@@ -286,12 +286,30 @@ run_edge() {
 start edge "$edge" run_edge
 if [[ "${1:-}" == --quickstart ]]; then
   [[ -n "$project" ]] || exit 2
-  export LH_BI_STATE="$work/bi.json" LH_ENGINE_PID="$engine_pid"
   if [[ "$2" == demo-dbt-*m-tlc || "$2" == demo-bi-10m-tlc ]]; then
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
-  if [[ "$2" == demo-python* ]]; then
+  if [[ "$2" == demo-bi* ]]; then
+    export LH_BI_STATE="$work/bi.json" LH_ENGINE_PID="$engine_pid" LH_EDGE_PID="${pids[1]}"
+    PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2" &
+    worker=$!
+    while [[ ! -f "$work/restart" ]]; do
+      if ! kill -0 "$worker" 2>/dev/null; then
+        wait "$worker" || exit $?
+        echo "Missing BI restart checkpoint" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    kill -KILL "$engine_pid"
+    wait "$engine_pid" 2>/dev/null || true
+    pids=("$LH_EDGE_PID")
+    start engine-resumed "$engine" run_engine
+    touch "$work/resumed"
+    wait "$worker"
+    worker=""
+  elif [[ "$2" == demo-python* ]]; then
     PYTHONPATH= python3 -B scripts/quickstart.py "$edge" "$2"
   else
     PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2"

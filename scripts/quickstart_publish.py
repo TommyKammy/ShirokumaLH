@@ -39,6 +39,8 @@ def publish(port, tmp, initial, final, build, tlc, scale):
             child.wait(timeout=180)
         if child.returncode:
             raise RuntimeError("BI readers failed")
-    ms = json.loads((tmp / "timing.json").read_text())
+    ms, rss, counts = json.loads((tmp / "timing.json").read_text())
     print("PASS BI", title, ms, flush=True)
-    Path(os.environ["LH_BI_STATE"]).write_text(json.dumps([final, ms, title, scale]))
+    Path(os.environ["LH_BI_STATE"]).write_text(
+        json.dumps([final, ms, title, scale, rss, counts])
+    )

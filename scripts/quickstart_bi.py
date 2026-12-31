@@ -1,6 +1,7 @@
 """Disposable Superset dashboard with two independent chart clients."""
 
 import json
+import os
 import secrets
 import sys
 import time
@@ -13,6 +14,7 @@ import bi_e2e as bi
 import shirokumalh as lh
 from stage3f_mart import read_token
 from stage3f_restart import admin_token
+from stage3f_scale import ResidentMemory
 from stage3i_publication import local_api
 
 
@@ -146,6 +148,8 @@ def measure(api, other, charts, c, tmp):
         finally:
             stop.set()
     counts = [job.result() for job in jobs]
+    if not all(before and after for before, after in counts):
+        raise RuntimeError(f"Missing reader overlap: {counts}")
     print("BI_READS before/after", counts, flush=True)
     samples = [[], []]
     for i in range(6):
@@ -155,7 +159,7 @@ def measure(api, other, charts, c, tmp):
                 raise ValueError((idx, rows, new))
             samples[idx].append(round(ms, 2))
     print("BI_MS raw/aggregate", samples, flush=True)
-    (tmp / "timing.json").write_text(json.dumps([median(s[1:]) for s in samples]))
+    return [median(s[1:]) for s in samples], counts
 
 
 def run(port, tmp, title):
@@ -190,7 +194,32 @@ def run(port, tmp, title):
                 api.login()
                 other.login()
                 charts = save(api, origin, title)
-                measure(api, other, charts, c, tmp)
+                with ResidentMemory().monitor() as memory:
+                    memory.enter("refresh", server.process)
+                    ms, counts = measure(api, other, charts, c, tmp)
+                rss = memory.peaks["refresh"]
+                print("RSS_KIB", rss, flush=True)
+                work = Path(os.environ["LH_BI_STATE"]).parent
+                (work / "restart").touch()
+                deadline = time.monotonic() + 60
+                while not (work / "resumed").exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("engine restart")
+                    time.sleep(0.1)
+                expected = json.loads((tmp / "expected.json").read_text())[1]
+                for client in (api, other):
+                    for cid in charts:
+                        if fetch(client, cid)[0] != expected:
+                            raise ValueError("BI mismatch after engine restart")
+                if c.execute("SELECT COUNT(*) FROM mart_stream").fetchone() != (0,):
+                    raise ValueError("Unexpected Stream backlog")
+                actual = c.execute(
+                    "SELECT category,n,total FROM by_category ORDER BY category"
+                ).fetchall()
+                if [list(row) for row in actual] != expected:
+                    raise ValueError("Python mismatch after engine restart")
+                print("PASS BI restart", flush=True)
+                (tmp / "timing.json").write_text(json.dumps([ms, rss, counts]))
             finally:
                 server.stop()
 
