@@ -161,6 +161,16 @@ def bounds(c, pid, work):
             assert any("limit=merged_ranges ranges=513" in s for s in trace) and any(
                 s.startswith("stream full") and "paired=true" in s for s in trace
             )
+    # All predicate columns are absent in the original Parquet files.
+    # An empty leaf projection must still preserve physical row numbers.
+    c.execute("CREATE TABLE evolved(id BIGINT, amount BIGINT)")
+    for i in range(6):
+        c.execute(f"INSERT INTO evolved VALUES ({2 * i},10),({2 * i + 1},20)")
+    c.execute("ALTER TABLE evolved ADD COLUMN extra BIGINT")
+    c.execute("UPDATE evolved SET extra=3 WHERE extra IS NULL")
+    assert c.execute("SELECT id,amount,extra FROM evolved ORDER BY id").fetchall() == [
+        (i, 10 + 10 * (i % 2), 3) for i in range(12)
+    ]
     print("PASS bounds", flush=True)
 
 

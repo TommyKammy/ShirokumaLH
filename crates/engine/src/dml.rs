@@ -449,10 +449,15 @@ impl TableProvider for RawFiles {
                         .plan_files()
                         .await
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let wanted: BTreeSet<_> =
+                        selected.iter().map(|p| p.task.data_file_path()).collect();
                     let mut tasks = BTreeMap::new();
                     let mut valid = true;
                     while let Some(task) = stream.next().await {
                         let task = task.map_err(|e| DataFusionError::External(Box::new(e)))?;
+                        if !wanted.contains(task.data_file_path()) {
+                            continue;
+                        }
                         if task.predicate().is_some()
                             || !task.deletes().is_empty()
                             || !base.fields().iter().all(|f| {
@@ -482,8 +487,14 @@ impl TableProvider for RawFiles {
                         let schema = Arc::new(self.schema.project(&cols)?);
                         let mapped = indices
                             .iter()
-                            .map(|i| cols.binary_search(i).expect("valid projection"))
-                            .collect();
+                            .map(|i| {
+                                cols.binary_search(i).map_err(|_| {
+                                    DataFusionError::Plan(format!(
+                                        "Invalid DML projection index {i}"
+                                    ))
+                                })
+                            })
+                            .collect::<DFResult<Vec<_>>>()?;
                         let parts = selected
                             .iter()
                             .map(|p| -> Arc<dyn PartitionStream> {
