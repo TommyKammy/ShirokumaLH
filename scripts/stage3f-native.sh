@@ -306,6 +306,21 @@ if [[ "${1:-}" == --quickstart ]]; then
       fi
       sleep 0.1
     done
+    if [[ "${LH_MART_RECOVERY:-}" == 1 ]]; then
+      # This isolated Quickstart owns exactly the two service processes.
+      [[ ${#pids[@]} == 2 && -f "$work/arm.lost" ]] || exit 1
+      kill -KILL "$LH_EDGE_PID" "$engine_pid"
+      wait "$LH_EDGE_PID" 2>/dev/null || true
+      wait "$engine_pid" 2>/dev/null || true
+      pids=()
+      touch "$work/arm.release"
+      start engine-recovered "$engine" run_engine
+      start edge-recovered "$edge" run_edge
+      touch "$work/resumed"
+      wait "$worker"
+      worker=""
+      exit 0
+    fi
     kill -KILL "$engine_pid"
     wait "$engine_pid" 2>/dev/null || true
     survivors=()

@@ -1,5 +1,8 @@
 """Single-schema, autocommit ShirokumaLH adapter for local dbt Core."""
 
+import os
+import re
+
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,7 +89,15 @@ class Connections(SQLConnectionManager):
             self.exception_handler(sql),
             self.get_thread_connection().handle.cursor() as c,
         ):
-            c.execute(sql)
+            # The dedicated recovery mart executes one MERGE per model and batch.
+            match = re.match(
+                r"(?is)^(?:\s|/\*.*?\*/)*merge\s+into\s+(fact|by_category)\s+", sql
+            )
+            op = os.getenv("LH_MART_OP_" + match[1].upper()) if match else None
+            if op:
+                c.execute(sql, operation_id=op)
+            else:
+                c.execute(sql)
             data = empty_table()
             if fetch:
                 names = [col[0].lower() for col in c.description]

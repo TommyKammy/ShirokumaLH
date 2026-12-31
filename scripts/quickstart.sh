@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=target/lh-quickstart
+recover=0
+case "${1:-}" in
+  demo-recovery) recover=1; set -- demo-bi ;;
+  demo-recovery-10m-tlc) recover=1; set -- demo-bi-10m-tlc ;;
+esac
 runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0)
 locks=samples/quickstart/locks
 compose=(docker compose -f deploy/native/compose.yaml)
@@ -93,6 +98,10 @@ if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
   runner+=(python -I -B scripts/preview_env.py "$profile")
 fi
 args=(--isolated)
+if [[ "$recover" == 1 ]]; then
+  export LH_MART_RECOVERY=1 LH_MERGE_HOLD=1
+  args+=(--lost-commit)
+fi
 if [[ "$1" == demo-test ]]; then
   export LH_MERGE_HOLD=1
   args+=(--lost-commit)

@@ -225,6 +225,13 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
         c.execute("CREATE STREAM mart_stream ON TABLE sales")
         c.execute("CREATE TABLE mart_inbox(batch_id BIGINT,id BIGINT,category BIGINT)")
         c.execute("CREATE TABLE mart_done(batch_id BIGINT)")
+        if os.getenv("LH_MART_RECOVERY"):
+            from mart_resume import freeze
+
+            c.execute(
+                "CREATE TABLE mart_ops(batch_id BIGINT,detail_op VARCHAR,summary_op VARCHAR)"
+            )
+            freeze(c, 0)
         new_category = max(row[0] for row in initial[1]) + 1
         for sql in [
             f"UPDATE sales SET cents=12345,category={new_category} WHERE id=1",
@@ -235,6 +242,20 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
             c.execute(sql)
             db.execute(sql)
         batch, window = require_batch(c)
+        if os.getenv("LH_MART_RECOVERY"):
+            from mart_fault import exercise
+            from mart_resume import operations
+
+            exercise(
+                port,
+                tmp,
+                dict(env, **operations(c, batch)),
+                window,
+                db,
+                initial[1],
+                verify,
+            )
+            return
         if not scale and not bi:
             interrupt(tmp, env, c, window, initial[1])
         # Reopen the SQL session, without supplying a batch ID or change keys.

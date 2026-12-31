@@ -36,8 +36,8 @@ def verify_pair(c, pair):
         ).fetchall():
             raise RuntimeError("Invalid mart identity")
     if c.execute(f"""SELECT COUNT(*) FROM sales s FULL OUTER JOIN {fact} f ON s.id=f.id
-        WHERE s.id IS NULL OR f.id IS NULL OR s.category IS DISTINCT FROM f.category
-        OR s.cents IS DISTINCT FROM f.cents""").fetchone() != (0,):
+        WHERE s.id IS NULL OR f.id IS NULL OR (s.category IS DISTINCT FROM f.category)
+        OR (s.cents IS DISTINCT FROM f.cents)""").fetchone() != (0,):
         raise RuntimeError("Published detail differs from sales")
     expected = c.execute("""SELECT category,COUNT(*),COUNT(cents),SUM(cents)
         FROM sales GROUP BY category ORDER BY category""").fetchall()
@@ -56,6 +56,23 @@ def freeze(c, generation):
             c.execute(f"CREATE TABLE {target} CLONE {source}")
     # A previous attempt may already have created either clone. Never replace it.
     verify_pair(c, pair)
+
+
+def operations(c, batch):
+    from shirokumalh.recovery import _operation
+
+    query = f"SELECT detail_op,summary_op FROM mart_ops WHERE batch_id={batch}"
+    rows = c.execute(query).fetchall()
+    if not rows:
+        c.execute(
+            f"INSERT INTO mart_ops VALUES ({batch},'{_operation()}','{_operation()}')"
+        )
+        rows = c.execute(query).fetchall()
+    if len(rows) != 1 or not all(rows[0]) or len(set(rows[0])) != 2:
+        raise RuntimeError("Ambiguous operation journal")
+    return dict(
+        zip(("LH_MART_OP_FACT", "LH_MART_OP_BY_CATEGORY"), rows[0], strict=True)
+    )
 
 
 def resume(port, token):
@@ -78,6 +95,7 @@ def resume(port, token):
             DBT_SEND_ANONYMOUS_USAGE_STATS="false",
             PYTHONPATH="",
         )
+        env.update(operations(c, batch))
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             shutil.copytree(ROOT / "samples/quickstart/dbt", tmp / "project")
