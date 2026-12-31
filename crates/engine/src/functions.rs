@@ -831,6 +831,22 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
 
+        "ROUND" if positional_exprs(f).is_some_and(|a| a.len() == 3) => {
+            let mut args = positional_exprs(f).unwrap();
+            let Some(Expr::Value(mode)) = args.pop() else {
+                return Err(invalid_type("ROUND requires a literal rounding mode"));
+            };
+            let ast::Value::SingleQuotedString(mode) = mode.value else {
+                return Err(invalid_type("ROUND requires a literal rounding mode"));
+            };
+            let name = match mode.to_ascii_uppercase().as_str() {
+                "HALF_TO_EVEN" => "__lh_round_even",
+                "HALF_AWAY_FROM_ZERO" => "__lh_round_away",
+                _ => return Err(invalid_type("Invalid ROUND mode")),
+            };
+            replace_args(f, args)?;
+            set_name(f, name)?;
+        }
         "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
         "PERCENTILE_DISC" => {
             f.over = None;
@@ -2788,6 +2804,8 @@ pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) 
         Arc::new(substr_re),
     ));
     for (name, signature) in [
+        ("__lh_round_even", Signature::any(2, Volatility::Immutable)),
+        ("__lh_round_away", Signature::any(2, Volatility::Immutable)),
         ("__lh_mode", Signature::any(1, Volatility::Immutable)),
         (
             "__lh_convert_timezone",

@@ -189,7 +189,7 @@ impl ScalarUDFImpl for CheckedIntegerOp {
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum FixedOp {
     Binary(Operator, i8, i8, u8),
-    Round(i64),
+    Round(i64, bool),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -263,7 +263,7 @@ impl Fixed {
                     _ => unreachable!(),
                 }
             }
-            FixedOp::Round(places) => {
+            FixedOp::Round(places, even) => {
                 let digits = i64::from(self.scale) - places;
                 if digits <= 0 {
                     return Ok(x);
@@ -272,8 +272,11 @@ impl Fixed {
                     return Ok(0);
                 }
                 let divisor = 10i128.pow(digits as u32);
+                let remainder = (x % divisor).abs();
                 let rounded = x / divisor
-                    + if (x % divisor).abs() >= divisor / 2 {
+                    + if remainder > divisor / 2
+                        || (remainder == divisor / 2 && (!even || (x / divisor) % 2 != 0))
+                    {
                         x.signum()
                     } else {
                         0
@@ -294,7 +297,7 @@ impl ScalarUDFImpl for Fixed {
             FixedOp::Binary(Operator::Minus, ..) => "lh_number_sub",
             FixedOp::Binary(Operator::Multiply, ..) => "lh_number_mul",
             FixedOp::Binary(..) => "lh_number_div",
-            FixedOp::Round(_) => "lh_number_round",
+            FixedOp::Round(..) => "lh_number_round",
         }
     }
     fn signature(&self) -> &Signature {
@@ -302,7 +305,9 @@ impl ScalarUDFImpl for Fixed {
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(match self.op {
-            FixedOp::Round(n) => DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8),
+            FixedOp::Round(n, _) => {
+                DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8)
+            }
             FixedOp::Binary(_, _, _, p) => DataType::Decimal128(p, self.scale),
         })
     }
@@ -1020,7 +1025,11 @@ fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Exp
                     let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
                     if (!a.is_empty() || !b.is_empty())
                         && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
-                        && exponent.parse::<i32>().is_ok()
+                        && {
+                            // A syntactically valid exponent may itself exceed i32.
+                            let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+                            !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+                        }
                     {
                         DataFusionError::Execution("Decimal overflow".into())
                     } else {
@@ -1330,11 +1339,14 @@ fn rewrite_with_formats(
             }
         }
         if let Expr::ScalarFunction(f) = &e
-            && f.func.name() == "round"
+            && matches!(f.func.name(),"round"|"__lh_round_even"|"__lh_round_away")
             && (1..=2).contains(&f.args.len())
             && let DataType::Decimal128(_, scale @ 0..=38) = f.args[0].get_type(schema)?
         {
             use datafusion::scalar::ScalarValue;
+            if matches!(f.args.get(1),Some(Expr::Literal(v,_)) if v.is_null()){
+                return Ok(Transformed::yes(Expr::Literal(ScalarValue::Decimal128(None,38,0),None)));
+            }
             let places = match f.args.get(1) {
                 None => Some(0),
                 Some(Expr::Literal(ScalarValue::Int64(n), _)) => *n,
@@ -1347,11 +1359,11 @@ fn rewrite_with_formats(
             if let Some(n) = places {
                 if !(-38..=38).contains(&n) {
                     return Err(DataFusionError::Execution(
-                        "ROUND scale outside -38..38".into(),
+                        "ROUND scale overflow: outside -38..38".into(),
                     ));
                 }
                 return Ok(Transformed::yes(Fixed::expr(
-                    FixedOp::Round(n),
+                    FixedOp::Round(n,f.func.name()=="__lh_round_even"),
                     scale,
                     vec![f.args[0].clone()],
                 )));
