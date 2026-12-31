@@ -629,9 +629,12 @@ fn combined_ranges<'a>(
         }
         live.insert(path, i);
     }
+    // Bound total hint material, allowing long chains of small updates.
+    let mut remaining = 64 * 65536usize;
     for summary in summaries {
         let props = &summary.additional_properties;
         let json = props.get("shirokuma.file-ranges.v2")?;
+        remaining = remaining.checked_sub(json.len())?;
         if json.len() > 65536
             || props.get("shirokuma.file-ranges.check")? != &crate::snapshot::range_checksum(json)
             || !props
@@ -890,7 +893,7 @@ pub(crate) async fn evaluate(
         }
         let ranges = if policies.is_empty()
             && source.timestamp_zones.is_empty()
-            && (1..=64).contains(&chain.len())
+            && (1..=4096).contains(&chain.len())
         {
             let snapshots = chain
                 .iter()
