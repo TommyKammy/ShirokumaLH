@@ -459,7 +459,11 @@ if [[ "${1:-}" == --3l-mart ]]; then
     # Restart only the disposable engine. Preserve the Edge and Iceberg catalog.
     edge_pid=${pids[1]}
     for route in ledger raw; do
-      kill "$engine_pid"
+      if [[ -n "${LH_HARD_RESTART:-}" ]]; then
+        kill -KILL "$engine_pid"
+      else
+        kill "$engine_pid"
+      fi
       wait "$engine_pid" || true
       pids=("$edge_pid")
       start "engine-$route" "$engine" run_engine

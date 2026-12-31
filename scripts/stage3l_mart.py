@@ -286,13 +286,11 @@ def run(port, work):
             )
             return rows, c.description
 
-        pending = 0
+        estimate = monthly.WriterEstimate()
 
         def write(sql):
-            nonlocal pending
-            # The sole writer estimates images from committed row counts.
             affected = c.execute(sql).fetchone()[0]
-            pending += affected * (2 if sql.startswith("UPDATE ") else 1)
+            estimate.record(sql.split()[0], affected)
 
         digits = ",".join(f"({i})" for i in range(10))
         for b in range(21):
@@ -308,7 +306,7 @@ def run(port, work):
                 )
             if b == 19:
                 build("ledger", False)
-                pending = 0
+                estimate.images = 0
                 c.execute("CREATE STREAM changes ON TABLE raw_orders")
                 if live:
                     return concurrent(port, work, c, size, expected, build)
@@ -322,17 +320,17 @@ def run(port, work):
             expected[None, sku] = expected.pop((2, sku))
 
         def verify(name, images):
-            nonlocal pending
             if os.getenv("LH_AUTO"):
                 assert monthly.read(c)[0] == "raw"
-                assert pending == images, (pending, images)
-                mode = monthly.refresh(c, n, build, images=pending)
-                pending = 0
-                assert mode == ("rebuild" if images >= n / 100 else "incremental"), (
+                assert estimate.images == images, (estimate, images)
+                rows = sum(lines for lines, _ in expected.values())
+                assert estimate.rows == rows
+                mode = estimate.refresh(c, build)
+                assert mode == ("rebuild" if images * 100 >= rows else "incremental"), (
                     images,
                     mode,
                 )
-                assert monthly.refresh(c, n, build) == "reuse"
+                assert estimate.refresh(c, build) == "reuse"
                 assert monthly.read(c) == ("ledger", c.execute(monthly.RAW).fetchall())
                 assert (
                     c.execute(
@@ -394,4 +392,6 @@ if __name__ == "__main__":
             c.execute("USE WAREHOUSE WH")
             c.execute("USE SCHEMA GD.S")
             c.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+            if os.getenv("LH_HARD_RESTART"):
+                assert not monthly.dirty(c)
             benchmark(c, sys.argv[3], (work / "oracle.json").read_text())
