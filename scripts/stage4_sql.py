@@ -7,7 +7,6 @@ from decimal import Decimal
 from statistics import median
 from time import perf_counter
 
-import duckdb
 import shirokumalh as lh
 from stage3f_restart import admin_token
 from stage3m_gap import cases, twenty_first, twenty_second
@@ -97,6 +96,7 @@ def gap23():
 
 
 def measure(c):
+    import duckdb
     from quickstart_scale import load_large
 
     with duckdb.connect() as db:
