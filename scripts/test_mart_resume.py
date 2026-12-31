@@ -1,0 +1,44 @@
+"""Local publication invariants, including incomplete clone pairs."""
+
+import unittest
+import duckdb
+from mart_resume import names, pin, verify_pair
+from quickstart_dbt import mark_done
+
+
+class GenerationTests(unittest.TestCase):
+    def setUp(self):
+        self.db = duckdb.connect()
+        self.addCleanup(self.db.close)
+        self.db.execute("""
+        create table sales(id bigint,category bigint,cents bigint);
+        insert into sales values (1,1,5),(2,1,null);
+        create table pub_fact_1 as select * from sales;
+        create table pub_summary_1 as select 1 category,2 n,1 priced,5 total;
+        create table mart_done(batch_id bigint);
+        create table mart_inbox as select 1 batch_id,1 id,1 category;
+        create table mart_stream as select * from sales where false
+        """)
+
+    def test_pin_survives_cutover(self):
+        before = pin(self.db)
+        verify_pair(self.db, names(1))
+        mark_done(self.db, 1)
+        self.assertEqual(before, names(0))
+        self.assertEqual(pin(self.db), names(1))
+
+    def test_reject_bad_pair(self):
+        for sql in [
+            "delete from pub_fact_1 where id=1",
+            "insert into pub_fact_1 values (1,1,5)",
+            "update pub_fact_1 set cents=0 where id=2",
+            "update pub_summary_1 set priced=2",
+            "delete from pub_summary_1",
+        ]:
+            with self.subTest(sql=sql):
+                self.db.execute("begin")
+                self.db.execute(sql)
+                with self.assertRaises(RuntimeError):
+                    verify_pair(self.db, names(1))
+                self.assertEqual(pin(self.db), names(0))
+                self.db.execute("rollback")
