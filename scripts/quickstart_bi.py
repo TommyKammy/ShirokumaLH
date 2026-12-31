@@ -60,6 +60,9 @@ def save(api, origin, title):
             "metric_option": "metric_cents",
         }
         params, ctx = bi.build_chart_payload(ds, profile)
+        params["column_config"] = {
+            key: {"d3NumberFormat": ",.0f"} for key in ("count", "cents")
+        }
         q = ctx["queries"][0]
         if table == "BY_CATEGORY":
             params["metrics"][0] = dict(
@@ -93,12 +96,18 @@ def save(api, origin, title):
         f"/api/v1/dashboard/{did}",
         json={"position_json": json.dumps(layout), "published": True},
     )
-    return charts
+    return did, charts
 
 
-def fetch(api, cid):
+def fetch(api, cid, upper=None):
     start = time.perf_counter()
-    data = api.chart_data(cid, force=True)["data"]
+    ctx = api.get_chart(cid)["query_context"]
+    result = api.post_chart_data(
+        ctx, force=True, where=f"CATEGORY < {upper}" if upper else None
+    )
+    if result.get("is_cached") or (upper and str(upper) not in result["query"]):
+        raise ValueError("Unexpected chart cache or filter")
+    data = result["data"]
     return sorted([[r["CATEGORY"], r["count"], r["cents"]] for r in data]), (
         time.perf_counter() - start
     ) * 1000
@@ -159,7 +168,16 @@ def measure(api, other, charts, c, tmp):
                 raise ValueError((idx, rows, new))
             samples[idx].append(round(ms, 2))
     print("BI_MS raw/aggregate", samples, flush=True)
-    return [median(s[1:]) for s in samples], counts
+    varied = [[], []]
+    for i in range(6):
+        upper = max(r[0] for r in new) + 1000 + i
+        for idx in (i % 2, 1 - i % 2):
+            rows, ms = fetch((api, other)[i % 2], charts[idx], upper)
+            if rows != new:
+                raise ValueError("Filtered chart changed totals")
+            varied[idx].append(round(ms, 2))
+    print("BI_VARIED_MS", varied, flush=True)
+    return [median(s[1:]) for s in samples + varied], counts
 
 
 def run(port, tmp, title):
@@ -193,7 +211,7 @@ def run(port, tmp, title):
                 )
                 api.login()
                 other.login()
-                charts = save(api, origin, title)
+                did, charts = save(api, origin, title)
                 with ResidentMemory().monitor() as memory:
                     memory.enter("refresh", server.process)
                     ms, counts = measure(api, other, charts, c, tmp)
@@ -219,7 +237,28 @@ def run(port, tmp, title):
                 if [list(row) for row in actual] != expected:
                     raise ValueError("Python mismatch after engine restart")
                 print("PASS BI restart", flush=True)
-                (tmp / "timing.json").write_text(json.dumps([ms, rss, counts]))
+                view = bi.run_browser_evidence(
+                    base_url=server.base_url,
+                    user=server.admin_user,
+                    password=server.admin_password,
+                    chart_id=charts[0],
+                    dashboard_id=did,
+                    phase="dashboard",
+                    evidence_dir=tmp,
+                    expected=["原表", "事前集計"]
+                    + [f"{k} {n:,} {total:,}" for k, n, total in expected],
+                    secrets_list=[
+                        pat,
+                        token,
+                        server.admin_password,
+                        server.second_password,
+                        server.secret_key,
+                    ],
+                )
+                print("DISPLAY_MS", view["display_ms"], flush=True)
+                (tmp / "timing.json").write_text(
+                    json.dumps([ms, rss, counts, view["display_ms"]])
+                )
             finally:
                 server.stop()
 

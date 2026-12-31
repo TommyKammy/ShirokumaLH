@@ -4,7 +4,8 @@ import json
 import os
 import subprocess
 import time
-from pathlib import Path
+
+from quickstart_bi_report import report
 
 
 def publish(port, tmp, initial, final, build, tlc, scale):
@@ -36,11 +37,9 @@ def publish(port, tmp, initial, final, build, tlc, scale):
             build()
         finally:
             (tmp / "done").touch()
-            child.wait(timeout=180)
+            child.wait(timeout=280)
         if child.returncode:
             raise RuntimeError("BI readers failed")
-    ms, rss, counts = json.loads((tmp / "timing.json").read_text())
+    ms, rss, counts, display = json.loads((tmp / "timing.json").read_text())
     print("PASS BI", title, ms, flush=True)
-    Path(os.environ["LH_BI_STATE"]).write_text(
-        json.dumps([final, ms, title, scale, rss, counts])
-    )
+    report(tmp, tlc, scale, ms, rss, counts, display)
