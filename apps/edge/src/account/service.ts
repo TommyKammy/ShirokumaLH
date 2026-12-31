@@ -1676,6 +1676,18 @@ export class AccountService {
     return suggestion;
   }
 
+  // Native gates share the account event loop. Never hand the gate the
+  // mutable core or retain it across an account reset.
+  localRead<R extends Extract<import("../core/types").CoreRequest, { op: "session" | "bind" }>>(request: R) {
+    if (request.op !== "session" && request.op !== "bind") throw new Error("Invalid local read");
+    try {
+      return this.checkedState().call(request);
+    } catch (error) {
+      if (error instanceof CoreTrap) this.core = undefined;
+      throw error;
+    }
+  }
+
   private checkedState(): CoreWasm {
     const core = this.state();
     if (core.call({ op: "version" }).version !== this.log.head()) {
