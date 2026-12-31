@@ -353,6 +353,14 @@ async fn build_commit_inner(
             .buffered(8);
         while let Some(entry) = entries.next().await {
             let (mf, manifest) = entry?;
+            // Older delete-only data manifests describe no live files.
+            // Keep them in their original snapshot, never unlink them here.
+            if mf.content == ManifestContentType::Data
+                && mf.added_files_count == Some(0)
+                && mf.existing_files_count == Some(0)
+            {
+                continue;
+            }
             let Some(manifest) = manifest else {
                 if change.remove_all {
                     removed_deletes += u64::from(mf.content == ManifestContentType::Deletes);
