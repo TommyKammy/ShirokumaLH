@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbt-shirokumalh"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["dbt-core==1.12.8","shirokumalh==0.1.0"]
+
+[tool.setuptools.packages.find]
+include = ["dbt.adapters.shirokumalh", "dbt.include.shirokumalh"]
+
+[tool.setuptools.package-data]
+"dbt.include.shirokumalh" = ["dbt_project.yml","macros/*.sql"]

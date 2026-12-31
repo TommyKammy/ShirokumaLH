@@ -615,6 +615,7 @@ def run_browser_evidence(
     expected: list[str],
     secrets_list: list[str],
     dashboard_id: int | None = None,
+    dashboard_rows: list[str] | None = None,
 ) -> dict[str, Any]:
     browser_script = HERE / "browser_evidence.mjs"
     require(browser_script.exists(), "browser_evidence.mjs is missing")
@@ -630,6 +631,7 @@ def run_browser_evidence(
         "LH_BI_PHASE": phase,
         "LH_BI_EVIDENCE_DIR": str(evidence_dir),
         "LH_BI_EXPECT": json.dumps(expected),
+        "LH_BI_DASHBOARD_ROWS": json.dumps(dashboard_rows or []),
     }
     (evidence_dir / "chrome-home").mkdir(parents=True, exist_ok=True)
     process = subprocess.run(

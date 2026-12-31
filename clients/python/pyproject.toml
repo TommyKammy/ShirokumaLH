@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shirokumalh"
+version = "0.1.0"
+description = "ShirokumaLH DB-API 2.0 client and Arrow result reader"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=18"]
+
+[project.optional-dependencies]
+frames = ["pandas>=2.2", "polars>=1.0"]
+notebook = ["ipykernel>=6", "nbclient>=0.10", "nbformat>=5.10"]
+
+[tool.setuptools]
+packages = ["shirokumalh"]

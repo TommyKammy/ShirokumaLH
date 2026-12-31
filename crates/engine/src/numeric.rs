@@ -940,9 +940,61 @@ fn align_branches(
 
 // Use the same checked significand parser as TO_DECIMAL. Arrow string
 // casts can accept an empty mantissa or wrap before the precision check.
+// Estimate width without evaluating the branch. An invalid or oversized
+// literal must not fail planning when COALESCE never selects it.
+fn literal_digits(expr: &Expr) -> Option<(i64, i64)> {
+    let Expr::Literal(value, _) = expr else {
+        return None;
+    };
+    let text = value.try_as_str().flatten()?.trim();
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exp = exp.parse::<i32>().ok()?;
+    let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = a.bytes().chain(b.bytes());
+    if !digits.clone().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let first = digits.clone().position(|c| c != b'0')?;
+    let trailing = digits.rev().take_while(|c| *c == b'0').count();
+    let point = a.len() as i64 + i64::from(exp);
+    Some((
+        (point - first as i64).max(0),
+        ((a.len() + b.len() - trailing) as i64 - point).max(0),
+    ))
+}
+
+fn literal_precision(args: &[Expr], types: &[DataType], precision: u8, scale: i8) -> (u8, i8) {
+    let mut fraction = 0i64;
+    let mut literal_whole = 0;
+    for (arg, ty) in args.iter().zip(types) {
+        match ty {
+            DataType::Decimal128(_, s) => fraction = fraction.max(i64::from(*s)),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                if !matches!(arg, Expr::Literal(..)) =>
+            {
+                fraction = fraction.max(5)
+            }
+            _ => {}
+        }
+        if let Some((whole, places)) = literal_digits(arg)
+            && places <= 37
+            && whole + places <= 38
+        {
+            literal_whole = literal_whole.max(whole);
+            fraction = fraction.max(places);
+        }
+    }
+    let whole = (i64::from(precision) - i64::from(scale)).max(literal_whole);
+    let target_scale = fraction.max(i64::from(scale).min(38 - literal_whole));
+    (((whole + target_scale).min(38)) as u8, target_scale as i8)
+}
+
 fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Expr {
+    let overflow =
+        literal_digits(&expr).is_some_and(|(whole, places)| places > 37 || whole + places > 38);
     let udf = datafusion::logical_expr::create_udf(
-        &format!("__lh_numeric_text_{p}_{s}_{bigint}"),
+        &format!("__lh_numeric_text_{p}_{s}_{bigint}_{overflow}"),
         vec![source],
         DataType::Decimal128(p, s),
         Volatility::Immutable,
@@ -958,6 +1010,9 @@ fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Exp
                     out.append_null();
                     continue;
                 };
+                if overflow {
+                    return Err(DataFusionError::Execution("Decimal overflow".into()));
+                }
                 let value = crate::functions::parse_fixed_text(text, p, s).ok_or_else(|| {
                     let t = text.trim();
                     let t = t.strip_prefix(['-', '+']).unwrap_or(t);
@@ -1059,7 +1114,7 @@ fn rewrite_with_formats(
                 };
                 matches!(value,Some(Expr::Literal(v,_)) if v.try_as_str().flatten().is_some_and(|s|{
                     let digits=s.strip_prefix(['-','+']).unwrap_or(s);
-                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
                 }))
             };
             if types.contains(&DataType::Int64)
@@ -1091,6 +1146,9 @@ fn rewrite_with_formats(
                 && let Some(DataType::Decimal128(p, s)) =
                     f.func.inner().coerce_types(&types)?.first().cloned()
             {
+                // The 18,5 text rule applies to columns. A numeric literal may
+                // need additional digits, including a negative power of ten.
+                let (p,s)=literal_precision(&f.args,&types,p,s);
                 for (arg, t) in f.args.iter_mut().zip(types) {
                     if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
                         *arg = checked_text(arg.clone(), t, p, s, false);

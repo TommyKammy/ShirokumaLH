@@ -92,21 +92,7 @@ fn date_part_from_expr(expr: &Expr) -> Option<&'static str> {
         },
         _ => return None,
     };
-    let lower = text.to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "year" | "y" | "yy" | "yyyy" => "year",
-        "quarter" | "q" | "qtr" | "qq" => "quarter",
-        "month" | "mon" | "mm" | "m" => "month",
-        "week" | "w" | "wk" | "ww" => "week",
-        "day" | "d" | "dd" | "dayofmonth" => "day",
-        "hour" | "h" | "hh" | "hr" => "hour",
-        "minute" | "mi" | "min" => "minute",
-        "second" | "s" | "sec" | "ss" => "second",
-        "millisecond" | "ms" => "millisecond",
-        "microsecond" | "us" => "microsecond",
-        "nanosecond" | "ns" => "nanosecond",
-        _ => return None,
-    })
+    shirokuma_sql::viewcols::canonical_date_part(text)
 }
 
 fn dateadd_logical_type(part: &str, input: &str) -> String {

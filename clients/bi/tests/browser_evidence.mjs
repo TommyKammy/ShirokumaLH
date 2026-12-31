@@ -125,13 +125,19 @@ try {
   });
   // Give the page's data request time to settle; wait for expected
   // aggregate labels/values to be visible when provided.
+  const rows = JSON.parse(process.env.LH_BI_DASHBOARD_ROWS || '[]');
   const deadline = Date.now() + 45000;
   let text = '';
   while (Date.now() < deadline) {
     text = await page.locator('body').innerText().catch(() => '');
     text = normalize(text);
     const foundAll = expected.every((needle) => text.includes(needle));
-    if (foundAll && text.length > 0) {
+    let tablesReady = true;
+    if (foundAll && rows.length) {
+      const tables = await page.locator('table').allInnerTexts().catch(() => []);
+      tablesReady = tables.filter(table => rows.every(row => normalize(table).includes(row))).length >= 2;
+    }
+    if (foundAll && tablesReady && text.length > 0) {
       result.display_ms = Math.round(performance.now() - start);
       result.chart_text_found = true;
       break;

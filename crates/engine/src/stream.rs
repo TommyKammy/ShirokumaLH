@@ -609,6 +609,19 @@ fn compatible_pair(a: &FileScanTask, b: &FileScanTask) -> bool {
         && a.record_count() == b.record_count()
 }
 
+const HINT_BYTES: usize = 64 * 65536;
+
+fn within_hint_depth(depth: usize) -> bool {
+    (1..=4096).contains(&depth)
+}
+
+fn remaining_hint_bytes(remaining: usize, bytes: usize) -> Option<usize> {
+    if bytes > 65536 {
+        return None;
+    }
+    remaining.checked_sub(bytes)
+}
+
 // Track immutable file identities across managed order-preserving rewrites.
 // Compare only the two endpoints, so reversals and repeated hits net out.
 fn combined_ranges<'a>(
@@ -629,11 +642,13 @@ fn combined_ranges<'a>(
         }
         live.insert(path, i);
     }
+    // Bound total hint material, allowing long chains of small updates.
+    let mut remaining = HINT_BYTES;
     for summary in summaries {
         let props = &summary.additional_properties;
         let json = props.get("shirokuma.file-ranges.v2")?;
-        if json.len() > 65536
-            || props.get("shirokuma.file-ranges.check")? != &crate::snapshot::range_checksum(json)
+        remaining = remaining_hint_bytes(remaining, json.len())?;
+        if props.get("shirokuma.file-ranges.check")? != &crate::snapshot::range_checksum(json)
             || !props
                 .iter()
                 .any(|(k, v)| v == "update" && crate::physical::Evidence::parse_key(k).is_some())
@@ -890,7 +905,7 @@ pub(crate) async fn evaluate(
         }
         let ranges = if policies.is_empty()
             && source.timestamp_zones.is_empty()
-            && (1..=64).contains(&chain.len())
+            && within_hint_depth(chain.len())
         {
             let snapshots = chain
                 .iter()
@@ -1135,6 +1150,18 @@ pub(crate) fn rewrite_has_data(
 mod tests {
     use super::*;
     use iceberg::spec::{DataFileFormat, Schema};
+
+    #[test]
+    fn long_history_budget_is_inclusive_and_never_wraps() {
+        assert!(!within_hint_depth(0));
+        assert!(within_hint_depth(65));
+        assert!(within_hint_depth(4096));
+        assert!(!within_hint_depth(4097));
+        assert_eq!(remaining_hint_bytes(HINT_BYTES, 65537), None);
+        let remaining = (0..128).try_fold(HINT_BYTES, |n, _| remaining_hint_bytes(n, 32768));
+        assert_eq!(remaining, Some(0));
+        assert_eq!(remaining_hint_bytes(remaining.unwrap(), 1), None);
+    }
 
     #[test]
     fn ignore_empty_groups_and_spans() {

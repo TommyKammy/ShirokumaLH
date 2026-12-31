@@ -67,3 +67,12 @@ it("tracks both parents, rejects indirect cycles before DDL and unwinds both str
     expect(calls.slice(-2)).toEqual(["DROP STREAM IF EXISTS D.S.BAD_LH_RIGHT","DROP STREAM IF EXISTS D.S.BAD_LH_LEFT"]);
   } finally {db.close();}
 });
+
+it("uses the same extrema for initial publication and affected-key refresh", () => {
+  for (const fn of ["MIN", "MAX"]) {
+    const plan = dynamicPlan(ddl.replace("SUM", fn))!;
+    for (const statement of plan.slice(1, 3)) {
+      expect(statement).toContain(`${fn}(V) AS net`);
+    }
+  }
+});

@@ -1,11 +1,34 @@
 """Single-writer monthly mart. Only the refresh job consumes CHANGES."""
 
+from dataclasses import dataclass
 from time import monotonic
 
 RAW = """SELECT period, SUM(cents) AS net FROM GD.S.raw_orders
 GROUP BY period ORDER BY period NULLS LAST"""
 MONTHLY = """SELECT period, SUM(net) AS net FROM GD.S.ledger
 GROUP BY period ORDER BY period NULLS LAST"""
+
+
+@dataclass
+class WriterEstimate:
+    """Track committed writes from a single owner without scanning the stream."""
+
+    rows: int = 0
+    images: int = 0
+
+    def record(self, action, count):
+        if action not in ("INSERT", "UPDATE", "DELETE") or count < 0:
+            raise ValueError("invalid committed write")
+        if action != "INSERT" and count > self.rows:
+            raise ValueError("affected rows exceed current size")
+        self.rows += {"INSERT": count, "UPDATE": 0, "DELETE": -count}[action]
+        self.images += count * (2 if action == "UPDATE" else 1)
+
+    def refresh(self, cur, build):
+        # Empty source with pending deletions must clear the ledger.
+        mode = refresh(cur, max(1, self.rows), build, images=self.images)
+        self.images = 0
+        return mode
 
 
 def strategy(events, rows):

@@ -4,7 +4,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"
-cargo build -p shirokuma-adapters-cloudflare --target wasm32-unknown-unknown --profile wasm
+cargo build --locked -p shirokuma-adapters-cloudflare --target wasm32-unknown-unknown --profile wasm
 mkdir -p apps/edge/wasm
 cp target/wasm32-unknown-unknown/wasm/shirokuma_adapters_cloudflare.wasm apps/edge/wasm/core.wasm
 ls -l apps/edge/wasm/core.wasm

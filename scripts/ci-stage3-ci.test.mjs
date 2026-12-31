@@ -243,6 +243,8 @@ test("CIに単体・隔離スタック・独立ADBC・Flight SQLの必須ジョ�
     "uv run --with fastavro==1.14.0 python -B -c 'import fastavro'",
     "uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'",
     "bash scripts/ci-stage3-isolated.sh",
+    "bash scripts/quickstart.sh ci-prepare",
+    "bash scripts/quickstart.sh ci-test",
   ]) {
     const index = isolated.indexOf(needle);
     assert.ok(index > previousIndex, `stage3-isolated: out of order: ${needle}`);

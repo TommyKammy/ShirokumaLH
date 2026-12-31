@@ -9,7 +9,11 @@ proxy=""
 worker=""
 observer=""
 bench_compose() {
-  docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
+  local base=(docker compose -p "$project" -f deploy/native/compose.yaml)
+  if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
+    base+=(-f samples/quickstart/locks/compose.yaml)
+  fi
+  "${base[@]}" -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM
@@ -223,6 +227,7 @@ if [[ "${1:-}" == --lost-commit ]]; then
   [[ -n "$project" ]] || exit 2
   shift
   export LH_ARM="$work/arm"
+  if [[ "${1:-}" == --quickstart ]]; then export LH_N3_DBT=1; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then export LH_ATOMIC_ARM="$LH_ARM"; fi
   python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
   proxy=$!
@@ -265,6 +270,7 @@ if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan 
     store=$(cat "$work/io.port")
   fi
 fi
+if [[ "${1:-}" == --4-history ]]; then export LH_DELTA_COST=1; fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
@@ -282,6 +288,42 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --quickstart ]]; then
+  [[ -n "$project" ]] || exit 2
+  if [[ "$2" == demo-dbt-*m-tlc || "$2" == demo-bi-10m-tlc ]]; then
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
+  if [[ "$2" == demo-bi* ]]; then
+    export LH_BI_WORK="$work" LH_ENGINE_PID="$engine_pid" LH_EDGE_PID="${pids[${#pids[@]}-1]}"
+    PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2" &
+    worker=$!
+    while [[ ! -f "$work/restart" ]]; do
+      if ! kill -0 "$worker" 2>/dev/null; then
+        wait "$worker" || exit $?
+        echo "Missing BI restart checkpoint" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    kill -KILL "$engine_pid"
+    wait "$engine_pid" 2>/dev/null || true
+    survivors=()
+    for pid in "${pids[@]}"; do
+      if [[ "$pid" != "$engine_pid" ]]; then survivors+=("$pid"); fi
+    done
+    pids=("${survivors[@]}")
+    start engine-resumed "$engine" run_engine
+    touch "$work/resumed"
+    wait "$worker"
+    worker=""
+  elif [[ "$2" == demo-python* ]]; then
+    PYTHONPATH= python3 -B scripts/quickstart.py "$edge" "$2"
+  else
+    PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2"
+  fi
+  exit 0
+fi
 if [[ "${1:-}" == --3j-scan || "${1:-}" == --3j-load ]]; then
   if [[ "${LH_STREAM_CHECK:-}" == 1 ]]; then
     source deploy/native/env.sh
@@ -380,14 +422,14 @@ if [[ "${1:-}" == --3m-distributed ]]; then
   exit 0
 fi
 if [[ "${1:-}" == --3m-chain ]]; then
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" start
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "start${2:+-$2}"
   kill -KILL "${pids[1]}" "${pids[0]}"
   wait "${pids[1]}" 2>/dev/null || true
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" resume
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "resume${2:+-$2}"
   exit 0
 fi
 if [[ "${1:-}" == --3m-span ]]; then
@@ -396,6 +438,24 @@ if [[ "${1:-}" == --3m-span ]]; then
 fi
 if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --4-history ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage4_history.py "$edge"
+  grep -E "^stream indexed .*snapshots=70 " "$work/engine.log"
+  exit 0
+fi
+if [[ "${1:-}" == --4-generated ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage4_generated.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --4-sql ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  PYTHONPATH=clients/python python3 -B scripts/stage4_sql.py "$edge" "${2:-gap}"
   exit 0
 fi
 if [[ "${1:-}" == --3m-marts ]]; then
@@ -426,7 +486,11 @@ if [[ "${1:-}" == --3l-mart ]]; then
     # Restart only the disposable engine. Preserve the Edge and Iceberg catalog.
     edge_pid=${pids[1]}
     for route in ledger raw; do
-      kill "$engine_pid"
+      if [[ -n "${LH_HARD_RESTART:-}" ]]; then
+        kill -KILL "$engine_pid"
+      else
+        kill "$engine_pid"
+      fi
       wait "$engine_pid" || true
       pids=("$edge_pid")
       start "engine-$route" "$engine" run_engine

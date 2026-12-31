@@ -19,7 +19,7 @@ from stage3f_restart import admin_token
 from stage3i import load
 
 
-def clients():
+def local_catalog():
     env = os.environ
     uri = env["SHIROKUMA_CATALOG_URI"]
     endpoint = env["SHIROKUMA_S3_ENDPOINT"]
@@ -42,6 +42,14 @@ def clients():
             "s3.region": "us-east-1",
         },
     )
+    return catalog
+
+
+def clients():
+    catalog = local_catalog()
+    endpoint = catalog.properties["s3.endpoint"]
+    key = catalog.properties["s3.access-key-id"]
+    secret = catalog.properties["s3.secret-access-key"]
     db = duckdb.connect()
     db.execute(
         "SET autoinstall_known_extensions=false;LOAD iceberg;LOAD httpfs;SET timezone='UTC';SET threads=8"

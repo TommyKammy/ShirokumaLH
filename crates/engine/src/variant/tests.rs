@@ -3438,14 +3438,14 @@ async fn flatten_natural_join_uses_known_table_schema_for_this() {
     let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_THIS" AS "J" ("VALUE")"#);
     let rewritten = rewrite_sql_typed(&sql, &catalog).unwrap();
     assert!(
-        rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, false)"),
+        rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, false, '', 'BOTH')"),
         "{sql}: {rewritten}"
     );
 
     let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_ALIAS" AS "J" ("THIS")"#);
     let rewritten = rewrite_sql_typed(&sql, &catalog).unwrap();
     assert!(
-        rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, true)"),
+        rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, true, '', 'BOTH')"),
         "{sql}: {rewritten}"
     );
 
@@ -4016,4 +4016,28 @@ async fn outer_flatten_keeps_empty_parents_and_distinguishes_json_null() {
     );
     let standalone=run_rewritten(&ctx,"SELECT f.\"INDEX\", f.\"VALUE\", f.\"THIS\" FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('{}'),OUTER=>TRUE)) f").await;
     assert_eq!(standalone, vec![expected_row(&[None, None, None])]);
+}
+
+#[tokio::test]
+async fn path_mode_outer_and_special_keys() {
+    let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"a.b":[{"雪":[3]}]}"#))]);
+    let (_,_,rows)=run_catalog(&ctx,&catalog,r#"SELECT "F"."PATH","F"."VALUE","F"."THIS"
+      FROM "D"."S"."T" AS "E", LATERAL FLATTEN(INPUT=>"E"."PAYLOAD",PATH=>'["a.b"][0].雪',MODE=>'array') AS "F""#).await;
+    assert_eq!(
+        rows,
+        vec![expected_row(&[
+            Some(r#"["a.b"][0].雪[0]"#),
+            Some("3"),
+            Some("[3]")
+        ])]
+    );
+    for option in [
+        "MODE=>'BAD'",
+        "PATH=>'a..b'",
+        "PATH=>3",
+        "MODE=>'ARRAY',MODE=>'BOTH'",
+    ] {
+        let sql = format!("SELECT * FROM TABLE(FLATTEN(INPUT=>PARSE_JSON('[]'),{option})) f");
+        assert!(rewrite_sql_typed(&sql, &catalog).is_err(), "{option}");
+    }
 }

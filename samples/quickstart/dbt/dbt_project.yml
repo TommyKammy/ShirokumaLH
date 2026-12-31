@@ -1,0 +1,10 @@
+name: quick_mart
+version: '1.0'
+profile: lh_sales
+models:
+  quick_mart:
+    +materialized: incremental
+quoting:
+  database: false
+  schema: false
+  identifier: false

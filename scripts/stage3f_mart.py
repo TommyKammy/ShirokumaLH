@@ -151,7 +151,7 @@ def verify_mart(port, cur, db, wh, local_api, token):
 
 
 @contextmanager
-def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=False, monthly_view=False):
+def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=False, monthly_view=False, sales=False):
     # This account is local to the temporary Node process.
     cur.execute("CREATE ROLE BI_READ")
     cur.execute("GRANT ROLE BI_READ TO USER ADMIN")
@@ -159,7 +159,7 @@ def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=F
     cur.execute(f"ALTER USER ADMIN SET DEFAULT_WAREHOUSE = {wh}")
     cur.execute(f"GRANT USAGE ON DATABASE {db} TO ROLE BI_READ")
     cur.execute(f"GRANT USAGE ON SCHEMA {db}.S TO ROLE BI_READ")
-    table = "MONTHLY" if monthly else "RELEASED" if released else "MART_SALES"
+    table = "SALES" if sales else "MONTHLY" if monthly else "RELEASED" if released else "MART_SALES"
     if monthly_view:
         cur.execute(f"GRANT SELECT ON VIEW {db}.S.MONTHLY TO ROLE BI_READ")
     else:
