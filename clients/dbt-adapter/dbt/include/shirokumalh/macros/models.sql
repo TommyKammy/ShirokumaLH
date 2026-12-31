@@ -15,7 +15,7 @@
     {% else %}
       {% if not changes %}{{ exceptions.raise_compiler_error('Missing change keys') }}{% endif %}
       {% for value in changes %}
-        {% if value is not integer %}{{ exceptions.raise_compiler_error('Expected integer changes') }}{% endif %}
+        {% if value is boolean or value is not integer %}{{ exceptions.raise_compiler_error('Expected integer changes') }}{% endif %}
       {% endfor %}
       merge into {{ this.identifier }} t using (
         select k.changed_key, m.* from (
@@ -32,5 +32,5 @@
         values (s.{{ key }},s.{{ fields | join(',s.') }})
     {% endif %}
   {% endcall %}
-  {{ return({'relations':[this]}) }}
+  {{ return({'relations':[this.incorporate(type='table')]}) }}
 {% endmaterialization %}

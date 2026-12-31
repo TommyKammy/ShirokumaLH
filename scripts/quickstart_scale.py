@@ -22,7 +22,7 @@ def load_large(c, db, count):
     root = Path("target/lh-quickstart")
     root.mkdir(parents=True, exist_ok=True)
     first = next(inputs(root, True))
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         cache = Path(tmp)
         (cache / first.name).hardlink_to(first)
         offset = 0

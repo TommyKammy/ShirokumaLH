@@ -19,7 +19,7 @@ GROUPS = "SELECT category,n,priced,total FROM by_category ORDER BY category"
 REFERENCE = "SELECT category,count(id),count(cents),sum(cents) FROM sales GROUP BY category ORDER BY category"
 
 
-def invoke(tmp, env, phase, variables, test=False):
+def invoke(tmp, env, phase, variables, test=False, timeout=150):
     project = tmp / "project"
     dest = tmp / phase
     cmd = [
@@ -40,7 +40,7 @@ def invoke(tmp, env, phase, variables, test=False):
     ]
     if not test and not variables:
         cmd.append("--full-refresh")
-    subprocess.run(cmd, cwd=tmp, env=env, check=True, timeout=150)
+    subprocess.run(cmd, cwd=tmp, env=env, check=True, timeout=timeout)
     events = runpy.run_path(str(ROOT / "clients/dbt/trace_model.py"))["record"](dest)
     expected = TESTS if test else MODELS
     if (
@@ -142,11 +142,12 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None):
 
         def build(phase, variables):
             start = time.perf_counter()
-            events = invoke(tmp, env, phase, variables)
+            timeout = 600 if scale else 150
+            events = invoke(tmp, env, phase, variables, timeout=timeout)
             print(
                 "DBT_SECONDS", phase, round(time.perf_counter() - start, 3), flush=True
             )
-            tests = invoke(tmp, env, phase + "_tests", variables, True)
+            tests = invoke(tmp, env, phase + "_tests", variables, True, timeout=timeout)
             history[phase] = snapshot(c, db, phase, verify), events, tests
             return history[phase]
 
