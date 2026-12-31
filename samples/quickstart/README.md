@@ -73,3 +73,23 @@ FROM sales GROUP BY category ORDER BY category NULLS LAST;
 100万件・1,000万件版は中断を注入せず、各 dbt run の経過秒を `DBT_SECONDS` で出力します。TLC 2019年1月分に加え、1,000万件版では2月分も検証済みの固定ハッシュで照合し、一時ディレクトリで使用します。入力は PyIceberg で50万件ずつ投入します。明細は各時点で Iceberg を読み、同じ DuckDB 期待表との完全外部結合で欠落・余分な行・値・NULL を比較します。集計は SQL で取得します。
 
 [段階4-03 のローカル照合結果](../../docs/measurements/stage-4-03.md)
+
+## Superset ダッシュボード
+
+macOS の Google Chrome とリポジトリの Playwright を使用します。Superset 6.1.0 と dbt の依存関係を分けるため、初回は専用の Python 環境を用意します。既存環境を使う場合は SUPERSET_PYTHON に Python 実行ファイルの絶対パスを設定してください。
+
+```sh
+uv venv --python 3.11 target/bi-venv
+export SUPERSET_PYTHON="$PWD/target/bi-venv/bin/python"
+uv pip install --python "$SUPERSET_PYTHON" 'apache-superset==6.1.0' 'SQLAlchemy==1.4.54' 'pyarrow==18.1.0'
+uv pip install --python "$SUPERSET_PYTHON" --no-deps --no-build-isolation --offline clients/bi
+make demo-bi
+```
+
+|コマンド|入力|終了後に開くファイル|
+|---|---|---|
+|`make demo-bi`|合成売上 1,000件|`target/demo-bi/sales.html`|
+|`make demo-bi-tlc`|NYC TLC Yellow Taxi 10,000件|`target/demo-bi/tlc.html`|
+|`make demo-bi-10m-tlc`|同 1,000万件|`target/demo-bi/tlc-10m.html`|
+
+TLC は上記の dbt デモと同じ公開データを取得します。各コマンドは順に実行します。実行中は専用の Superset に原表と集計表のチャートを保存し、2つのログインと Python から dbt 更新中の集計表を読み取ります。両ログインは同じ読取り専用 SQL ロールを使用します。確定後にデモ専用の SQL エンジンを強制停止し、再起動後に同じセッションと Chrome で検証します。終了時にサーバーと一時データを削除します。HTML は画面の記録と実測値を収めたオフラインレポートです。再実行に失敗した場合、前回成功時のレポートはそのまま残ります。

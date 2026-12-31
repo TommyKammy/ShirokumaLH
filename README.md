@@ -28,6 +28,10 @@ make demo-dbt-tlc  # NYC TLCのdbtマートと品質レポート
 # 大規模な測定は必要時のみ個別に実行
 # make demo-dbt-1m-tlc
 # make demo-dbt-10m-tlc
+# Superset 環境の準備手順は samples/quickstart/README.md を参照
+# make demo-bi
+# make demo-bi-tlc
+# make demo-bi-10m-tlc
 make demo-clean
 ```
 
