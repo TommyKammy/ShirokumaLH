@@ -940,13 +940,31 @@ fn align_branches(
 
 // Use the same checked significand parser as TO_DECIMAL. Arrow string
 // casts can accept an empty mantissa or wrap before the precision check.
-fn literal_precision(
-    args: &[Expr],
-    types: &[DataType],
-    precision: u8,
-    scale: i8,
-) -> Result<(u8, i8)> {
-    let mut whole = i64::from(precision) - i64::from(scale);
+// Estimate width without evaluating the branch. An invalid or oversized
+// literal must not fail planning when COALESCE never selects it.
+fn literal_digits(expr: &Expr) -> Option<(i64, i64)> {
+    let Expr::Literal(value, _) = expr else {
+        return None;
+    };
+    let text = value.try_as_str().flatten()?.trim();
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exp = exp.parse::<i32>().ok()?;
+    let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = a.bytes().chain(b.bytes());
+    if !digits.clone().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let first = digits.clone().position(|c| c != b'0')?;
+    let trailing = digits.rev().take_while(|c| *c == b'0').count();
+    let point = a.len() as i64 + i64::from(exp);
+    Some((
+        (point - first as i64).max(0),
+        ((a.len() + b.len() - trailing) as i64 - point).max(0),
+    ))
+}
+
+fn literal_precision(args: &[Expr], types: &[DataType], precision: u8, scale: i8) -> (u8, i8) {
     let mut fraction = 0i64;
     let mut literal_whole = 0;
     for (arg, ty) in args.iter().zip(types) {
@@ -959,42 +977,24 @@ fn literal_precision(
             }
             _ => {}
         }
-        let Expr::Literal(value, _) = arg else {
-            continue;
-        };
-        let Some(raw) = value.try_as_str().flatten() else {
-            continue;
-        };
-        let text = raw.trim();
-        let text = text.strip_prefix(['+', '-']).unwrap_or(text);
-        let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-        let Ok(exp) = exp.parse::<i32>() else {
-            continue;
-        };
-        let (a, b) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let digits = a.bytes().chain(b.bytes());
-        if !digits.clone().all(|c| c.is_ascii_digit()) {
-            continue;
+        if let Some((whole, places)) = literal_digits(arg)
+            && places <= 37
+            && whole + places <= 38
+        {
+            literal_whole = literal_whole.max(whole);
+            fraction = fraction.max(places);
         }
-        let Some(first) = digits.clone().position(|c| c != b'0') else {
-            continue;
-        };
-        let trailing = digits.rev().take_while(|c| *c == b'0').count();
-        let point = a.len() as i64 + i64::from(exp);
-        literal_whole = literal_whole.max(point - first as i64);
-        fraction = fraction.max((a.len() + b.len() - trailing) as i64 - point);
     }
-    whole = whole.max(literal_whole);
-    if fraction > 37 || fraction + literal_whole > 38 {
-        return Err(DataFusionError::Execution("Decimal overflow".into()));
-    }
+    let whole = (i64::from(precision) - i64::from(scale)).max(literal_whole);
     let target_scale = fraction.max(i64::from(scale).min(38 - literal_whole));
-    Ok(((whole + target_scale).min(38) as u8, target_scale as i8))
+    (((whole + target_scale).min(38)) as u8, target_scale as i8)
 }
 
 fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Expr {
+    let overflow =
+        literal_digits(&expr).is_some_and(|(whole, places)| places > 37 || whole + places > 38);
     let udf = datafusion::logical_expr::create_udf(
-        &format!("__lh_numeric_text_{p}_{s}_{bigint}"),
+        &format!("__lh_numeric_text_{p}_{s}_{bigint}_{overflow}"),
         vec![source],
         DataType::Decimal128(p, s),
         Volatility::Immutable,
@@ -1010,6 +1010,9 @@ fn checked_text(expr: Expr, source: DataType, p: u8, s: i8, bigint: bool) -> Exp
                     out.append_null();
                     continue;
                 };
+                if overflow {
+                    return Err(DataFusionError::Execution("Decimal overflow".into()));
+                }
                 let value = crate::functions::parse_fixed_text(text, p, s).ok_or_else(|| {
                     let t = text.trim();
                     let t = t.strip_prefix(['-', '+']).unwrap_or(t);
@@ -1145,7 +1148,7 @@ fn rewrite_with_formats(
             {
                 // The 18,5 text rule applies to columns. A numeric literal may
                 // need additional digits, including a negative power of ten.
-                let (p,s)=literal_precision(&f.args,&types,p,s)?;
+                let (p,s)=literal_precision(&f.args,&types,p,s);
                 for (arg, t) in f.args.iter_mut().zip(types) {
                     if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
                         *arg = checked_text(arg.clone(), t, p, s, false);

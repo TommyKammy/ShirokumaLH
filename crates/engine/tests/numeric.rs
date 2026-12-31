@@ -964,3 +964,24 @@ async fn coalesce_text_and_wide_fixed_point_keep_scale_or_error() {
     let err=run("SELECT coalesce(cast(NULL as varchar),cast('99999999999999999999999999999999999999' as decimal(38,0)))").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
 }
+
+#[tokio::test]
+async fn unselected_oversized_text_does_not_fail_coalesce() {
+    for text in [
+        "1e400",
+        "1e-38",
+        "100000000000000000000000000000000000000.0",
+    ] {
+        let b = run(&format!("SELECT COALESCE(1,'{text}')")).await.unwrap();
+        let a = b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(a.value(0), 10i128.pow(a.scale() as u32));
+        let b = run(&format!("SELECT COALESCE(N,'{text}') FROM T WHERE FALSE"))
+            .await
+            .unwrap();
+        assert_eq!(b.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
+}
