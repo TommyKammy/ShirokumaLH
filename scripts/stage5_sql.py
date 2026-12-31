@@ -21,6 +21,20 @@ TS = pa.timestamp("us")
 ERR = "INVALID_VALUE_FOR_TYPE"
 RANGE = "NUMERIC_VALUE_OUT_OF_RANGE"
 GAP = [
+    ("CAST('2024-02-29 01:02:03' AS TIMESTAMPNTZ(6))", dt(2024, 2, 29, 1, 2, 3), TS),
+    ("ROUND(1.25::NUMBER(4,2),39::INT)", RANGE, None),
+    ("ROUND(1.25::NUMBER(4,2),-39::INT,'HALF_TO_EVEN')", RANGE, None),
+    ("ROUND(1.25::NUMBER(4,2),NULL::NUMBER)", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),NULL::DECIMAL(4))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),CAST(NULL::VARCHAR(10) AS INT))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),CAST(NULL::NUMBER(4,2) AS INT))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),CAST(NULL::DOUBLE AS INT))", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),1::NUMBER(4,0),'HALF_TO_EVEN')", D("1.2"), DEC(38, 1)),
+    (
+        "TRY_CAST('2024-02-29 01:02:03' AS TIMESTAMPNTZ(6))",
+        dt(2024, 2, 29, 1, 2, 3),
+        TS,
+    ),
     ("ROUND(COALESCE(NULL,'1.234567',1),2,'HALF_TO_EVEN')", D("1.23"), DEC(38, 2)),
     (
         "ROUND(COALESCE(NULL,'1.234567',1),2,'HALF_AWAY_FROM_ZERO')",
@@ -256,6 +270,15 @@ def check(rows, types, sql):
 
 
 def boundaries(c):
+    c.execute(
+        """CREATE VIEW scale_types AS SELECT ROUND(1.25::NUMBER(4,2),1::NUMBER(4,0),'HALF_TO_EVEN') AS amount,TRY_CAST('bad' AS TIMESTAMPNTZ(6)) AS event_at"""
+    )
+    c.execute("DESC VIEW scale_types")
+    if [r[1].replace(" ", "") for r in c.fetchall()] != [
+        "NUMBER(38,1)",
+        "TIMESTAMP_NTZ",
+    ]:
+        raise AssertionError("alias metadata")
     c.execute("CREATE TABLE scales(n NUMBER(8,2))")
     c.execute("INSERT INTO scales VALUES (14.25),(16.25)")
     c.execute("""CREATE VIEW rounded AS SELECT ROUND(n,0,'HALF_TO_EVEN') AS a,

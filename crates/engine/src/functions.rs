@@ -689,12 +689,13 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         format: None,
         ..
     } = expr
-        && let name = data_type.to_string().to_ascii_uppercase()
-        && matches!(
-            name.as_str(),
-            "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ"
-        )
+        && let mut name = data_type.to_string().to_ascii_uppercase()
+        && (shirokuma_sql::viewcols::ntz_microseconds(&name)
+            || matches!(name.as_str(), "TIMESTAMP_TZ" | "TIMESTAMP_LTZ"))
     {
+        if shirokuma_sql::viewcols::ntz_microseconds(&name) {
+            name = "TIMESTAMP_NTZ".into();
+        }
         *expr = parse_expr_sql(&format!("TO_{name}({input})"))?;
         return Ok(());
     }

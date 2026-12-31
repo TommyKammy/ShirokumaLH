@@ -824,14 +824,31 @@ impl<'a> ExprTypes<'a> {
     }
 }
 
-fn integer_alias(ty: &str) -> bool {
-    matches!(
-        ty,
-        "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT"
-    )
+fn scale_decimal(ty: &str) -> Option<(u8, u8)> {
+    if let Some(shape) = fixed_shape(ty) {
+        return Some(shape);
+    }
+    let (base, p) = match ty.split_once('(') {
+        Some((base, args)) => (
+            base.trim(),
+            args.strip_suffix(')')?.trim().parse::<u8>().ok()?,
+        ),
+        None => (ty, 38),
+    };
+    (matches!(base, "NUMBER" | "NUMERIC" | "DECIMAL") && (1..=38).contains(&p)).then_some((p, 0))
 }
 
-/// Only strip casts that preserve the entire supported scale range.
+fn fits_scale_cast(ty: &str, n: i64) -> bool {
+    match ty {
+        "BYTEINT" | "TINYINT" => i8::try_from(n).is_ok(),
+        "SMALLINT" => i16::try_from(n).is_ok(),
+        "INT" | "INTEGER" => i32::try_from(n).is_ok(),
+        "BIGINT" => true,
+        _ => matches!(scale_decimal(ty),Some((p,0)) if i128::from(n).abs()<10i128.pow(p.into())),
+    }
+}
+
+/// Fold only lossless integer casts. The analyzer checks the ROUND range separately.
 pub fn round_places(e: &Expr) -> Option<i64> {
     use sqlparser::ast::{UnaryOperator, Value};
     match e {
@@ -846,8 +863,9 @@ pub fn round_places(e: &Expr) -> Option<i64> {
         } => round_places(expr)?.checked_neg(),
         Expr::Cast {
             expr, data_type, ..
-        } if integer_alias(&data_type.to_string().to_ascii_uppercase()) => {
-            round_places(expr).filter(|v| (-38..=38).contains(v))
+        } => {
+            let ty = data_type.to_string().to_ascii_uppercase();
+            round_places(expr).filter(|v| fits_scale_cast(&ty, *v))
         }
         Expr::Value(v) => match &v.value {
             Value::Number(n, _) => n.parse().ok(),
@@ -868,9 +886,29 @@ pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
                 expr, data_type, ..
             } => {
                 let ty = data_type.to_string().to_ascii_uppercase();
-                valid &= integer_alias(&ty)
-                    || matches!(fixed_shape(&ty), Some((_, 0)))
-                    || (!outer && matches!(ty.as_str(), "VARCHAR" | "TEXT" | "STRING"));
+                let text = match ty.split_once('(') {
+                    None => ty.as_str(),
+                    Some((base, args))
+                        if args
+                            .strip_suffix(')')
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|n| n > 0) =>
+                    {
+                        base.trim()
+                    }
+                    _ => "",
+                };
+                valid &= fits_scale_cast(&ty, 0)
+                    || (!outer
+                        && (scale_decimal(&ty).is_some()
+                            || matches!(
+                                ty.as_str(),
+                                "FLOAT" | "DOUBLE" | "REAL" | "DOUBLE PRECISION"
+                            )
+                            || matches!(
+                                text,
+                                "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "CHARACTER VARYING"
+                            )));
                 outer = false;
                 e = expr;
             }
@@ -883,7 +921,12 @@ pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
 pub fn ntz_microseconds(ty: &str) -> bool {
     matches!(
         ty,
-        "TIMESTAMP_NTZ" | "TIMESTAMP_NTZ(6)" | "TIMESTAMPNTZ" | "DATETIME" | "DATETIME(6)"
+        "TIMESTAMP_NTZ"
+            | "TIMESTAMP_NTZ(6)"
+            | "TIMESTAMPNTZ"
+            | "TIMESTAMPNTZ(6)"
+            | "DATETIME"
+            | "DATETIME(6)"
     )
 }
 
