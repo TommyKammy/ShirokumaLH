@@ -28,6 +28,21 @@ class MonthlyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             estimate.record("DELETE", 1)
 
+    def test_zero_estimate_defers_to_persistent_stream(self):
+        for dirty in (False, True):
+            cur, build = Mock(), Mock()
+            cur.execute.return_value.fetchone.return_value = (dirty,)
+            mode = monthly.WriterEstimate(rows=1000).refresh(cur, build)
+            cur.execute.assert_called_once_with(
+                "SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')"
+            )
+            if dirty:
+                self.assertEqual(mode, "incremental")
+                build.assert_called_once_with("ledger", True, False)
+            else:
+                self.assertEqual(mode, "reuse")
+                build.assert_not_called()
+
     def test_boundary(self):
         for images, expected in [
             (0, "reuse"),
