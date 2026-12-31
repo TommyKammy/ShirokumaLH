@@ -113,7 +113,7 @@ def interrupt(tmp, env, c, variables, previous):
     print("PASS interrupted dbt run; restarting from persisted Stream keys", flush=True)
 
 
-def run_mart(port, token, c, db, tlc, scale=None, verify=None):
+def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DBT_", "LH_"))}
     env.update(
         PYTHONPATH="",
@@ -165,10 +165,23 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None):
             c.execute(sql)
             db.execute(sql)
         window = consume(c, 1)
-        if not scale:
+        if not scale and not bi:
             interrupt(tmp, env, c, window, initial[1])
         variables = changed_keys(c, 1)
         check(variables, window, "persisted Stream keys")
+        if bi:
+            from quickstart_publish import publish as publish_bi
+
+            publish_bi(
+                port,
+                tmp,
+                initial[1],
+                db.execute(REFERENCE).fetchall(),
+                lambda: build("incremental", variables),
+                tlc,
+                scale,
+            )
+            return
         incremental, _, _ = build("incremental", variables)
         replay, _, _ = build("repeat", variables)
         rebuilt, _, _ = build("rebuilt", {})

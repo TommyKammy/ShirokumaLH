@@ -53,8 +53,8 @@ case "${1:-}" in
     bash apps/edge/scripts/build-core.sh
     pnpm --dir apps/edge build:node
     exit 0 ;;
-  demo-dbt|demo-dbt-tlc|demo-dbt-1m-tlc|demo-dbt-10m-tlc)
-    if [[ $1 == demo-dbt-*m-tlc ]]; then runner+=(--with 'pyiceberg[pyarrow]==0.12.0'); fi
+  demo-bi|demo-bi-tlc|demo-bi-10m-tlc|demo-dbt|demo-dbt-tlc|demo-dbt-1m-tlc|demo-dbt-10m-tlc)
+    if [[ $1 == demo-dbt-*m-tlc || $1 == demo-bi-10m-tlc ]]; then runner+=(--with 'pyiceberg[pyarrow]==0.12.0'); fi
     runner+=(--with ./clients/python --with-editable ./clients/dbt-adapter --with sqlglot==30.41.0) ;;
   demo-python|demo-python-tlc)
     runner+=(--with './clients/python[frames,notebook]' --with ./clients/bi --with pandas==3.1.2 --with polars==2.2.0 --with SQLAlchemy==1.4.54 --with nbclient==0.11.0 --with nbformat==5.11.1 --with ipykernel==7.4.0)
@@ -64,6 +64,9 @@ case "${1:-}" in
 esac
 # Do not inherit benchmark modes from a previous development shell.
 for key in ${!LH_@} ${!SHIROKUMA_@}; do unset "$key"; done
+if [[ "$1" == demo-bi* ]]; then
+  export LH_BI_PYTHON="${SUPERSET_PYTHON:?Set SUPERSET_PYTHON to the local Superset Python}"
+fi
 if [[ "$1" == ci-test ]]; then
   runner+=(--offline)
   set -- demo-test  # use the existing debug build on Ubuntu CI

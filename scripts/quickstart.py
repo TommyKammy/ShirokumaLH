@@ -80,7 +80,11 @@ def run(port, mode):
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
         ):
             c.execute(sql)
-        scale = {"demo-dbt-1m-tlc": 1000000, "demo-dbt-10m-tlc": 10000000}.get(mode)
+        scale = {
+            "demo-bi-10m-tlc": 10000000,
+            "demo-dbt-1m-tlc": 1000000,
+            "demo-dbt-10m-tlc": 10000000,
+        }.get(mode)
         verify = None
         if scale:
             from quickstart_scale import load_large
@@ -88,10 +92,19 @@ def run(port, mode):
             verify = load_large(c, db, scale)
         else:
             seed = load(c, db, mode.endswith("-tlc"))
-        if mode.startswith("demo-dbt"):
+        if mode.startswith(("demo-dbt", "demo-bi")):
             from quickstart_dbt import run_mart
 
-            run_mart(port, token, c, db, mode.endswith("-tlc"), scale, verify)
+            run_mart(
+                port,
+                token,
+                c,
+                db,
+                mode.endswith("-tlc"),
+                scale,
+                verify,
+                bi=mode.startswith("demo-bi"),
+            )
             return
         if mode.startswith("demo-python"):
             from quickstart_notebook import run_notebook
