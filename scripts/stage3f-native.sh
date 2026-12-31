@@ -466,6 +466,11 @@ if [[ "${1:-}" == --4-generated ]]; then
   PYTHONPATH=clients/python python3 -B scripts/stage4_generated.py "$edge" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --5-sql ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi python3 -B scripts/stage5_sql.py "$edge"
+  exit 0
+fi
 if [[ "${1:-}" == --4-sql ]]; then
   [[ -n "$project" ]] || exit 2
   source deploy/native/env.sh
