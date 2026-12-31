@@ -1,17 +1,56 @@
 """Offline contract tests for the Quickstart publication and chart checks."""
 
 import json
+import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from quickstart_bi import fetch, measure, save
-from quickstart_publish import publish
+from quickstart_publish import publish, stop_readers
 
 
 class DashboardTest(unittest.TestCase):
+    def test_background_reader_unwinds_with_ignored_interrupt(self):
+        script = """
+import signal, sys
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+from quickstart_bi import install_termination_handler
+install_termination_handler()
+directory = Path(sys.argv[1])
+try:
+    (directory / 'ready').touch()
+    signal.pause()
+finally:
+    (directory / 'stopped').touch()
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, folder],
+                start_new_session=True,
+                env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)),
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while not (path / "ready").exists():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                stop_readers(child)
+                self.assertEqual(child.returncode, 128 + signal.SIGTERM)
+                self.assertTrue((path / "stopped").exists())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+
     def test_failed_build_aborts_without_signalling_restart(self):
         with (
             tempfile.TemporaryDirectory() as folder,
@@ -55,7 +94,7 @@ class DashboardTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "failed to start"):
                 publish(1234, Path(folder), [], [], build, False, None)
             build.assert_not_called()
-            child.send_signal.assert_called_once()
+            child.send_signal.assert_called_once_with(signal.SIGTERM)
 
     def test_summary_counts_source_rows(self):
         api = Mock()

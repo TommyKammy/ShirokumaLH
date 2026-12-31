@@ -14,7 +14,7 @@ def stop_readers(child):
     # Isolated process group includes Superset and browser descendants.
     if child.poll() is None:
         with suppress(ProcessLookupError, subprocess.TimeoutExpired):
-            child.send_signal(signal.SIGINT)
+            child.send_signal(signal.SIGTERM)
             child.wait(timeout=20)
     with suppress(ProcessLookupError):
         os.killpg(child.pid, signal.SIGKILL)

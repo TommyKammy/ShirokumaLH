@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -263,5 +264,14 @@ def run(port, tmp, title):
                 server.stop()
 
 
+def install_termination_handler():
+    # Background jobs may inherit SIG_IGN for SIGINT from the shell.
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+
+
 if __name__ == "__main__":
+    install_termination_handler()
     run(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
