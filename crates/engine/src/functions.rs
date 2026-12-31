@@ -843,6 +843,15 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
 
+        "ROUND"
+            if positional_exprs(f).is_some_and(|args| {
+                args.get(1)
+                    .and_then(shirokuma_sql::viewcols::null_round_scale)
+                    == Some(false)
+            }) =>
+        {
+            return Err(invalid_type("Expected integer ROUND scale"));
+        }
         "ROUND" if positional_exprs(f).is_some_and(|a| a.len() == 3) => {
             let mut args = positional_exprs(f).unwrap();
             let Some(Expr::Value(mode)) = args.pop() else {

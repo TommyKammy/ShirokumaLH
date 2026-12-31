@@ -963,7 +963,28 @@ async fn fixed_round_modes_and_null_conversions() {
         &[None, None, None],
     )
     .await;
+    check(
+        "SELECT ROUND(1.25::NUMBER(4,2),NULL::INT,'HALF_TO_EVEN') AS a",
+        &[None],
+    )
+    .await;
     for (expr, code) in [
+        (
+            "ROUND(2.51::DOUBLE,0,'HALF_TO_EVEN')",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ROUND(2.51::NUMBER(4,2),id,'HALF_TO_EVEN') FROM (SELECT 1 AS id) t WHERE FALSE",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ROUND(1.25::NUMBER(4,2),NULL::DATE)",
+            ErrorCode::InvalidValueForType,
+        ),
+        (
+            "ROUND(1::NUMBER(5,2)/0,NULL)",
+            ErrorCode::NumericValueOutOfRange,
+        ),
         (
             "ROUND(1.25::NUMBER(4,2),39)",
             ErrorCode::NumericValueOutOfRange,

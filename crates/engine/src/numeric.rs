@@ -106,6 +106,28 @@ impl TypePlanner for SnowflakeTypePlanner {
 #[derive(Debug, Default)]
 pub struct NumericRules(pub std::collections::BTreeMap<String, String>);
 
+fn null_round_scale(mut expr: &Expr) -> Result<bool> {
+    let mut valid = true;
+    loop {
+        let (inner, ty) = match expr {
+            Expr::Cast(c) => (&c.expr, c.field.data_type()),
+            Expr::TryCast(c) => (&c.expr, c.field.data_type()),
+            Expr::Literal(v, _) if v.is_null() => {
+                if valid && (v.data_type() == DataType::Null || is_integer(&v.data_type())) {
+                    return Ok(true);
+                }
+                return Err(datafusion::arrow::error::ArrowError::CastError(
+                    "Expected integer ROUND scale".into(),
+                )
+                .into());
+            }
+            _ => return Ok(false),
+        };
+        valid &= is_integer(ty) || ty == &DataType::Null;
+        expr = inner.as_ref();
+    }
+}
+
 fn is_integer(t: &DataType) -> bool {
     matches!(
         t,
@@ -1346,11 +1368,7 @@ fn rewrite_with_formats(
         {
             use datafusion::scalar::ScalarValue;
             let even = f.func.name() == "__lh_round_even";
-            let null_scale = match f.args.get(1) {
-                Some(Expr::Literal(v,_)) => v.is_null(),
-                Some(Expr::Cast(c)) => matches!(c.expr.as_ref(), Expr::Literal(v,_) if v.is_null()),
-                _ => false,
-            };
+            let null_scale = f.args.get(1).map(null_round_scale).transpose()?.unwrap_or(false);
             if null_scale {
                 // Keep the operand in the plan: a failing cast or division must still fail.
                 let null = Expr::Literal(ScalarValue::Decimal128(None, 38, 0), None);

@@ -751,12 +751,7 @@ impl<'a> ExprTypes<'a> {
                     "ROUND" if (1..=3).contains(&args.len()) => {
                         let places = match args.get(1) {
                             None => Some(0),
-                            Some(Expr::Cast { expr, .. })
-                                if expr.to_string().eq_ignore_ascii_case("NULL") =>
-                            {
-                                Some(0)
-                            }
-                            Some(e) if e.to_string().eq_ignore_ascii_case("NULL") => Some(0),
+                            Some(e) if null_round_scale(e) == Some(true) => Some(0),
                             Some(e) => e.to_string().parse::<i64>().ok(),
                         };
                         fixed_shape(&self.typed(args[0])?.0)
@@ -823,6 +818,27 @@ impl<'a> ExprTypes<'a> {
                 Ok((fixed.unwrap_or_else(|| UNKNOWN.into()), true))
             }
             _ => Ok((UNKNOWN.into(), true)),
+        }
+    }
+}
+
+/// For a NULL scale, tell the planner whether every cast is to an integer.
+pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
+    let mut valid = true;
+    loop {
+        match e {
+            Expr::Nested(inner) => e = inner,
+            Expr::Cast {
+                expr, data_type, ..
+            } => {
+                valid &= matches!(
+                    data_type.to_string().to_ascii_uppercase().as_str(),
+                    "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT"
+                );
+                e = expr;
+            }
+            Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null) => return Some(valid),
+            _ => return None,
         }
     }
 }
