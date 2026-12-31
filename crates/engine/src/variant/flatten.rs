@@ -50,7 +50,7 @@ fn segments(path: &str) -> Result<String> {
         }
         let mut key = String::new();
         match chars.peek().copied() {
-            Some(q @ ('"' | '\'')) => {
+            Some(q) if q == '"' || (bracket && q == '\'') => {
                 chars.next();
                 loop {
                     let ch = chars.next().ok_or_else(invalid)?;
@@ -1319,6 +1319,8 @@ mod option_tests {
             "a.",
             ".a",
             "a..b",
+            "a.'b'",
+            "'a'",
             "a[]",
             "a[-1]",
             "a[1",
