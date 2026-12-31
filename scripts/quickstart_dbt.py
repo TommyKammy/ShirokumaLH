@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from quickstart import check
@@ -80,11 +81,79 @@ def changed_keys(c, batch):
     }
 
 
-def consume(c, batch):
-    c.execute(f"INSERT INTO mart_inbox SELECT {batch},id,category FROM mart_stream")
+def batch_state(c):
+    """One writer, no concurrent sales changes. Never skip an unfinished batch."""
+    inbox = [
+        row[0]
+        for row in c.execute(
+            "SELECT DISTINCT batch_id FROM mart_inbox ORDER BY batch_id"
+        ).fetchall()
+    ]
+    done = [
+        row[0]
+        for row in c.execute(
+            "SELECT batch_id FROM mart_done ORDER BY batch_id"
+        ).fetchall()
+    ]
+    if (
+        any(type(x) is not int for x in inbox + done)
+        or inbox != list(range(1, len(inbox) + 1))
+        or done != inbox[: len(done)]
+        or len(inbox) - len(done) not in (0, 1)
+    ):
+        raise RuntimeError("Inconsistent mart batch history")
+    return len(done), inbox[-1] if len(inbox) != len(done) else None
+
+
+def pending_keys(c, pending):
+    if c.execute("SELECT COUNT(*) FROM mart_stream").fetchone() != (0,):
+        raise RuntimeError("Sales changed before recovery of the pending batch")
+    return pending, changed_keys(c, pending)
+
+
+def next_batch(c):
+    """Resume an interrupted batch before taking a fresh Stream window."""
+    done, pending = batch_state(c)
+    if pending is not None:
+        return pending_keys(c, pending)
+    c.execute(f"INSERT INTO mart_inbox SELECT {done + 1},id,category FROM mart_stream")
     if c.execute("SELECT COUNT(*) FROM mart_stream").fetchone() != (0,):
         raise RuntimeError("Stream window not consumed")
-    return changed_keys(c, batch)
+    pending = batch_state(c)[1]
+    return None if pending is None else (pending, changed_keys(c, pending))
+
+
+def require_batch(c):
+    result = next_batch(c)
+    if result is None:
+        raise RuntimeError("Expected sales changes")
+    return result
+
+
+@contextmanager
+def mart_session(port, token):
+    import shirokumalh as lh
+
+    with lh.connect(f"http://127.0.0.1:{port}", token=token) as connection:
+        cursor = connection.cursor()
+        cursor.execute("USE WAREHOUSE WH")
+        cursor.execute("USE SCHEMA GD.S")
+        cursor.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+        yield cursor
+
+
+def mark_done(c, batch):
+    """Call only after both model tests and the external comparison succeed."""
+    done, pending = batch_state(c)
+    if type(batch) is not int or batch < 1:
+        raise ValueError("Expected a positive integer batch")
+    if batch <= done:
+        return
+    if batch != pending:
+        raise RuntimeError("Cannot complete an unknown batch")
+    pending_keys(c, pending)
+    c.execute(f"INSERT INTO mart_done VALUES ({batch})")
+    check(batch_state(c), (batch, None), "durable batch completion")
 
 
 def interrupt(tmp, env, c, variables, previous):
@@ -155,6 +224,7 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
         late = (scale or (10000 if tlc else 1000)) + 1
         c.execute("CREATE STREAM mart_stream ON TABLE sales")
         c.execute("CREATE TABLE mart_inbox(batch_id BIGINT,id BIGINT,category BIGINT)")
+        c.execute("CREATE TABLE mart_done(batch_id BIGINT)")
         new_category = max(row[0] for row in initial[1]) + 1
         for sql in [
             f"UPDATE sales SET cents=12345,category={new_category} WHERE id=1",
@@ -164,11 +234,15 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
         ]:
             c.execute(sql)
             db.execute(sql)
-        window = consume(c, 1)
+        batch, window = require_batch(c)
         if not scale and not bi:
             interrupt(tmp, env, c, window, initial[1])
-        variables = changed_keys(c, 1)
-        check(variables, window, "persisted Stream keys")
+        # Reopen the SQL session, without supplying a batch ID or change keys.
+        with mart_session(port, token) as cursor:
+            if batch_state(cursor)[1] is None:
+                raise RuntimeError("Expected a pending batch")
+            recovered, variables = require_batch(cursor)
+        check((recovered, variables), (batch, window), "recovered pending batch")
         if bi:
             from quickstart_publish import publish as publish_bi
 
@@ -181,8 +255,12 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
                 tlc,
                 scale,
             )
+            with mart_session(port, token) as restarted:
+                mark_done(restarted, recovered)
             return
         incremental, _, _ = build("incremental", variables)
+        mark_done(c, recovered)
+        mark_done(c, recovered)  # Repeat acknowledgement after a lost response.
         replay, _, _ = build("repeat", variables)
         rebuilt, _, _ = build("rebuilt", {})
         for table, expected, repeated, full in zip(
@@ -198,9 +276,12 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
         sql = f"DELETE FROM sales WHERE category={new_category}"
         c.execute(sql)
         db.execute(sql)
-        final, _, _ = build("last_category_removed", consume(c, 2))
+        last, variables = require_batch(c)
+        final, _, _ = build("last_category_removed", variables)
         if any(row[0] == new_category for row in final[1]):
             raise RuntimeError("Stale category after last cancellation")
+        mark_done(c, last)
+        check(batch_state(c), (2, None), "all batches complete")
         publish(tlc, history, scale)
 
 

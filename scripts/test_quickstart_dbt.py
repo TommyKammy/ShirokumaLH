@@ -3,7 +3,15 @@
 import unittest
 
 import duckdb
-from quickstart_dbt import ROOT, TESTS, changed_keys, snapshot
+from quickstart_dbt import (
+    ROOT,
+    TESTS,
+    batch_state,
+    changed_keys,
+    mark_done,
+    next_batch,
+    snapshot,
+)
 
 
 class MartTests(unittest.TestCase):
@@ -63,3 +71,116 @@ class MartTests(unittest.TestCase):
          insert into mart_inbox values (1,10,null)""")
         with self.assertRaises(ValueError):
             changed_keys(self.db, 1)
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.db = duckdb.connect()
+        self.addCleanup(self.db.close)
+        self.db.execute("""
+            create table mart_inbox(batch_id bigint,id bigint,category bigint);
+            create table mart_done(batch_id bigint);
+            create table mart_stream(id bigint,category bigint);
+            insert into mart_inbox values (1,7,2),(1,7,4),(1,7,4)
+        """)
+
+    def test_pending_move_and_acknowledgement_retry(self):
+        expected = (1, {"ids": [7], "categories": [2, 4]})
+        self.assertEqual(next_batch(self.db), expected)
+        self.assertEqual(next_batch(self.db), expected)
+        mark_done(self.db, 1)
+        mark_done(self.db, 1)
+        self.assertEqual(batch_state(self.db), (1, None))
+        self.assertIsNone(next_batch(self.db))
+        self.db.execute("insert into mart_inbox values (2,8,3)")
+        mark_done(self.db, 1)
+        self.assertEqual(next_batch(self.db), (2, {"ids": [8], "categories": [3]}))
+        with self.assertRaises(RuntimeError):
+            mark_done(self.db, 3)
+
+    def test_source_drift_blocks_ack_and_consumption(self):
+        self.db.execute("insert into mart_stream values (9,4)")
+        with self.assertRaisesRegex(RuntimeError, "Sales changed"):
+            next_batch(self.db)
+        with self.assertRaisesRegex(RuntimeError, "Sales changed"):
+            mark_done(self.db, 1)
+        self.assertEqual(batch_state(self.db), (0, 1))
+        self.assertEqual(
+            self.db.execute("select * from mart_stream").fetchall(), [(9, 4)]
+        )
+
+    def test_invalid_histories_fail_closed(self):
+        for sql in [
+            "insert into mart_done values (2)",
+            "insert into mart_done values (1),(1)",
+            "insert into mart_inbox values (3,8,4)",
+            "insert into mart_inbox values (2,8,4)",
+            "insert into mart_done values (null)",
+        ]:
+            with self.subTest(sql=sql):
+                self.db.execute("begin")
+                self.db.execute(sql)
+                with self.assertRaisesRegex(RuntimeError, "Inconsistent"):
+                    next_batch(self.db)
+                self.db.execute("rollback")
+
+    def test_lost_completion_response(self):
+        db = self.db
+
+        class DropReply:
+            def execute(self, sql):
+                result = db.execute(sql)
+                if sql.startswith("INSERT INTO mart_done"):
+                    raise ConnectionError("committed, response lost")
+                return result
+
+        with self.assertRaises(ConnectionError):
+            mark_done(DropReply(), 1)
+        mark_done(db, 1)
+        self.assertEqual(db.execute("select * from mart_done").fetchall(), [(1,)])
+        self.assertIsNone(next_batch(db))
+
+    def test_fresh_window_and_incomplete_consumption(self):
+        db = self.db
+        mark_done(db, 1)
+        db.execute("insert into mart_stream values (2,5), (2,6)")
+
+        class Stream:
+            def __init__(self, copy, consume):
+                self.copy, self.consume = copy, consume
+
+            def execute(self, sql):
+                if sql.startswith("INSERT INTO mart_inbox"):
+                    if self.copy:
+                        db.execute(sql)
+                    if self.consume:
+                        db.execute("delete from mart_stream")
+                    return db
+                return db.execute(sql)
+
+        for copy in (False, True):
+            db.execute("begin")
+            with self.assertRaisesRegex(RuntimeError, "Stream window not consumed"):
+                next_batch(Stream(copy, False))
+            db.execute("rollback")
+        self.assertEqual(
+            next_batch(Stream(True, True)), (2, {"ids": [2], "categories": [5, 6]})
+        )
+        self.assertEqual(batch_state(db), (1, 2))
+
+    def test_invalid_acknowledgement(self):
+        for value in [0, -1, True, None]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                mark_done(self.db, value)
+        mark_done(self.db, 1)
+        with self.assertRaises(RuntimeError):
+            mark_done(self.db, 2)
+
+    def test_invalid_inbox(self):
+        for row in ["null,8,4", "0,8,4", "1,null,4", "1,8,null"]:
+            self.db.execute("begin")
+            self.db.execute(f"insert into mart_inbox values ({row})")
+            with self.assertRaises((ValueError, RuntimeError)):
+                mark_done(self.db, 1)
+            self.assertEqual(self.db.execute("select * from mart_done").fetchall(), [])
+            self.db.execute("rollback")
