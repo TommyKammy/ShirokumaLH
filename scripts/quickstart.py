@@ -147,4 +147,12 @@ def run(port, mode):
 
 
 if __name__ == "__main__":
+    if sys.argv[2].startswith("demo-bi"):
+        import signal
+
+        def cancel_demo(signum, frame):
+            # Let the BI coordinator unwind and stop its private process group.
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, cancel_demo)
     run(int(sys.argv[1]), sys.argv[2])

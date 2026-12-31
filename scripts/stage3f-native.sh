@@ -291,7 +291,7 @@ if [[ "${1:-}" == --quickstart ]]; then
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   fi
   if [[ "$2" == demo-bi* ]]; then
-    export LH_BI_STATE="$work/bi.json" LH_ENGINE_PID="$engine_pid" LH_EDGE_PID="${pids[1]}"
+    export LH_BI_WORK="$work" LH_ENGINE_PID="$engine_pid" LH_EDGE_PID="${pids[${#pids[@]}-1]}"
     PYTHONPATH=clients/python python3 -B scripts/quickstart.py "$edge" "$2" &
     worker=$!
     while [[ ! -f "$work/restart" ]]; do
@@ -304,7 +304,11 @@ if [[ "${1:-}" == --quickstart ]]; then
     done
     kill -KILL "$engine_pid"
     wait "$engine_pid" 2>/dev/null || true
-    pids=("$LH_EDGE_PID")
+    survivors=()
+    for pid in "${pids[@]}"; do
+      if [[ "$pid" != "$engine_pid" ]]; then survivors+=("$pid"); fi
+    done
+    pids=("${survivors[@]}")
     start engine-resumed "$engine" run_engine
     touch "$work/resumed"
     wait "$worker"

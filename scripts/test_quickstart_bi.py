@@ -1,15 +1,62 @@
 """Offline contract tests for the Quickstart publication and chart checks."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from quickstart_bi import fetch, measure, save
+from quickstart_publish import publish
 
 
 class DashboardTest(unittest.TestCase):
+    def test_failed_build_aborts_without_signalling_restart(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict("os.environ", LH_BI_PYTHON="python"),
+            patch("quickstart_publish.subprocess.Popen") as popen,
+            patch("quickstart_publish.os.killpg") as kill_group,
+        ):
+            tmp = Path(folder)
+            (tmp / "ready").touch()
+            child = popen.return_value
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired("reader", 20), 0]
+            with self.assertRaisesRegex(ValueError, "bad dbt result"):
+                publish(
+                    1234,
+                    tmp,
+                    [],
+                    [],
+                    Mock(side_effect=ValueError("bad dbt result")),
+                    False,
+                    None,
+                )
+            self.assertFalse((tmp / "done").exists())
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            kill_group.assert_called_once()
+            self.assertEqual(
+                [c.kwargs["timeout"] for c in child.wait.call_args_list], [20, 10]
+            )
+
+    def test_start_timeout_preserves_original_error(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict("os.environ", LH_BI_PYTHON="python"),
+            patch("quickstart_publish.subprocess.Popen") as popen,
+            patch("quickstart_publish.time.monotonic", side_effect=[0, 181]),
+            patch("quickstart_publish.os.killpg"),
+        ):
+            child = popen.return_value
+            child.poll.return_value = None
+            build = Mock()
+            with self.assertRaisesRegex(RuntimeError, "failed to start"):
+                publish(1234, Path(folder), [], [], build, False, None)
+            build.assert_not_called()
+            child.send_signal.assert_called_once()
+
     def test_summary_counts_source_rows(self):
         api = Mock()
         api.create_database.return_value = {"id": 1}
