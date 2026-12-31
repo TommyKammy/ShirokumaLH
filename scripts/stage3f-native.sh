@@ -285,6 +285,10 @@ run_edge() {
 start edge "$edge" run_edge
 if [[ "${1:-}" == --quickstart ]]; then
   [[ -n "$project" ]] || exit 2
+  if [[ "$2" == demo-dbt-*m-tlc ]]; then
+    source deploy/native/env.sh
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
   if [[ "$2" == demo-python* ]]; then
     PYTHONPATH= python3 -B scripts/quickstart.py "$edge" "$2"
   else

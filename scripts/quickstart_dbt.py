@@ -6,6 +6,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from quickstart import check
@@ -52,12 +53,15 @@ def invoke(tmp, env, phase, variables, test=False):
     return events
 
 
-def snapshot(c, db, phase):
+def snapshot(c, db, phase, verify=None):
     result = []
     for table, sql, oracle in [
         ("fact", DETAIL.format("fact"), DETAIL.format("sales")),
         ("by_category", GROUPS, REFERENCE),
     ]:
+        if table == "fact" and verify:
+            result.append(verify(phase))
+            continue
         rows = c.execute(sql).fetchall()
         check(rows, db.execute(oracle).fetchall(), f"{phase} {table} vs DuckDB")
         result.append(rows)
@@ -109,7 +113,7 @@ def interrupt(tmp, env, c, variables, previous):
     print("PASS interrupted dbt run; restarting from persisted Stream keys", flush=True)
 
 
-def run_mart(port, token, c, db, tlc):
+def run_mart(port, token, c, db, tlc, scale=None, verify=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DBT_", "LH_"))}
     env.update(
         PYTHONPATH="",
@@ -137,13 +141,17 @@ def run_mart(port, token, c, db, tlc):
         history = {}
 
         def build(phase, variables):
+            start = time.perf_counter()
             events = invoke(tmp, env, phase, variables)
+            print(
+                "DBT_SECONDS", phase, round(time.perf_counter() - start, 3), flush=True
+            )
             tests = invoke(tmp, env, phase + "_tests", variables, True)
-            history[phase] = snapshot(c, db, phase), events, tests
+            history[phase] = snapshot(c, db, phase, verify), events, tests
             return history[phase]
 
         initial, _, _ = build("initial", {})
-        late = 10001 if tlc else 1001
+        late = (scale or (10000 if tlc else 1000)) + 1
         c.execute("CREATE STREAM mart_stream ON TABLE sales")
         c.execute("CREATE TABLE mart_inbox(batch_id BIGINT,id BIGINT,category BIGINT)")
         new_category = max(row[0] for row in initial[1]) + 1
@@ -156,7 +164,8 @@ def run_mart(port, token, c, db, tlc):
             c.execute(sql)
             db.execute(sql)
         window = consume(c, 1)
-        interrupt(tmp, env, c, window, initial[1])
+        if not scale:
+            interrupt(tmp, env, c, window, initial[1])
         variables = changed_keys(c, 1)
         check(variables, window, "persisted Stream keys")
         incremental, _, _ = build("incremental", variables)
@@ -165,6 +174,11 @@ def run_mart(port, token, c, db, tlc):
         for table, expected, repeated, full in zip(
             ("fact", "by_category"), incremental, replay, rebuilt, strict=True
         ):
+            if table == "fact" and verify:
+                # Each fact was compared to the same unchanged DuckDB relation in full.
+                if expected != repeated or expected != full:
+                    raise ValueError("Inconsistent Iceberg row counts")
+                continue
             check(repeated, expected, f"repeat {table}")
             check(full, expected, f"incremental vs rebuilt {table}")
         sql = f"DELETE FROM sales WHERE category={new_category}"
@@ -173,11 +187,13 @@ def run_mart(port, token, c, db, tlc):
         final, _, _ = build("last_category_removed", consume(c, 2))
         if any(row[0] == new_category for row in final[1]):
             raise RuntimeError("Stale category after last cancellation")
-        publish(tlc, history)
+        publish(tlc, history, scale)
 
 
-def report_html(tlc, history):
+def report_html(tlc, history, scale=None):
     name = "NYC TLC · 2019-01" if tlc else "合成売上"
+    if scale == 10000000:
+        name = "NYC TLC · 2019-01 / 02"
     stages = []
     for phase, (data, events, tests) in history.items():
         models = {e["table"]: e for e in events}
@@ -211,7 +227,7 @@ def report_html(tlc, history):
         if passed != TESTS:
             raise ValueError("Incomplete quality checks")
         stages.append(
-            f"<tr><th>{phase}</th><td>{len(data[0]):,}</td><td>{len(data[1])}</td>"
+            f"<tr><th>{phase}</th><td>{data[0] if scale else len(data[0]):,}</td><td>{len(data[1])}</td>"
             + "".join("<td>✓ 合格</td>" for _ in sorted(passed))
             + "</tr>"
         )
@@ -242,14 +258,16 @@ th:first-child{{text-align:left}}p,thead{{background:#e7f6f3;color:#095b52;paddi
 <table><thead><tr><th>区分</th><th>件数</th><th>金額あり</th><th>合計（セント）</th></tr></thead>{totals}</table></main></html>"""
 
 
-def publish(tlc, history):
+def publish(tlc, history, scale):
     out = ROOT / "target/demo-dbt"
     if out.is_symlink() or out.parent.is_symlink():
         raise ValueError("Unexpected report directory symlink")
     out.mkdir(parents=True, exist_ok=True)
-    report = out / ("tlc.html" if tlc else "sales.html")
+    report = out / (
+        f"tlc-{scale}.html" if scale else "tlc.html" if tlc else "sales.html"
+    )
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         path = Path(tmp) / report.name
-        path.write_text(report_html(tlc, history), encoding="utf-8")
+        path.write_text(report_html(tlc, history, scale), encoding="utf-8")
         path.replace(report)
     print(f"PASS dbt lineage and quality: {report}", flush=True)
