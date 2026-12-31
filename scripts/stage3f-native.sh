@@ -412,6 +412,13 @@ if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --4-sql ]]; then
+  [[ -n "$project" ]] || exit 2
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  PYTHONPATH=clients/python python3 -B scripts/stage4_sql.py "$edge" "${2:-gap}"
+  exit 0
+fi
 if [[ "${1:-}" == --3m-marts ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_marts.py "$edge" "$work"
