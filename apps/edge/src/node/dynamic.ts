@@ -36,7 +36,11 @@ export function dynamicPlan(sql: string): Plan | undefined {
       ?.map((t) => (t.startsWith('"') ? t : t.toUpperCase())) ?? [];
   let i = 0;
   const take = () => tokens[i++] ?? unsupported();
-  const eat = (s: string) => tokens[i] === s && ++i > 0;
+  const eat = (s: string) => {
+    if (tokens[i] !== s) return false;
+    i++;
+    return true;
+  };
   const need = (s: string) => {
     if (!eat(s)) unsupported();
   };
@@ -260,11 +264,26 @@ export async function executeDynamic(
     };
     body.rows = body.rows.filter(registered);
     if (body.columns?.length) {
-      for (const column of ["SOURCE_TABLE", "COLUMN_LINEAGE"])
+      for (const column of [
+        "INITIAL_MODE",
+        "REFRESH_POLICY",
+        "POLICY_REASON",
+        "SOURCE_TABLE",
+        "COLUMN_LINEAGE",
+      ])
         body.columns.push({ ...body.columns[0]!, name: column });
       for (const row of body.rows) {
         const input = inputs.get(String(row[12]));
-        row.push(input?.source ?? null, input?.lineage ?? null);
+        // Policy, not an assertion that the latest scheduled attempt succeeded.
+        row.push(
+          "FULL",
+          "INCREMENTAL",
+          String(input?.source).includes(",")
+            ? "UNION_OF_PARENT_STREAM_KEYS"
+            : "DISTINCT_STREAM_KEYS",
+          input?.source ?? null,
+          input?.lineage ?? null,
+        );
       }
     }
     return Response.json(body);

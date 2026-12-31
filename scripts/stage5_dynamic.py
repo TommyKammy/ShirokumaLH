@@ -97,6 +97,13 @@ def run(port, phase):
         initial = [("A", 1, 119, 101, 19), ("B", 1, 88, 92, 88)]
         assert c.execute(READ).fetchall() == initial
         rows = c.execute("SHOW DYNAMIC TABLES").fetchall()
+        policy = {r[0]: r[-5:-2] for r in rows}
+        assert policy["LH_DT_MART"] == (
+            "FULL",
+            "INCREMENTAL",
+            "UNION_OF_PARENT_STREAM_KEYS",
+        )
+        assert policy["LH_DT_GROSS"] == ("FULL", "INCREMENTAL", "DISTINCT_STREAM_KEYS")
         lineage = {r[0]: json.loads(r[-1]) for r in rows}
         assert lineage["LH_DT_MART"]["Net Value"] == [
             'GD.S.GROSS."Total"',

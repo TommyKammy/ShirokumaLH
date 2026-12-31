@@ -43,6 +43,20 @@ class MonthlyTests(unittest.TestCase):
                 self.assertEqual(mode, "reuse")
                 build.assert_not_called()
 
+    def test_explain_threshold_and_stream_override(self):
+        for images, pending, mode, reason, effective in [
+            (11, False, "reuse", "STREAM_CLEAN", 0),
+            (None, True, "incremental", "STREAM_DIRTY_ASSUME_ONE", 1),
+            (0, True, "incremental", "STREAM_DIRTY_ASSUME_ONE", 1),
+            (10, True, "incremental", "BELOW_ONE_PERCENT", 10),
+            (11, True, "rebuild", "AT_OR_ABOVE_ONE_PERCENT", 11),
+        ]:
+            decision = monthly.explain_refresh(1001, images, pending=pending)
+            self.assertEqual(
+                decision,
+                monthly.RefreshDecision(mode, reason, 1001, images, effective, 11),
+            )
+
     def test_boundary(self):
         for images, expected in [
             (0, "reuse"),
