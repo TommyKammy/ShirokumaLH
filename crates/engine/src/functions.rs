@@ -671,6 +671,18 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     }
     if let Expr::Cast {
+        kind: ast::CastKind::TryCast,
+        expr: input,
+        data_type,
+        format: None,
+        ..
+    } = expr
+        && data_type.to_string().eq_ignore_ascii_case("TIMESTAMP_NTZ")
+    {
+        *expr = parse_expr_sql(&format!("TRY_TO_TIMESTAMP_NTZ({input})"))?;
+        return Ok(());
+    }
+    if let Expr::Cast {
         kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
         expr: input,
         data_type,
