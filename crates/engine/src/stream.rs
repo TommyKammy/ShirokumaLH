@@ -701,7 +701,8 @@ fn combined_ranges<'a>(
     if result.len() > 512 && std::env::var_os("LH_DELTA_COST").is_some() {
         eprintln!("stream limit=merged_ranges ranges={}", result.len());
     }
-    (result.len() <= 512).then_some(result)
+    // Keep the validated file pairing even when sparse reads exceed the limit.
+    Some(result)
 }
 
 // Require a bijection over the complete physical diff. Never apply a
@@ -953,6 +954,24 @@ pub(crate) async fn evaluate(
                 reader.read_interval(old.remove(0), &span),
                 reader.read_interval(new.remove(0), &span)
             )?
+        } else if let Some(groups) = ranges.as_ref().filter(|v| v.len() > 512) {
+            // Only a verified chain of managed order-preserving UPDATEs can
+            // establish these pairs. Cross-file moves still use global diff.
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream full snapshots={} old_files={} new_files={} paired=true",
+                    chain.len(),
+                    old.len(),
+                    new.len()
+                );
+            }
+            for group in groups.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+                let (i, j, _, _) = group[0];
+                let before = reader.read_tasks(vec![old[i].clone()]).await?;
+                let after = reader.read_tasks(vec![new[j].clone()]).await?;
+                reader.indexed_diff(&before, &after, &mut out)?;
+            }
+            (Vec::new(), Vec::new())
         } else if let Some(ranges) = ranges {
             if std::env::var_os("LH_DELTA_COST").is_some() {
                 eprintln!(
