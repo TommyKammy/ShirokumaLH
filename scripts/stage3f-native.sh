@@ -250,8 +250,8 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
-  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
+if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
+  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
     export LH_DELTA_COST=1 LH_METER=1
     unset SHIROKUMA_DECODED_CACHE_MIB
   fi
@@ -274,7 +274,7 @@ if [[ "${1:-}" == --4-history ]]; then export LH_DELTA_COST=1; fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --5-dynamic || "${1:-}" == --5-history || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -306,6 +306,21 @@ if [[ "${1:-}" == --quickstart ]]; then
       fi
       sleep 0.1
     done
+    if [[ "${LH_MART_RECOVERY:-}" == 1 ]]; then
+      # This isolated Quickstart owns exactly the two service processes.
+      [[ ${#pids[@]} == 2 && -f "$work/arm.lost" ]] || exit 1
+      kill -KILL "$LH_EDGE_PID" "$engine_pid"
+      wait "$LH_EDGE_PID" 2>/dev/null || true
+      wait "$engine_pid" 2>/dev/null || true
+      pids=()
+      touch "$work/arm.release"
+      start engine-recovered "$engine" run_engine
+      start edge-recovered "$edge" run_edge
+      touch "$work/resumed"
+      wait "$worker"
+      worker=""
+      exit 0
+    fi
     kill -KILL "$engine_pid"
     wait "$engine_pid" 2>/dev/null || true
     survivors=()
@@ -421,15 +436,20 @@ if [[ "${1:-}" == --3m-distributed ]]; then
   PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
   exit 0
 fi
-if [[ "${1:-}" == --3m-chain ]]; then
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "start${2:+-$2}"
+if [[ "${1:-}" == --3m-chain || "${1:-}" == --5-dynamic ]]; then
+  chain=scripts/stage3m_chain.py
+  if [[ "$1" == --5-dynamic ]]; then
+    [[ $# == 1 ]] || exit 2
+    chain=scripts/stage5_dynamic.py
+  fi
+  PYTHONPATH=clients/python python3 -B "$chain" "$edge" "start${2:+-$2}"
   kill -KILL "${pids[1]}" "${pids[0]}"
   wait "${pids[1]}" 2>/dev/null || true
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "resume${2:+-$2}"
+  PYTHONPATH=clients/python python3 -B "$chain" "$edge" "resume${2:+-$2}"
   exit 0
 fi
 if [[ "${1:-}" == --3m-span ]]; then
@@ -438,6 +458,12 @@ if [[ "${1:-}" == --3m-span ]]; then
 fi
 if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
+  default_size=4097
+  if [[ "$1" == --5-volume ]]; then default_size=10000000; fi
+  PYTHONPATH=clients/python python3 -B scripts/stage5_history.py "$edge" "$engine_pid" "$work" "$1" "${2:-$default_size}"
   exit 0
 fi
 if [[ "${1:-}" == --4-history ]]; then
@@ -449,6 +475,11 @@ fi
 if [[ "${1:-}" == --4-generated ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage4_generated.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --5-sql ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi python3 -B scripts/stage5_sql.py "$edge"
   exit 0
 fi
 if [[ "${1:-}" == --4-sql ]]; then

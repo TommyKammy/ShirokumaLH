@@ -13,13 +13,13 @@ from threading import Event
 
 import bi_e2e as bi
 import shirokumalh as lh
-from stage3f_mart import read_token
+from stage3f_mart import read_token, reader_pat
 from stage3f_restart import admin_token
 from stage3f_scale import ResidentMemory
 from stage3i_publication import local_api
 
 
-def save(api, origin, title):
+def save(api, origin, title, pair=("SALES", "BY_CATEGORY")):
     dbid = int(
         api.create_database(title, bi.build_live_uri(origin, ("GD", "S", "SALES")))[
             "id"
@@ -48,8 +48,8 @@ def save(api, origin, title):
     }
     charts = []
     for table, metric, label in [
-        ("SALES", "CENTS", "原表"),
-        ("BY_CATEGORY", "TOTAL", "事前集計"),
+        (pair[0], "CENTS", "原表"),
+        (pair[1], "TOTAL", "事前集計"),
     ]:
         dataset = api.create_dataset(dbid, "GD", "S", table)
         ds = int(dataset["id"])
@@ -65,7 +65,7 @@ def save(api, origin, title):
             key: {"d3NumberFormat": ",.0f"} for key in ("count", "cents")
         }
         q = ctx["queries"][0]
-        if table == "BY_CATEGORY":
+        if table == pair[1]:
             params["metrics"][0] = dict(
                 params["metrics"][1],
                 column={"column_name": "N", "type": types["N"]},
@@ -192,8 +192,15 @@ def run(port, tmp, title):
             "ALTER SESSION SET USE_CACHED_RESULT=FALSE",
         ]:
             c.execute(sql)
-        with read_token(port, c, "GD", "WH", local_api, token, sales=True) as pat:
-            c.execute("GRANT SELECT ON TABLE GD.S.BY_CATEGORY TO ROLE BI_READ")
+        recovering = os.getenv("LH_MART_RECOVERY")
+        reader = (
+            reader_pat(port, local_api, token)
+            if recovering
+            else read_token(port, c, "GD", "WH", local_api, token, sales=True)
+        )
+        with reader as pat:
+            if not recovering:
+                c.execute("GRANT SELECT ON TABLE GD.S.BY_CATEGORY TO ROLE BI_READ")
             server = bi.SupersetFixtureServer(
                 bi_python=sys.executable,
                 pat=pat,
@@ -212,6 +219,14 @@ def run(port, tmp, title):
                 )
                 api.login()
                 other.login()
+                if os.getenv("LH_MART_RECOVERY"):
+                    from mart_observe import observe
+
+                    with lh.connect(origin, token=pat) as reader_conn:
+                        observe(
+                            api, other, reader_conn.cursor(), origin, tmp, save, fetch
+                        )
+                    return
                 did, charts = save(api, origin, title)
                 with ResidentMemory().monitor() as memory:
                     memory.enter("refresh", server.process)

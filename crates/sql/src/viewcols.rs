@@ -604,6 +604,29 @@ impl<'a> ExprTypes<'a> {
             }
             Expr::JsonAccess { .. } => Ok(("VARIANT".into(), true)),
             Expr::Nested(inner) => self.typed(inner),
+            Expr::BinaryOp { left, op, right } => {
+                use sqlparser::ast::BinaryOperator::*;
+                if !matches!(op, Multiply | Divide | Plus | Minus) {
+                    return Ok((UNKNOWN.into(), true));
+                }
+                let (Some((p, a)), Some((q, b))) = (
+                    fixed_shape(&self.typed(left)?.0),
+                    fixed_shape(&self.typed(right)?.0),
+                ) else {
+                    return Ok((UNKNOWN.into(), true));
+                };
+                let (x, y) = (p - a, q - b);
+                let (leading, scale) = match op {
+                    Multiply => (x + y, (a + b).min(a.max(b).max(12))),
+                    Divide => (x + b, a.max((a + 6).min(12))),
+                    Plus | Minus => (x.max(y) + 1, a.max(b)),
+                    _ => return Ok((UNKNOWN.into(), true)),
+                };
+                Ok((
+                    format!("NUMBER({},{scale})", (leading + scale).min(38)),
+                    true,
+                ))
+            }
             Expr::Cast { data_type, .. } => Ok((cast_type_name(&data_type.to_string())?, true)),
             Expr::TypedString(typed) => {
                 let text = typed
@@ -720,12 +743,25 @@ impl<'a> ExprTypes<'a> {
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
                     "TIME_FROM_PARTS" => Some("TIME".to_string()),
-                    "TIMESTAMP_FROM_PARTS" => Some("TIMESTAMP_NTZ".to_string()),
+                    "TIMESTAMP_FROM_PARTS" | "TRY_TO_TIMESTAMP_NTZ" => {
+                        Some("TIMESTAMP_NTZ".to_string())
+                    }
                     "NEXT_DAY" | "PREVIOUS_DAY" | "DATE_FROM_PARTS" => Some("DATE".to_string()),
                     "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
                     "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),
                     "DATEDIFF" => Some("BIGINT".to_string()),
-                    "DATEADD" if args.len() == 3 => {
+                    "ROUND" if (1..=3).contains(&args.len()) => {
+                        let places = match args.get(1) {
+                            None => Some(0),
+                            Some(e) if null_round_scale(e) == Some(true) => Some(0),
+                            Some(e) => round_places(e),
+                        };
+                        fixed_shape(&self.typed(args[0])?.0)
+                            .zip(places)
+                            .map(|((_, s), n)| format!("NUMBER(38,{})", n.clamp(0, s.into())))
+                    }
+                    "CONVERT_TIMEZONE" if args.len() == 3 => Some("TIMESTAMP_NTZ".into()),
+                    "DATEADD" | "TIMEADD" | "TIMESTAMPADD" if args.len() == 3 => {
                         let part = date_part_name(args[0]);
                         let input = self.typed(args[2]).map(|(t, _)| t)?;
                         Some(
@@ -788,8 +824,129 @@ impl<'a> ExprTypes<'a> {
     }
 }
 
+fn scale_decimal(ty: &str) -> Option<(u8, u8)> {
+    if let Some(shape) = fixed_shape(ty) {
+        return Some(shape);
+    }
+    let (base, p) = match ty.split_once('(') {
+        Some((base, args)) => (
+            base.trim(),
+            args.strip_suffix(')')?.trim().parse::<u8>().ok()?,
+        ),
+        None => (ty, 38),
+    };
+    (matches!(base, "NUMBER" | "NUMERIC" | "DECIMAL") && (1..=38).contains(&p)).then_some((p, 0))
+}
+
+fn fits_scale_cast(ty: &str, n: i64) -> bool {
+    match ty {
+        "BYTEINT" | "TINYINT" => i8::try_from(n).is_ok(),
+        "SMALLINT" => i16::try_from(n).is_ok(),
+        "INT" | "INTEGER" => i32::try_from(n).is_ok(),
+        "BIGINT" => true,
+        _ => matches!(scale_decimal(ty),Some((p,0)) if i128::from(n).abs()<10i128.pow(p.into())),
+    }
+}
+
+/// Fold only lossless integer casts. The analyzer checks the ROUND range separately.
+pub fn round_places(e: &Expr) -> Option<i64> {
+    use sqlparser::ast::{UnaryOperator, Value};
+    match e {
+        Expr::Nested(x) => round_places(x),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => round_places(expr),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => round_places(expr)?.checked_neg(),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let ty = data_type.to_string().to_ascii_uppercase();
+            round_places(expr).filter(|v| fits_scale_cast(&ty, *v))
+        }
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A literal NULL may be converted from text to an integer scale.
+pub fn null_round_scale(mut e: &Expr) -> Option<bool> {
+    let mut outer = true;
+    let mut valid = true;
+    loop {
+        match e {
+            Expr::Nested(inner) => e = inner,
+            Expr::Cast {
+                expr, data_type, ..
+            } => {
+                let ty = data_type.to_string().to_ascii_uppercase();
+                let text = match ty.split_once('(') {
+                    None => ty.as_str(),
+                    Some((base, args))
+                        if args
+                            .strip_suffix(')')
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|n| n > 0) =>
+                    {
+                        base.trim()
+                    }
+                    _ => "",
+                };
+                valid &= fits_scale_cast(&ty, 0)
+                    || (!outer
+                        && (scale_decimal(&ty).is_some()
+                            || matches!(
+                                ty.as_str(),
+                                "FLOAT" | "DOUBLE" | "REAL" | "DOUBLE PRECISION"
+                            )
+                            || matches!(
+                                text,
+                                "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "CHARACTER VARYING"
+                            )));
+                outer = false;
+                e = expr;
+            }
+            Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null) => return Some(valid),
+            _ => return None,
+        }
+    }
+}
+
+pub fn ntz_microseconds(ty: &str) -> bool {
+    matches!(
+        ty,
+        "TIMESTAMP_NTZ"
+            | "TIMESTAMP_NTZ(6)"
+            | "TIMESTAMPNTZ"
+            | "TIMESTAMPNTZ(6)"
+            | "DATETIME"
+            | "DATETIME(6)"
+    )
+}
+
+// Mirror the fixed-point analyzer only for explicit, valid decimal shapes.
+fn fixed_shape(ty: &str) -> Option<(u8, u8)> {
+    let (name, args) = ty.strip_suffix(')')?.split_once('(')?;
+    if !matches!(name.trim(), "NUMBER" | "DECIMAL" | "NUMERIC") {
+        return None;
+    }
+    let (p, s) = args.split_once(',')?;
+    let p = p.trim().parse().ok()?;
+    let s = s.trim().parse().ok()?;
+    (p > 0 && p <= 38 && s <= p).then_some((p, s))
+}
+
 fn cast_type_name(text: &str) -> Result<String> {
     let upper = text.trim().to_ascii_uppercase();
+    if ntz_microseconds(&upper) {
+        return Ok("TIMESTAMP_NTZ".into());
+    }
     let (base, has_args) = match upper.split_once('(') {
         Some((base, _)) => (base.trim(), true),
         None => (upper.as_str(), false),

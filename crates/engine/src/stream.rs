@@ -609,10 +609,11 @@ fn compatible_pair(a: &FileScanTask, b: &FileScanTask) -> bool {
         && a.record_count() == b.record_count()
 }
 
+const MAX_HINT_DEPTH: usize = 4096;
 const HINT_BYTES: usize = 64 * 65536;
 
 fn within_hint_depth(depth: usize) -> bool {
-    (1..=4096).contains(&depth)
+    (1..=MAX_HINT_DEPTH).contains(&depth)
 }
 
 fn remaining_hint_bytes(remaining: usize, bytes: usize) -> Option<usize> {
@@ -697,7 +698,11 @@ fn combined_ranges<'a>(
         }
         result.push((i, j, start, end));
     }
-    (result.len() <= 512).then_some(result)
+    if result.len() > 512 && std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!("stream limit=merged_ranges ranges={}", result.len());
+    }
+    // Keep the validated file pairing even when sparse reads exceed the limit.
+    Some(result)
 }
 
 // Require a bijection over the complete physical diff. Never apply a
@@ -949,6 +954,24 @@ pub(crate) async fn evaluate(
                 reader.read_interval(old.remove(0), &span),
                 reader.read_interval(new.remove(0), &span)
             )?
+        } else if let Some(groups) = ranges.as_ref().filter(|v| v.len() > 512) {
+            // Only a verified chain of managed order-preserving UPDATEs can
+            // establish these pairs. Cross-file moves still use global diff.
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream full snapshots={} old_files={} new_files={} paired=true",
+                    chain.len(),
+                    old.len(),
+                    new.len()
+                );
+            }
+            for group in groups.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+                let (i, j, _, _) = group[0];
+                let before = reader.read_tasks(vec![old[i].clone()]).await?;
+                let after = reader.read_tasks(vec![new[j].clone()]).await?;
+                reader.indexed_diff(&before, &after, &mut out)?;
+            }
+            (Vec::new(), Vec::new())
         } else if let Some(ranges) = ranges {
             if std::env::var_os("LH_DELTA_COST").is_some() {
                 eprintln!(
@@ -972,6 +995,15 @@ pub(crate) async fn evaluate(
             }
             (before, after)
         } else {
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream full snapshots={} old_files={} new_files={} depth_exceeded={}",
+                    chain.len(),
+                    old.len(),
+                    new.len(),
+                    chain.len() > MAX_HINT_DEPTH
+                );
+            }
             (reader.read_tasks(old).await?, reader.read_tasks(new).await?)
         };
         if policies.is_empty() && source.timestamp_zones.is_empty() {
@@ -1311,6 +1343,22 @@ mod tests {
                 .into(),
             }
         };
+        // Valid linked summaries at exactly 4 MiB, then one more byte.
+        // Recompute the checksum so only the cumulative budget rejects it.
+        let padded = |n: usize, size: usize| {
+            let mut s = edge(&n.to_string(), &(n + 1).to_string(), 1);
+            let props = &mut s.additional_properties;
+            let json = props.get_mut("shirokuma.file-ranges.v2").unwrap();
+            json.push_str(&" ".repeat(size - json.len()));
+            let check = crate::snapshot::range_checksum(json);
+            props.insert("shirokuma.file-ranges.check".into(), check);
+            s
+        };
+        let mut linked: Vec<_> = (0..128).map(|i| padded(i, 32768)).collect();
+        let check = |chain: &[Summary]| combined_ranges(chain.iter(), &[task("0")], &[task("128")]);
+        assert_eq!(check(&linked), Some(vec![(0, 0, 1, 2)]));
+        linked[127] = padded(127, 32769);
+        assert_eq!(check(&linked), None);
         let mut history = [edge("a", "e", 1), edge("b", "d", 3), edge("e", "c", 1)];
         assert_eq!(
             combined_ranges(history.iter(), &old, &new),

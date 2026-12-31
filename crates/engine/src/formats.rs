@@ -66,7 +66,7 @@ fn arrow_zone(zone: &str) -> Result<datafusion::arrow::array::timezone::Tz> {
 }
 
 fn invalid(message: &str) -> DataFusionError {
-    DataFusionError::Execution(message.to_owned())
+    datafusion::arrow::error::ArrowError::CastError(message.to_owned()).into()
 }
 
 /// Parse the supported Snowflake format elements. Quoted text is literal and cannot introduce chrono directives.
@@ -366,7 +366,32 @@ impl Conversion {
             .map_err(|_| invalid("Invalid session TIMEZONE"))
     }
     fn timestamp(&self, text: &str, model: &str) -> Result<i64> {
-        let ntz = matches!(self.name, "to_timestamp" | "to_timestamp_ntz");
+        let ntz = matches!(
+            self.name,
+            "to_timestamp" | "to_timestamp_ntz" | "try_to_timestamp_ntz"
+        );
+        if matches!(self.name, "to_timestamp_ntz" | "try_to_timestamp_ntz")
+            && model.eq_ignore_ascii_case("AUTO")
+            && let Ok(n) = text.trim().parse::<i128>()
+        {
+            // Integer strings use a per-row unit. Arrow NTZ storage is microseconds.
+            let us = if n < 31_536_000_000 {
+                n.checked_mul(1_000_000)
+            } else if n < 31_536_000_000_000 {
+                n.checked_mul(1_000)
+            } else if n < 31_536_000_000_000_000 {
+                Some(n)
+            } else {
+                Some(n / 1_000)
+            };
+            return us
+                .and_then(|v| i64::try_from(v).ok())
+                .filter(|v| {
+                    DateTime::from_timestamp_micros(*v)
+                        .is_some_and(|dt| (1..=9999).contains(&chrono::Datelike::year(&dt)))
+                })
+                .ok_or_else(|| invalid("Timestamp out of range"));
+        }
         parse_timestamp(text, model, self.setting("TIMEZONE", "UTC"), ntz)
     }
     fn offset(&self, text: &str, model: &str) -> Result<chrono::FixedOffset> {
@@ -681,7 +706,10 @@ impl ScalarUDFImpl for Conversion {
             let mut instants = Vec::with_capacity(arrays[0].len());
             let mut offsets = Vec::with_capacity(arrays[0].len());
             for i in 0..arrays[0].len() {
-                if arrays.iter().any(|a| a.is_null(i)) {
+                if arrays
+                    .iter()
+                    .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+                {
                     instants.push(None);
                     offsets.push(None);
                     continue;
@@ -738,7 +766,10 @@ impl ScalarUDFImpl for Conversion {
         }
         let mut out = Vec::with_capacity(arrays[0].len());
         for i in 0..arrays[0].len() {
-            if arrays.iter().any(|a| a.is_null(i)) {
+            if arrays
+                .iter()
+                .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+            {
                 out.push(ScalarValue::try_from(&ty)?);
                 continue;
             }
@@ -799,13 +830,14 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
         "to_binary",
         "to_timestamp",
         "to_timestamp_ntz",
+        "try_to_timestamp_ntz",
         "to_timestamp_tz",
         "__lh_tz_result",
         "__lh_tz_store",
         "to_timestamp_ltz",
     ] {
         ctx.register_udf(ScalarUDF::new_from_impl(Conversion {
-            try_mode: false,
+            try_mode: name == "try_to_timestamp_ntz",
             name,
             aliases: vec![name.to_uppercase()],
             params: params.clone(),

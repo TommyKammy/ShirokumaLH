@@ -1,6 +1,9 @@
 """Single-writer monthly mart. Only the refresh job consumes CHANGES."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
 from time import monotonic
 
 RAW = """SELECT period, SUM(cents) AS net FROM GD.S.raw_orders
@@ -44,16 +47,40 @@ def dirty(cur):
     return cur.execute("SELECT SYSTEM$STREAM_HAS_DATA('GD.S.CHANGES')").fetchone()[0]
 
 
+@dataclass(frozen=True)
+class RefreshDecision:
+    mode: str
+    reason: str
+    baseline_rows: int
+    estimated_images: int | None
+    effective_images: int
+    threshold_images: int
+
+
+def explain_refresh(baseline, images, *, pending):
+    """Explain the writer hint and the authoritative non-consuming Stream check."""
+    effective = images or 1
+    mode = strategy(effective, baseline)
+    if not pending:
+        mode, reason, effective = "reuse", "STREAM_CLEAN", 0
+    elif not images:
+        reason = "STREAM_DIRTY_ASSUME_ONE"
+    else:
+        reason = "AT_OR_ABOVE_ONE_PERCENT" if mode == "rebuild" else "BELOW_ONE_PERCENT"
+    return RefreshDecision(
+        mode, reason, baseline, images, effective, (baseline + 99) // 100
+    )
+
+
 def refresh(cur, baseline, build, *, images=None):
     """Writer estimates only affect cost. Only the pinned MERGE consumes changes."""
     start = monotonic()
-    mode = strategy(images or 1, baseline)
-    if not dirty(cur):
-        mode = "reuse"
-    else:
-        build("ledger", True, mode == "rebuild")
-    print("AUTO", mode, images, monotonic() - start, flush=True)
-    return mode
+    decision = explain_refresh(baseline, images, pending=dirty(cur))
+    print("AUTO_DECISION", json.dumps(asdict(decision), sort_keys=True), flush=True)
+    if decision.mode != "reuse":
+        build("ledger", True, decision.mode == "rebuild")
+    print("AUTO", decision.mode, images, monotonic() - start, flush=True)
+    return decision.mode
 
 
 def queries(*, by_sku=False, start=None, stop=None, sku=None, counts=False):

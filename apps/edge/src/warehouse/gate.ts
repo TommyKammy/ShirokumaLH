@@ -74,7 +74,12 @@ import { resultCacheKey, resultFingerprint, type SavedQueryAccess } from "../que
 import { ARROW_STREAM, decodeActiveQueryScope, decodeGateSubmitSession } from "../wire";
 import type { PoolPort } from "./pool";
 
+interface BindingReader {
+  call<R extends Extract<import("../core/types").CoreRequest, { op: "session" | "bind" }>>(request: R): import("../core/types").CoreReply<R>;
+}
+
 export interface AccountPort extends UsagePort {
+  readonly localReader?: BindingReader;
   readLease?(query: string, active: boolean, owner?: string): Promise<void>;
   pendingReads?(owner: string): Promise<string[]>;
   auditNamespace?(): Promise<string>;
@@ -1038,7 +1043,7 @@ export class WarehouseGate {
   /** キューで待つ時間の上限（ミリ秒。0は無制限）。写しのセッションの値（キューに入る前に照合してある）。 */
   private queuedTimeoutMs(session: string): number {
     try {
-      const s = this.replica?.call({ op: "session", session });
+      const s = (this.account.localReader ?? this.replica)?.call({ op: "session", session });
       return (s?.statement_queued_timeout_in_seconds ?? 0) * this.secondMs;
     } catch {
       return 0;
@@ -1674,12 +1679,13 @@ export class WarehouseGate {
 
   /** 手元の写しだけでの確認（awaitしない）。 */
   private localCheck(session: string, sql: string, allowed: Capability[] | undefined): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
-    if (this.replica === undefined || this.version === 0) return { kind: "unknown" };
+    const reader = this.account.localReader ?? this.replica;
+    if (reader === undefined || (!this.account.localReader && this.version === 0)) return { kind: "unknown" };
     try {
-      const w = this.replica.call({ op: "session", session }).warehouse_id;
+      const w = reader.call({ op: "session", session }).warehouse_id;
       if (w === null) return { kind: "unknown" };
       if (w !== this.warehouse) return { kind: "redirect", warehouse: w };
-      const { bound } = this.replica.call({ op: "bind", started_ms: this.now(), session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
+      const { bound } = reader.call({ op: "bind", started_ms: this.now(), session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
       return bound.kind === "request" ? { kind: "ok" } : { kind: "unknown" };
     } catch {
       // 写しが壊れていれば、照合（catchUp）が作り直す。
@@ -1723,9 +1729,9 @@ export class WarehouseGate {
         // ここで取り出した文は、すべてこの後に送る sync より前に門に着いている。
         const batch = this.waiting;
         this.waiting = [];
-        let replica: CoreWasm;
+        let replica: BindingReader;
         try {
-          replica = await this.catchUp();
+          replica = this.account.localReader ?? await this.catchUp();
         } catch (e) {
           const err =
             e instanceof CoreFailure
@@ -1752,7 +1758,7 @@ export class WarehouseGate {
     }
   }
 
-  private bindAndStart(replica: CoreWasm, w: Waiting): Admitted {
+  private bindAndStart(replica: BindingReader, w: Waiting): Admitted {
     const toolDeadline = w.run?.deadlineMs;
     checkDeadline(toolDeadline, this.now);
     throwIfAborted(w.run);
@@ -1775,6 +1781,7 @@ export class WarehouseGate {
       ...(w.allowed ? { allowed: w.allowed } : {}),
       ...(w.stageAccess ? { stage_access: w.stageAccess } : {}),
     });
+    if (this.account.localReader) this.version = version;
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version, ...(bound.show && {show:bound.show}) };
     const baseRequest: WarehouseRequest = {
       ...bound.request,

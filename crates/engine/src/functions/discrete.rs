@@ -15,6 +15,15 @@ impl ScalarUDFImpl for Discrete {
         &self.signature
     }
     fn return_type(&self, types: &[DataType]) -> DFResult<DataType> {
+        // The fixed-point analyzer replaces these markers before execution.
+        if matches!(self.name, "__lh_round_even" | "__lh_round_away") {
+            return match types.first() {
+                Some(t @ DataType::Decimal128(..)) => Ok(t.clone()),
+                _ => Err(DataFusionError::NotImplemented(
+                    "ROUND mode requires a fixed-point NUMBER".into(),
+                )),
+            };
+        }
         if self.name == "__lh_convert_timezone" {
             return Ok(DataType::Timestamp(TimeUnit::Microsecond, None));
         }
@@ -27,6 +36,11 @@ impl ScalarUDFImpl for Discrete {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        if matches!(self.name, "__lh_round_even" | "__lh_round_away") {
+            return Err(DataFusionError::NotImplemented(
+                "ROUND mode requires NUMBER and constant scale".into(),
+            ));
+        }
         let scalar = all_scalar(&args.args);
         let a = ColumnarValue::values_to_arrays(&args.args)?;
         let ty = args.return_field.data_type();

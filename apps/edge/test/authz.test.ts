@@ -19,10 +19,15 @@ describe("権限の一貫性（計画07）", () => {
     expect(h.engine("WH").received).toHaveLength(1);
   });
 
-  it("同時実行の枠を待っている文は、キューを出た後の版で判定される", async () => {
+  it.each([false,true])("キュー後の権限再確認 local=%s", async (local) => {
     const h = new Harness();
     const { admin, alice } = await standardSetup(h);
     await h.ok(admin, "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 1");
+    const link = h.link("WH");
+    const pages = link.pages;
+    if (local) {
+      Object.assign(link, { localReader: { call: h.account.localRead.bind(h.account) } });
+    }
     const engine = h.engine("WH");
     const hold = deferred();
     engine.execHold = hold.promise;
@@ -35,6 +40,7 @@ describe("権限の一貫性（計画07）", () => {
     hold.resolve();
     expect((await first).status).toBe(200);
     expect(await errorCode(await second)).toMatch(/INSUFFICIENT_PRIVILEGES|OBJECT_NOT_FOUND/);
+    if (local) expect(link.pages).toBe(pages);
     expect(engine.received).toHaveLength(1);
   });
 

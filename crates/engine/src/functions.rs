@@ -671,18 +671,31 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     }
     if let Expr::Cast {
+        kind: ast::CastKind::TryCast,
+        expr: input,
+        data_type,
+        format: None,
+        ..
+    } = expr
+        && shirokuma_sql::viewcols::ntz_microseconds(&data_type.to_string().to_ascii_uppercase())
+    {
+        *expr = parse_expr_sql(&format!("TRY_TO_TIMESTAMP_NTZ({input})"))?;
+        return Ok(());
+    }
+    if let Expr::Cast {
         kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
         expr: input,
         data_type,
         format: None,
         ..
     } = expr
-        && let name = data_type.to_string().to_ascii_uppercase()
-        && matches!(
-            name.as_str(),
-            "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ"
-        )
+        && let mut name = data_type.to_string().to_ascii_uppercase()
+        && (shirokuma_sql::viewcols::ntz_microseconds(&name)
+            || matches!(name.as_str(), "TIMESTAMP_TZ" | "TIMESTAMP_LTZ"))
     {
+        if shirokuma_sql::viewcols::ntz_microseconds(&name) {
+            name = "TIMESTAMP_NTZ".into();
+        }
         *expr = parse_expr_sql(&format!("TO_{name}({input})"))?;
         return Ok(());
     }
@@ -831,6 +844,34 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
 
+        "ROUND" if positional_exprs(f).is_some_and(|a| matches!(a.len(), 2 | 3)) => {
+            let mut args = positional_exprs(f).unwrap();
+            match shirokuma_sql::viewcols::null_round_scale(&args[1]) {
+                Some(false) => return Err(invalid_type("Expected integer ROUND scale")),
+                Some(true) => args[1] = parse_expr_sql("NULL")?,
+                None => {
+                    if let Some(n) = shirokuma_sql::viewcols::round_places(&args[1]) {
+                        args[1] = parse_expr_sql(&n.to_string())?;
+                    }
+                }
+            }
+            if args.len() == 2 {
+                return replace_args(f, args);
+            }
+            let Some(Expr::Value(mode)) = args.pop() else {
+                return Err(invalid_type("ROUND requires a literal rounding mode"));
+            };
+            let ast::Value::SingleQuotedString(mode) = mode.value else {
+                return Err(invalid_type("ROUND requires a literal rounding mode"));
+            };
+            let name = match mode.to_ascii_uppercase().as_str() {
+                "HALF_TO_EVEN" => "__lh_round_even",
+                "HALF_AWAY_FROM_ZERO" => "__lh_round_away",
+                _ => return Err(invalid_type("Invalid ROUND mode")),
+            };
+            replace_args(f, args)?;
+            set_name(f, name)?;
+        }
         "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
         "PERCENTILE_DISC" => {
             f.over = None;
@@ -2788,6 +2829,8 @@ pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) 
         Arc::new(substr_re),
     ));
     for (name, signature) in [
+        ("__lh_round_even", Signature::any(2, Volatility::Immutable)),
+        ("__lh_round_away", Signature::any(2, Volatility::Immutable)),
         ("__lh_mode", Signature::any(1, Volatility::Immutable)),
         (
             "__lh_convert_timezone",

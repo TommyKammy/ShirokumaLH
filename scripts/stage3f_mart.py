@@ -164,6 +164,13 @@ def read_token(port, cur, db, wh, local_api, token, *, released=False, monthly=F
         cur.execute(f"GRANT SELECT ON VIEW {db}.S.MONTHLY TO ROLE BI_READ")
     else:
         cur.execute(f"GRANT SELECT ON TABLE {db}.S.{table} TO ROLE BI_READ")
+    with reader_pat(port, local_api, token) as value:
+        yield value
+
+
+@contextmanager
+def reader_pat(port, local_api, token):
+    """Issue a read PAT without changing the established publication grants."""
     pat = local_api(port, "POST", "/v1/pats", {
         "role": "BI_READ", "purpose": "read", "expires_at": int(time.time()*1000) + 3600000,
     }, token)

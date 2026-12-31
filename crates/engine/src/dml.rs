@@ -425,6 +425,100 @@ impl TableProvider for RawFiles {
                 "Skip overlapping file preview".into(),
             ));
         }
+        // The predicate pass needs physical positions but not the complete
+        // raw file. Replan against the same snapshot WITHOUT any filter: even
+        // row group pruning would renumber the offsets used by rewrite_file.
+        if selected.len() > REUSE_FILES
+            && let (Some(pinned), Some(indices)) = (&self.candidates, projection)
+            && let Some(id) = pinned.version().snapshot_id
+            && selected.iter().all(|p| p.task.deletes().is_empty())
+        {
+            let width = self.schema.fields().len() - 2;
+            let mut cols: Vec<_> = indices.iter().copied().filter(|i| *i < width).collect();
+            cols.sort_unstable();
+            cols.dedup();
+            let base = Arc::new(self.schema.project(&cols)?);
+            if !cols.is_empty()
+                && cols.len() < width
+                && !base.fields().iter().any(|f| f.data_type().is_nested())
+            {
+                let names = base.fields().iter().map(|f| f.name());
+                let scan = pinned.table().scan().snapshot_id(id).select(names).build();
+                if let Ok(scan) = scan {
+                    let mut stream = scan
+                        .plan_files()
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let wanted: BTreeSet<_> =
+                        selected.iter().map(|p| p.task.data_file_path()).collect();
+                    let mut tasks = BTreeMap::new();
+                    let mut valid = true;
+                    while let Some(task) = stream.next().await {
+                        let task = task.map_err(|e| DataFusionError::External(Box::new(e)))?;
+                        if !wanted.contains(task.data_file_path()) {
+                            continue;
+                        }
+                        if task.predicate().is_some()
+                            || !task.deletes().is_empty()
+                            || !base.fields().iter().all(|f| {
+                                f.metadata()
+                                    .get(FIELD_ID_KEY)
+                                    .and_then(|v| v.parse::<i32>().ok())
+                                    .is_some_and(|n| task.project_field_ids().contains(&n))
+                            })
+                            || tasks
+                                .insert(task.data_file_path().to_owned(), task)
+                                .is_some()
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid
+                        && selected.iter().all(|p| {
+                            tasks.get(p.task.data_file_path()).is_some_and(|t| {
+                                t.start() == p.task.start()
+                                    && t.length() == p.task.length()
+                                    && t.record_count() == p.task.record_count()
+                            })
+                        })
+                    {
+                        cols.extend([width, width + 1]);
+                        let schema = Arc::new(self.schema.project(&cols)?);
+                        let mapped = indices
+                            .iter()
+                            .map(|i| {
+                                cols.binary_search(i).map_err(|_| {
+                                    DataFusionError::Plan(format!(
+                                        "Invalid DML projection index {i}"
+                                    ))
+                                })
+                            })
+                            .collect::<DFResult<Vec<_>>>()?;
+                        let parts = selected
+                            .iter()
+                            .map(|p| -> Arc<dyn PartitionStream> {
+                                Arc::new(FilePart {
+                                    task: tasks[p.task.data_file_path()].clone(),
+                                    base: base.clone(),
+                                    schema: schema.clone(),
+                                    capture: None,
+                                    ..(***p).clone()
+                                })
+                            })
+                            .collect();
+                        return Ok(Arc::new(StreamingTableExec::try_new(
+                            schema,
+                            parts,
+                            Some(&mapped),
+                            Vec::new(),
+                            false,
+                            limit,
+                        )?));
+                    }
+                }
+            }
+        }
         let capture = self
             .complete
             .as_ref()
