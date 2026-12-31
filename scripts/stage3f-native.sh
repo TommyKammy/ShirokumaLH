@@ -274,7 +274,7 @@ if [[ "${1:-}" == --4-history ]]; then export LH_DELTA_COST=1; fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --5-dynamic || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -436,15 +436,17 @@ if [[ "${1:-}" == --3m-distributed ]]; then
   PYTHONPATH=clients/python:clients/bi/tests:clients/bi "${LH_BI_PYTHON:?Superset environment required}" -B scripts/stage3m_live.py "$edge"
   exit 0
 fi
-if [[ "${1:-}" == --3m-chain ]]; then
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "start${2:+-$2}"
+if [[ "${1:-}" == --3m-chain || "${1:-}" == --5-dynamic ]]; then
+  chain=scripts/stage3m_chain.py
+  if [[ "$1" == --5-dynamic ]]; then chain=scripts/stage5_dynamic.py; fi
+  PYTHONPATH=clients/python python3 -B "$chain" "$edge" "start${2:+-$2}"
   kill -KILL "${pids[1]}" "${pids[0]}"
   wait "${pids[1]}" 2>/dev/null || true
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "resume${2:+-$2}"
+  PYTHONPATH=clients/python python3 -B "$chain" "$edge" "resume${2:+-$2}"
   exit 0
 fi
 if [[ "${1:-}" == --3m-span ]]; then
