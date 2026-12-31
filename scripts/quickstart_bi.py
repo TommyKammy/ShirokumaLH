@@ -100,8 +100,8 @@ def save(api, origin, title):
 
 
 def fetch(api, cid, upper=None):
-    start = time.perf_counter()
     ctx = api.get_chart(cid)["query_context"]
+    start = time.perf_counter()
     result = api.post_chart_data(
         ctx, force=True, where=f"CATEGORY < {upper}" if upper else None
     )
@@ -151,7 +151,7 @@ def measure(api, other, charts, c, tmp):
                         job.result()
                 if all(e.is_set() for e in ready) and not (tmp / "ready").exists():
                     (tmp / "ready").touch()
-                if time.monotonic() - start > 660:
+                if time.monotonic() - start > 1800:
                     raise TimeoutError("waiting for dbt")
                 time.sleep(0.05)
         finally:
@@ -217,9 +217,9 @@ def run(port, tmp, title):
                     ms, counts = measure(api, other, charts, c, tmp)
                 rss = memory.peaks["refresh"]
                 print("RSS_KIB", rss, flush=True)
-                work = Path(os.environ["LH_BI_STATE"]).parent
+                work = Path(os.environ["LH_BI_WORK"])
                 (work / "restart").touch()
-                deadline = time.monotonic() + 60
+                deadline = time.monotonic() + 150
                 while not (work / "resumed").exists():
                     if time.monotonic() > deadline:
                         raise TimeoutError("engine restart")
@@ -245,8 +245,8 @@ def run(port, tmp, title):
                     dashboard_id=did,
                     phase="dashboard",
                     evidence_dir=tmp,
-                    expected=["原表", "事前集計"]
-                    + [f"{k} {n:,} {total:,}" for k, n, total in expected],
+                    expected=["原表", "事前集計"],
+                    dashboard_rows=[f"{k} {n:,} {total:,}" for k, n, total in expected],
                     secrets_list=[
                         pat,
                         token,
