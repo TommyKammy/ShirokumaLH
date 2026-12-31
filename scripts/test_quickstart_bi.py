@@ -18,7 +18,7 @@ from quickstart_publish import publish, stop_readers
 class DashboardTest(unittest.TestCase):
     def test_background_reader_unwinds_with_ignored_interrupt(self):
         script = """
-import signal, sys
+import signal, sys, time
 from pathlib import Path
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 from quickstart_bi import install_termination_handler
@@ -26,7 +26,8 @@ install_termination_handler()
 directory = Path(sys.argv[1])
 try:
     (directory / 'ready').touch()
-    signal.pause()
+    while True:
+        time.sleep(0.1)
 finally:
     (directory / 'stopped').touch()
 """
