@@ -203,22 +203,10 @@ impl DatePart {
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        let lower = name.to_ascii_lowercase();
-        Some(match lower.as_str() {
-            "year" | "years" | "yrs" | "yr" | "y" | "yy" | "yyy" | "yyyy" => DatePart::Year,
-            "quarter" | "quarters" | "qtrs" | "q" | "qtr" | "qq" => DatePart::Quarter,
-            "month" | "months" | "mons" | "mon" | "mm" => DatePart::Month,
-            "week" | "weekofyear" | "woy" | "wy" | "w" | "wk" | "ww" => DatePart::Week,
-            "day" | "days" | "d" | "dd" | "dayofmonth" => DatePart::Day,
-            "hour" | "hours" | "hrs" | "h" | "hh" | "hr" => DatePart::Hour,
-            "minute" | "minutes" | "mins" | "m" | "mi" | "min" => DatePart::Minute,
-            "second" | "seconds" | "secs" | "s" | "sec" | "ss" => DatePart::Second,
-            "millisecond" | "msec" | "milliseconds" | "ms" => DatePart::Millisecond,
-            "microsecond" | "usec" | "microseconds" | "us" => DatePart::Microsecond,
-            "nanosecond" | "nsec" | "nanoseconds" | "nanosec" | "nsecond" | "nanosecs"
-            | "nseconds" | "ns" => DatePart::Nanosecond,
-            _ => return None,
-        })
+        let canonical = shirokuma_sql::viewcols::canonical_date_part(name)?;
+        Self::ALL
+            .into_iter()
+            .find(|part| part.canonical() == canonical)
     }
 
     fn is_subday(self) -> bool {

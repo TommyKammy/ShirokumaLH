@@ -234,6 +234,9 @@ fn variant_types_reject_parameters_and_views_keep_logical_types() {
          IFF(TRUE, payload, PARSE_JSON('null')) AS i, \
          CASE WHEN TRUE THEN payload ELSE NULL END AS c, \
          DATEADD(day, 1, DATE '2025-01-01') AS da, \
+         DATEADD('mins', 1, DATE '2025-01-01') AS dmins, \
+         DATEADD('MM', 1, DATE '2025-01-01') AS dmon, \
+         DATEADD(m, 1, DATE '2025-01-01') AS dm, \
          DATEDIFF(day, DATE '2025-01-01', DATE '2025-01-02') AS dd, \
          RLIKE('abc', 'a.*') AS r FROM events",
     );
@@ -255,6 +258,9 @@ fn variant_types_reject_parameters_and_views_keep_logical_types() {
             ("I".to_string(), "VARIANT".to_string()),
             ("C".to_string(), "VARIANT".to_string()),
             ("DA".to_string(), "DATE".to_string()),
+            ("DMINS".to_string(), "TIMESTAMP_NTZ".to_string()),
+            ("DMON".to_string(), "DATE".to_string()),
+            ("DM".to_string(), "TIMESTAMP_NTZ".to_string()),
             ("DD".to_string(), "BIGINT".to_string()),
             ("R".to_string(), "BOOLEAN".to_string()),
         ]

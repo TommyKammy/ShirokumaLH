@@ -498,18 +498,25 @@ fn date_part_name(expr: &Expr) -> Option<&'static str> {
         },
         _ => return None,
     };
-    Some(match text.to_ascii_lowercase().as_str() {
-        "year" | "y" | "yy" | "yyyy" => "year",
-        "quarter" | "q" | "qtr" | "qq" => "quarter",
-        "month" | "mon" | "mm" | "m" => "month",
-        "week" | "w" | "wk" | "ww" => "week",
-        "day" | "d" | "dd" | "dayofmonth" => "day",
-        "hour" | "h" | "hh" | "hr" => "hour",
-        "minute" | "mi" | "min" => "minute",
-        "second" | "s" | "sec" | "ss" => "second",
-        "millisecond" | "ms" => "millisecond",
-        "microsecond" | "us" => "microsecond",
-        "nanosecond" | "ns" => "nanosecond",
+    canonical_date_part(text)
+}
+
+/// Normalize date parts identically for execution and view metadata.
+pub fn canonical_date_part(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "year" | "years" | "yrs" | "yr" | "y" | "yy" | "yyy" | "yyyy" => "year",
+        "quarter" | "quarters" | "qtrs" | "q" | "qtr" | "qq" => "quarter",
+        "month" | "months" | "mons" | "mon" | "mm" => "month",
+        "week" | "weekofyear" | "woy" | "wy" | "w" | "wk" | "ww" => "week",
+        "day" | "days" | "d" | "dd" | "dayofmonth" => "day",
+        "hour" | "hours" | "hrs" | "h" | "hh" | "hr" => "hour",
+        "minute" | "minutes" | "mins" | "m" | "mi" | "min" => "minute",
+        "second" | "seconds" | "secs" | "s" | "sec" | "ss" => "second",
+        "millisecond" | "msec" | "milliseconds" | "ms" => "millisecond",
+        "microsecond" | "usec" | "microseconds" | "us" => "microsecond",
+        "nanosecond" | "nsec" | "nanoseconds" | "nanosec" | "nsecond" | "nanosecs" | "nseconds"
+        | "ns" => "nanosecond",
         _ => return None,
     })
 }
