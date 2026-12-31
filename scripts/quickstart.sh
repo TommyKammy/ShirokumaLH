@@ -6,7 +6,7 @@ runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==2
 locks=samples/quickstart/locks
 compose=(docker compose -f deploy/native/compose.yaml)
 store_image=chrislusf/seaweedfs:4.55
-if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
+if [[ "${QUICKSTART_LOCKED:-}" == 1 && "${1:-}" != clean ]]; then
   compose+=(-f "$locks/compose.yaml")
   store_image=$(awk '/image: &store / {print $3}' "$locks/compose.yaml")
   case "$1" in
