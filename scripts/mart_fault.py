@@ -91,7 +91,7 @@ def exercise(port, tmp, env, changes, db, old, verify):
             "committed delete",
         )
         expected = db.execute(REFERENCE).fetchall()
-        recover()
+        observe(port, tmp, old, expected, recover)
         for key in ("LH_MART_OP_FACT", "LH_MART_OP_BY_CATEGORY"):
             op = env[key]
             proofs = c.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
@@ -108,3 +108,33 @@ def exercise(port, tmp, env, changes, db, old, verify):
         verify_pair(c, names(1))
         check(c.execute(GROUPS).fetchall(), expected, "rebuilt summary")
         print("PASS rebuilt and published marts", flush=True)
+
+
+def observe(port, tmp, old, new, recover):
+    from quickstart_publish import stop_readers
+
+    (tmp / "expected.json").write_text(
+        json.dumps([[[k, n, total] for k, n, _, total in rows] for rows in (old, new)])
+    )
+    child = subprocess.Popen(
+        [
+            os.environ["LH_BI_PYTHON"],
+            "-B",
+            "scripts/quickstart_bi.py",
+            str(port),
+            str(tmp),
+            "Recovery",
+        ],
+        env=dict(os.environ, PYTHONPATH="clients/python:clients/bi/tests:clients/bi"),
+        start_new_session=True,
+    )
+    try:
+        wait(tmp / "ready", child)
+        start = time.monotonic()
+        recover()
+        print("RESUME_SECONDS", round(time.monotonic() - start, 3), flush=True)
+        if child.wait(timeout=180):
+            raise RuntimeError("Reader failed")
+    except BaseException:
+        stop_readers(child)
+        raise

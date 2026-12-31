@@ -6,25 +6,14 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from mart_reader import names, pin
 from quickstart_dbt import (
     ROOT,
-    batch_state,
     invoke,
     mark_done,
     mart_session,
     next_batch,
 )
-
-
-def names(generation):
-    if type(generation) is not int or generation < 0:
-        raise ValueError("Invalid generation")
-    return f"PUB_FACT_{generation}", f"PUB_SUMMARY_{generation}"
-
-
-def pin(c):
-    # Read exactly once per dashboard refresh. Never resolve the two tables separately.
-    return names(batch_state(c)[0])
 
 
 def verify_pair(c, pair):

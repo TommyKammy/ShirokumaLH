@@ -1,6 +1,7 @@
 """Local publication invariants, including incomplete clone pairs."""
 
 import unittest
+
 import duckdb
 from mart_resume import names, pin, verify_pair
 from quickstart_dbt import mark_done
@@ -42,3 +43,20 @@ class GenerationTests(unittest.TestCase):
                     verify_pair(self.db, names(1))
                 self.assertEqual(pin(self.db), names(0))
                 self.db.execute("rollback")
+
+    def test_incomplete_pair_is_invisible(self):
+        self.db.execute("drop table pub_summary_1")
+        with self.assertRaises(duckdb.CatalogException):
+            verify_pair(self.db, names(1))
+        self.assertEqual(pin(self.db), names(0))
+
+    def test_invalid_generation(self):
+        for value in [None, True, -1, "0"]:
+            with self.assertRaises(ValueError):
+                names(value)
+        for values in ["(1),(1)", "(2)", "(null)", "(0)"]:
+            self.db.execute("begin")
+            self.db.execute(f"insert into mart_done values {values}")
+            with self.assertRaises(RuntimeError):
+                pin(self.db)
+            self.db.execute("rollback")

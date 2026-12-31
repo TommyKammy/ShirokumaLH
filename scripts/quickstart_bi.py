@@ -19,7 +19,7 @@ from stage3f_scale import ResidentMemory
 from stage3i_publication import local_api
 
 
-def save(api, origin, title):
+def save(api, origin, title, pair=("SALES", "BY_CATEGORY")):
     dbid = int(
         api.create_database(title, bi.build_live_uri(origin, ("GD", "S", "SALES")))[
             "id"
@@ -48,8 +48,8 @@ def save(api, origin, title):
     }
     charts = []
     for table, metric, label in [
-        ("SALES", "CENTS", "原表"),
-        ("BY_CATEGORY", "TOTAL", "事前集計"),
+        (pair[0], "CENTS", "原表"),
+        (pair[1], "TOTAL", "事前集計"),
     ]:
         dataset = api.create_dataset(dbid, "GD", "S", table)
         ds = int(dataset["id"])
@@ -65,7 +65,7 @@ def save(api, origin, title):
             key: {"d3NumberFormat": ",.0f"} for key in ("count", "cents")
         }
         q = ctx["queries"][0]
-        if table == "BY_CATEGORY":
+        if table == pair[1]:
             params["metrics"][0] = dict(
                 params["metrics"][1],
                 column={"column_name": "N", "type": types["N"]},
@@ -212,6 +212,11 @@ def run(port, tmp, title):
                 )
                 api.login()
                 other.login()
+                if os.getenv("LH_MART_RECOVERY"):
+                    from mart_observe import observe
+
+                    observe(api, other, c, origin, tmp, save, fetch)
+                    return
                 did, charts = save(api, origin, title)
                 with ResidentMemory().monitor() as memory:
                     memory.enter("refresh", server.process)
