@@ -250,8 +250,8 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span ]]; then
-  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span ]]; then
+if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
+  if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
     export LH_DELTA_COST=1 LH_METER=1
     unset SHIROKUMA_DECODED_CACHE_MIB
   fi
@@ -274,7 +274,7 @@ if [[ "${1:-}" == --4-history ]]; then export LH_DELTA_COST=1; fi
 start engine "$engine" run_engine
 engine_pid=${pids[${#pids[@]}-1]}
 secret=$(openssl rand -hex 32)
-if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --5-dynamic || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
+if [[ "${1:-}" == --3l-native || "${1:-}" == --3l-live || "${1:-}" == --5-dynamic || "${1:-}" == --5-history || "${1:-}" == --3m-chain || "${1:-}" == --3m-distributed ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TASK_TIMING=1
   export SHIROKUMA_TASK_COMMAND="$PWD/target/$profile/shirokuma-server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000
@@ -458,6 +458,12 @@ if [[ "${1:-}" == --3m-span ]]; then
 fi
 if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
+  default_size=4097
+  if [[ "$1" == --5-volume ]]; then default_size=10000000; fi
+  PYTHONPATH=clients/python python3 -B scripts/stage5_history.py "$edge" "$engine_pid" "$work" "$1" "${2:-$default_size}"
   exit 0
 fi
 if [[ "${1:-}" == --4-history ]]; then
