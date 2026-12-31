@@ -205,17 +205,18 @@ impl DatePart {
     fn from_name(name: &str) -> Option<Self> {
         let lower = name.to_ascii_lowercase();
         Some(match lower.as_str() {
-            "year" | "y" | "yy" | "yyyy" => DatePart::Year,
-            "quarter" | "q" | "qtr" | "qq" => DatePart::Quarter,
-            "month" | "mon" | "mm" | "m" => DatePart::Month,
-            "week" | "w" | "wk" | "ww" => DatePart::Week,
-            "day" | "d" | "dd" | "dayofmonth" => DatePart::Day,
-            "hour" | "h" | "hh" | "hr" => DatePart::Hour,
-            "minute" | "mi" | "min" => DatePart::Minute,
-            "second" | "s" | "sec" | "ss" => DatePart::Second,
-            "millisecond" | "ms" => DatePart::Millisecond,
-            "microsecond" | "us" => DatePart::Microsecond,
-            "nanosecond" | "ns" => DatePart::Nanosecond,
+            "year" | "years" | "yrs" | "yr" | "y" | "yy" | "yyy" | "yyyy" => DatePart::Year,
+            "quarter" | "quarters" | "qtrs" | "q" | "qtr" | "qq" => DatePart::Quarter,
+            "month" | "months" | "mons" | "mon" | "mm" => DatePart::Month,
+            "week" | "weekofyear" | "woy" | "wy" | "w" | "wk" | "ww" => DatePart::Week,
+            "day" | "days" | "d" | "dd" | "dayofmonth" => DatePart::Day,
+            "hour" | "hours" | "hrs" | "h" | "hh" | "hr" => DatePart::Hour,
+            "minute" | "minutes" | "mins" | "m" | "mi" | "min" => DatePart::Minute,
+            "second" | "seconds" | "secs" | "s" | "sec" | "ss" => DatePart::Second,
+            "millisecond" | "msec" | "milliseconds" | "ms" => DatePart::Millisecond,
+            "microsecond" | "usec" | "microseconds" | "us" => DatePart::Microsecond,
+            "nanosecond" | "nsec" | "nanoseconds" | "nanosec" | "nsecond" | "nanosecs"
+            | "nseconds" | "ns" => DatePart::Nanosecond,
             _ => return None,
         })
     }
@@ -3140,6 +3141,22 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidParameterValue, "{err}");
         let err = run("SELECT RLIKE('abc','(')").await.unwrap_err();
         assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    }
+
+    #[test]
+    fn snowflake_minute_and_month_are_distinct() {
+        assert_eq!(
+            super::DatePart::from_name("M"),
+            Some(super::DatePart::Minute)
+        );
+        assert_eq!(
+            super::DatePart::from_name("MM"),
+            Some(super::DatePart::Month)
+        );
+        assert_eq!(
+            super::DatePart::from_name("usec"),
+            Some(super::DatePart::Microsecond)
+        );
     }
 
     #[tokio::test]
