@@ -412,6 +412,11 @@ if [[ "${1:-}" == --3m-profile ]]; then
   PYTHONPATH=clients/python:clients/dbt DBT_SEND_ANONYMOUS_USAGE_STATS=false python3 -B scripts/stage3m_profile.py "$edge" "$engine_pid" "$work"
   exit 0
 fi
+if [[ "${1:-}" == --4-generated ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage4_generated.py "$edge" "$work"
+  exit 0
+fi
 if [[ "${1:-}" == --4-sql ]]; then
   [[ -n "$project" ]] || exit 2
   source deploy/native/env.sh

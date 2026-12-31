@@ -1,4 +1,5 @@
 """Gap 23 and cache-disabled local SQL regression run."""
+# ruff: noqa: DTZ001 -- Snowflake TIMESTAMP_NTZ has no offset.
 
 import sys
 from datetime import date, datetime
@@ -161,7 +162,7 @@ def main(port, mode):
                         )
                     ):
                         raise ValueError(repr(rows))
-                except Exception as e:
+                except (lh.Error, ValueError) as e:
                     print("MISS", num, name, str(e)[:160], flush=True)
                     errors += 1
             print("GAP", num, len(suite), errors, flush=True)
