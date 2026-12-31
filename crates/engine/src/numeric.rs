@@ -297,7 +297,8 @@ impl ScalarUDFImpl for Fixed {
             FixedOp::Binary(Operator::Minus, ..) => "lh_number_sub",
             FixedOp::Binary(Operator::Multiply, ..) => "lh_number_mul",
             FixedOp::Binary(..) => "lh_number_div",
-            FixedOp::Round(..) => "lh_number_round",
+            FixedOp::Round(_, true) => "lh_number_round_even",
+            FixedOp::Round(_, false) => "lh_number_round",
         }
     }
     fn signature(&self) -> &Signature {
@@ -1339,13 +1340,23 @@ fn rewrite_with_formats(
             }
         }
         if let Expr::ScalarFunction(f) = &e
-            && matches!(f.func.name(),"round"|"__lh_round_even"|"__lh_round_away")
+            && matches!(f.func.name(), "round" | "__lh_round_even" | "__lh_round_away")
             && (1..=2).contains(&f.args.len())
             && let DataType::Decimal128(_, scale @ 0..=38) = f.args[0].get_type(schema)?
         {
             use datafusion::scalar::ScalarValue;
-            if matches!(f.args.get(1),Some(Expr::Literal(v,_)) if v.is_null()){
-                return Ok(Transformed::yes(Expr::Literal(ScalarValue::Decimal128(None,38,0),None)));
+            let even = f.func.name() == "__lh_round_even";
+            let null_scale = match f.args.get(1) {
+                Some(Expr::Literal(v,_)) => v.is_null(),
+                Some(Expr::Cast(c)) => matches!(c.expr.as_ref(), Expr::Literal(v,_) if v.is_null()),
+                _ => false,
+            };
+            if null_scale {
+                // Keep the operand in the plan: a failing cast or division must still fail.
+                let null = Expr::Literal(ScalarValue::Decimal128(None, 38, 0), None);
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::Round(0, even), scale, vec![f.args[0].clone(), null],
+                )));
             }
             let places = match f.args.get(1) {
                 None => Some(0),
@@ -1363,11 +1374,18 @@ fn rewrite_with_formats(
                     ));
                 }
                 return Ok(Transformed::yes(Fixed::expr(
-                    FixedOp::Round(n,f.func.name()=="__lh_round_even"),
+                    FixedOp::Round(n, even),
                     scale,
                     vec![f.args[0].clone()],
                 )));
             }
+        }
+        if let Expr::ScalarFunction(f) = &e
+            && matches!(f.func.name(), "__lh_round_even" | "__lh_round_away")
+        {
+            return Err(DataFusionError::NotImplemented(
+                "ROUND mode requires Decimal128 NUMBER and a constant scale".into(),
+            ));
         }
         if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
             && matches!(

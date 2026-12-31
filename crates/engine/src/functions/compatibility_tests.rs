@@ -947,3 +947,44 @@ async fn customer_matching_and_padded_names() {
     check("SELECT SOUNDEX(name), SOUNDEX_P123(name), RTRIMMED_LENGTH(name) FROM (VALUES (1,'Pfister '),(2,'Ashcraft'),(3,'A'),(4,NULL)) t(id,name) ORDER BY id",
         &[Some("P236"),Some("P123"),Some("7"), Some("A261"),Some("A261"),Some("8"),Some("A000"),Some("A000"),Some("1"),None,None,None]).await;
 }
+
+#[tokio::test]
+async fn fixed_round_modes_and_null_conversions() {
+    check(
+        "SELECT ROUND(n,0,'HALF_TO_EVEN') AS a,ROUND(n,0,'HALF_AWAY_FROM_ZERO') AS b
+         FROM (SELECT CAST('-2.5' AS NUMBER(38,1)) AS n) t",
+        &[Some("-2"), Some("-3")],
+    )
+    .await;
+    check(
+        "SELECT ROUND(1.25::NUMBER(4,2),NULL) AS a,
+         CONVERT_TIMEZONE('UTC','America/New_York',NULL::TIMESTAMP_NTZ) AS b,
+         TRY_CAST('invalid' AS TIMESTAMP_NTZ) AS c",
+        &[None, None, None],
+    )
+    .await;
+    for (expr, code) in [
+        (
+            "ROUND(1.25::NUMBER(4,2),39)",
+            ErrorCode::NumericValueOutOfRange,
+        ),
+        (
+            "ROUND(1.25::NUMBER(4,2),1,'bad')",
+            ErrorCode::InvalidValueForType,
+        ),
+        (
+            "COALESCE(NULL,'1e2147483648',1)",
+            ErrorCode::NumericValueOutOfRange,
+        ),
+        (
+            "CAST('invalid' AS TIMESTAMP_NTZ)",
+            ErrorCode::InvalidValueForType,
+        ),
+    ] {
+        assert_eq!(
+            query(&format!("SELECT {expr}")).await.unwrap_err().code,
+            code,
+            "{expr}"
+        );
+    }
+}

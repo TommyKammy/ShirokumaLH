@@ -19,7 +19,7 @@ impl ScalarUDFImpl for Discrete {
         if matches!(self.name, "__lh_round_even" | "__lh_round_away") {
             return match types.first() {
                 Some(t @ DataType::Decimal128(..)) => Ok(t.clone()),
-                _ => Err(DataFusionError::Plan(
+                _ => Err(DataFusionError::NotImplemented(
                     "ROUND mode requires a fixed-point NUMBER".into(),
                 )),
             };
