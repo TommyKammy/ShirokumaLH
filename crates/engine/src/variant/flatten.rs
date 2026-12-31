@@ -1311,6 +1311,7 @@ mod option_tests {
 
     #[test]
     fn quoted_and_indexed_paths() {
+        assert_eq!(segments(r#""a b"."x""y""#).unwrap(), r#"["a b","x\"y"]"#);
         assert_eq!(
             segments(r#"a[0]."b.c"['d''e']["雪"]"#).unwrap(),
             r#"["a",0,"b.c","d'e","雪"]"#

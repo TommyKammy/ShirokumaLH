@@ -979,6 +979,12 @@ async fn unselected_oversized_text_does_not_fail_coalesce() {
             .downcast_ref::<Decimal128Array>()
             .unwrap();
         assert_eq!(a.value(0), 10i128.pow(a.scale() as u32));
+        let b = run(&format!(
+            "SELECT COALESCE(N,'{text}') FROM T WHERE N IS NOT NULL"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(b.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
         let b = run(&format!("SELECT COALESCE(N,'{text}') FROM T WHERE FALSE"))
             .await
             .unwrap();
