@@ -606,6 +606,9 @@ impl<'a> ExprTypes<'a> {
             Expr::Nested(inner) => self.typed(inner),
             Expr::BinaryOp { left, op, right } => {
                 use sqlparser::ast::BinaryOperator::*;
+                if !matches!(op, Multiply | Divide | Plus | Minus) {
+                    return Ok((UNKNOWN.into(), true));
+                }
                 let (Some((p, a)), Some((q, b))) = (
                     fixed_shape(&self.typed(left)?.0),
                     fixed_shape(&self.typed(right)?.0),
@@ -748,6 +751,11 @@ impl<'a> ExprTypes<'a> {
                     "ROUND" if (1..=3).contains(&args.len()) => {
                         let places = match args.get(1) {
                             None => Some(0),
+                            Some(Expr::Cast { expr, .. })
+                                if expr.to_string().eq_ignore_ascii_case("NULL") =>
+                            {
+                                Some(0)
+                            }
                             Some(e) if e.to_string().eq_ignore_ascii_case("NULL") => Some(0),
                             Some(e) => e.to_string().parse::<i64>().ok(),
                         };

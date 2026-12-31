@@ -21,6 +21,23 @@ TS = pa.timestamp("us")
 ERR = "INVALID_VALUE_FOR_TYPE"
 RANGE = "NUMERIC_VALUE_OUT_OF_RANGE"
 GAP = [
+    ("ROUND(2.51::DOUBLE,0,'HALF_TO_EVEN')", "FEATURE_NOT_SUPPORTED", None),
+    ("ROUND(2.51::NUMBER(4,2),0,UPPER('half_to_even'))", ERR, None),
+    ("ROUND(2.51::NUMBER(4,2),0,'HALF_TO_EVEN')", D(3), DEC(38, 0)),
+    ("ROUND(-2.60::NUMBER(4,2),0,'HALF_TO_EVEN')", D(-3), DEC(38, 0)),
+    ("ROUND(0.50::NUMBER(4,2),0,'HALF_TO_EVEN')", D(0), DEC(38, 0)),
+    ("ROUND(2.49::NUMBER(4,2),0,'HALF_TO_EVEN')", D(2), DEC(38, 0)),
+    ("ROUND(2.49::NUMBER(4,2),38,'HALF_TO_EVEN')", D("2.49"), DEC(38, 2)),
+    ("ROUND(2.49::NUMBER(4,2),-38,'HALF_TO_EVEN')", D(0), DEC(38, 0)),
+    ("ROUND(2.49::NUMBER(4,2),-39,'HALF_TO_EVEN')", RANGE, None),
+    ("ROUND(2.49::NUMBER(4,2),39,'HALF_TO_EVEN')", RANGE, None),
+    ("ROUND(2.49::NUMBER(4,2),NULL,'HALF_TO_EVEN')", None, DEC(38, 0)),
+    ("ROUND(2.49::NUMBER(4,2),NULL::INT,'HALF_TO_EVEN')", None, DEC(38, 0)),
+    ("ROUND(2.49::NUMBER(4,2),0,NULL)", ERR, None),
+    ("ROUND(1::NUMBER(5,2)/0,NULL)", RANGE, None),
+    ("ROUND(CAST('x' AS NUMBER(5,2)),NULL)", ERR, None),
+    ("TO_TIMESTAMP_NTZ(NULL)", None, TS),
+    ("CONVERT_TIMEZONE('UTC','America/New_York',NULL)", None, TS),
     (
         "ROUND(2.5::NUMBER(3,1),0,'HALF_TO_EVEN')-ROUND(2.5::NUMBER(3,1),0,'HALF_AWAY_FROM_ZERO')",
         D(-1),
@@ -187,6 +204,43 @@ def check(rows, types, sql):
     print("PASS", sql[:35], flush=True)
 
 
+def boundaries(c):
+    c.execute("CREATE TABLE samples (id BIGINT, n NUMBER(8,2))")
+    c.execute("INSERT INTO samples VALUES (0,2.50),(1,-3.50),(2,2.51),(3,NULL)")
+    c.execute(
+        "SELECT ROUND(n,0,'HALF_TO_EVEN') AS e, ROUND(n,0,'HALF_AWAY_FROM_ZERO') AS a FROM samples ORDER BY id"
+    )
+    if c.fetchall() != [(D(2), D(3)), (D(-4), D(-4)), (D(3), D(3)), (None, None)]:
+        raise AssertionError("rounding mode collision")
+    for suffix in ("", " WHERE FALSE", " LIMIT 0"):
+        try:
+            c.execute("SELECT ROUND(n,id,'HALF_TO_EVEN') AS e FROM samples" + suffix)
+        except lh.Error as exc:
+            if exc.code != "FEATURE_NOT_SUPPORTED":
+                raise
+        else:
+            raise AssertionError("dynamic mode scale accepted" + suffix)
+    c.execute("""CREATE VIEW shapes AS SELECT n+n AS a,n-n AS b,n/n AS c,
+    ROUND(n) AS d, ROUND(n,-1,'HALF_TO_EVEN') AS e,ROUND(n,NULL::INT) AS f,
+    TIMESTAMPADD(minute,1,DATE '2024-01-01') AS t FROM samples""")
+    expected = (
+        ["NUMBER(9,2)", "NUMBER(9,2)", "NUMBER(16,8)"]
+        + ["NUMBER(38,0)"] * 3
+        + ["TIMESTAMP_NTZ"]
+    )
+    for sql in (
+        "DESC VIEW shapes",
+        "CREATE TABLE copies AS SELECT * FROM shapes",
+        "DESC TABLE copies",
+    ):
+        c.execute(sql)
+        if sql.startswith("DESC"):
+            actual = [row[1].replace(" ", "") for row in c.fetchall()]
+            if actual != expected:
+                raise AssertionError((sql, actual))
+    print("PASS round columns, empty results and arithmetic metadata", flush=True)
+
+
 def run(port):
     token = admin_token(port)
     with lh.connect(f"http://localhost:{port}", token=token) as conn:
@@ -201,6 +255,7 @@ def run(port):
         ]:
             c.execute(sql)
         misses = gap(c)
+        boundaries(c)
         dbt(port)
         for kind in ("table", "view"):
             c.execute(f"DESC {kind} typed_{kind}")
