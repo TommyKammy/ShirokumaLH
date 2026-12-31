@@ -9,10 +9,10 @@ from stage3f_restart import admin_token
 from stage3l_native import wait
 
 DDL = "CREATE DYNAMIC TABLE GD.S.{} TARGET_LAG='1 MINUTE' WAREHOUSE=WH AS "
-PARENT = """SELECT category, COUNT(*) AS "Row Count", SUM("Unit Price") AS "Total",
-MIN("Unit Price") AS floor_price, MAX("Unit Price") AS peak FROM GD.S.{} GROUP BY category"""
-JOIN = """SELECT a.category, COUNT(*) AS pairs, SUM(a."Total"-b."Total") AS "Net Value",
-MAX(a.peak+b.peak) AS highest, MIN(a.floor_price-b.floor_price) AS lowest
+PARENT = """SELECT "CATEGORY", COUNT(*) AS "Row Count", SUM("Unit Price") AS "Total",
+MIN("Unit Price") AS "floor""price", MAX("Unit Price") AS peak FROM GD.S.{} GROUP BY category"""
+JOIN = """SELECT a."CATEGORY", COUNT(*) AS pairs, SUM(a."Total"-b."Total") AS "Net Value",
+MAX(a.peak+b.peak) AS highest, MIN(a."floor""price"-b."floor""price") AS lowest
 FROM GD.S.GROSS a JOIN GD.S.CREDITS b ON a.category=b.category GROUP BY a.category"""
 READ = "SELECT * FROM mart ORDER BY category"
 MODELS = [("GROSS", "ORDERS"), ("CREDITS", "REFUNDS")]

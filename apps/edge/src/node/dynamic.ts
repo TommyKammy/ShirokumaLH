@@ -85,7 +85,7 @@ export function dynamicPlan(sql: string): Plan | undefined {
   need("TARGET_LAG");
   need("=");
   const lag =
-    /^'([1-9][0-9]{0,3})\s+(MINUTES?|SECONDS?)'$/.exec(take()) ?? unsupported();
+    /^'([1-9][0-9]{0,4})\s+(MINUTES?|SECONDS?)'$/.exec(take()) ?? unsupported();
   const minutes = Number(lag[1]) / (lag[2]!.startsWith("SECOND") ? 60 : 1);
   if (!Number.isInteger(minutes) || minutes > 1440)
     throw edgeError(
@@ -143,7 +143,7 @@ export function dynamicPlan(sql: string): Plan | undefined {
   const names = [key, ...columns].map(columnName);
   if (
     new Set(names).size !== names.length ||
-    names.includes("LH_PARENT_PENDING")
+    names.some((n) => n.toUpperCase() === "LH_PARENT_PENDING")
   )
     throw edgeError(
       "INVALID_PARAMETER_VALUE",
@@ -161,15 +161,15 @@ export function dynamicPlan(sql: string): Plan | undefined {
     need("ON");
     need("A");
     need(".");
-    need(key);
+    if (columnName(col()) !== columnName(key)) unsupported();
     need("=");
     need("B");
     need(".");
-    need(key);
+    if (columnName(col()) !== columnName(key)) unsupported();
   }
   need("GROUP");
   need("BY");
-  if (keyRef() !== key) unsupported();
+  if (columnName(keyRef()) !== columnName(key)) unsupported();
   end();
   const streams = (pair ? ["_LH_LEFT", "_LH_RIGHT"] : ["_LH_CHANGES"]).map(
     (s) => target + s,
@@ -182,16 +182,17 @@ export function dynamicPlan(sql: string): Plan | undefined {
       "INVALID_PARAMETER_VALUE",
       "Expected distinct sources, streams and target.",
     );
-  const keys = sources.map((s) => s + "." + key);
-  const edges: Record<string, string[]> = {
-    [columnName(key)]: keys,
-    [columnName(count)]: [...sources.map((s) => s + ".*"), ...keys],
-  };
+  const ref = (t: string, c: string) =>
+    t + "." + (id.test(columnName(c)) ? columnName(c) : c);
+  const keys = sources.map((s) => ref(s, key));
+  const edges: Record<string, string[]> = Object.create(null);
+  edges[columnName(key)] = keys;
+  edges[columnName(count)] = [...sources.map((s) => s + ".*"), ...keys];
   const fields = metrics.map(({ fn, alias, x, op, y }) => {
     edges[columnName(alias)] = [
       ...new Set([
-        source + "." + x,
-        ...(pair ? [sources[1] + "." + y] : []),
+        ref(source, x),
+        ...(pair ? [ref(sources[1]!, y)] : []),
         ...keys,
       ]),
     ];
@@ -359,7 +360,17 @@ export async function executeDynamic(
     }
   }
   const created: string[] = [];
+  let registeredId: string | undefined;
   const rollback = async () => {
+    if (registeredId) {
+      db.prepare("DELETE FROM dynamic_tasks WHERE name=? AND task_id=?").run(
+        target,
+        registeredId,
+      );
+      db.prepare("DELETE FROM dynamic_inputs WHERE task_id=?").run(
+        registeredId,
+      );
+    }
     for (const sql of created.reverse()) {
       try {
         await child(sql);
@@ -382,12 +393,10 @@ export async function executeDynamic(
     const row = (await tasks()).rows.find((r) => name(r) === target);
     if (typeof row?.[12] !== "string")
       throw edgeError("OBJECT_NOT_FOUND", "Missing refresh task.");
-    db.prepare("INSERT OR REPLACE INTO dynamic_inputs VALUES(?,?,?,?)").run(
-      row[12],
-      sources.join(","),
-      lineage,
-      minutes,
-    );
+    registeredId = row[12];
+    db.prepare(
+      "INSERT OR REPLACE INTO dynamic_inputs(task_id,source,lineage,minutes) VALUES(?,?,?,?)",
+    ).run(row[12], sources.join(","), lineage, minutes);
     db.prepare("INSERT OR REPLACE INTO dynamic_tasks VALUES(?,?)").run(
       target,
       row[12],

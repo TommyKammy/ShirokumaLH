@@ -438,7 +438,10 @@ if [[ "${1:-}" == --3m-distributed ]]; then
 fi
 if [[ "${1:-}" == --3m-chain || "${1:-}" == --5-dynamic ]]; then
   chain=scripts/stage3m_chain.py
-  if [[ "$1" == --5-dynamic ]]; then chain=scripts/stage5_dynamic.py; fi
+  if [[ "$1" == --5-dynamic ]]; then
+    [[ $# == 1 ]] || exit 2
+    chain=scripts/stage5_dynamic.py
+  fi
   PYTHONPATH=clients/python python3 -B "$chain" "$edge" "start${2:+-$2}"
   kill -KILL "${pids[1]}" "${pids[0]}"
   wait "${pids[1]}" 2>/dev/null || true

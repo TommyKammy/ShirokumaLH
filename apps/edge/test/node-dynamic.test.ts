@@ -174,3 +174,41 @@ it("keeps the pending guard independent of aliases", () => {
     "D.S.Y.K",
   ]);
 });
+
+it("keeps special alias names, canonicalizes key references and accepts a day in seconds", () => {
+  const p = dynamicPlan(
+    ddl
+      .replace("60 SECONDS", "86400 SECONDS")
+      .replace("SELECT K", 'SELECT "K"')
+      .replace("V) AS NET", 'K) AS "__proto__"'),
+  )!;
+  expect(p.model!.minutes).toBe(1440);
+  expect(JSON.parse(p.model!.lineage)["__proto__"]).toEqual(["D.S.SRC.K"]);
+  expect(() =>
+    dynamicPlan(ddl.replace("60 SECONDS", "86460 SECONDS")),
+  ).toThrow();
+  expect(() => dynamicPlan(pair.replace("b.k", 'b."K"'))).not.toThrow();
+});
+
+it("unregisters failed RESUME on HTTP errors and exceptions", async () => {
+  for (const throws of [false, true]) {
+    const db = new DatabaseSync(":memory:");
+    const child = async () =>
+      Response.json({
+        rows: [["LH_DT_DT", "D", "S", ...Array(9).fill(null), "id1"]],
+      });
+    const run = async () => {
+      if (throws) throw new Error("resume failed");
+      return new Response(null, { status: 409 });
+    };
+    try {
+      const attempt = executeDynamic(db, dynamicPlan(ddl)!, run, child);
+      if (throws) await expect(attempt).rejects.toThrow("resume failed");
+      else expect((await attempt).status).toBe(409);
+      expect(db.prepare("SELECT * FROM dynamic_tasks").all()).toEqual([]);
+      expect(db.prepare("SELECT * FROM dynamic_inputs").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  }
+});

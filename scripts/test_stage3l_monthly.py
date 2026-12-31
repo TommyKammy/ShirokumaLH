@@ -57,6 +57,10 @@ class MonthlyTests(unittest.TestCase):
                 monthly.RefreshDecision(mode, reason, 1001, images, effective, 11),
             )
 
+    def test_negative_hint_is_rejected(self):
+        with self.assertRaises(ValueError):
+            monthly.explain_refresh(1001, -1, pending=True)
+
     def test_boundary(self):
         for images, expected in [
             (0, "reuse"),
