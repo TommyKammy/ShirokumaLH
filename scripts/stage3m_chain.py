@@ -15,6 +15,21 @@ PARENT = """CREATE DYNAMIC TABLE GD.S.{target} TARGET_LAG='1 MINUTE' WAREHOUSE=W
 SELECT category,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.{source} GROUP BY category"""
 
 
+QUERY = "SELECT category,net FROM mart_sales ORDER BY category"
+INITIAL = [("A", 99), ("B", 88)]
+
+
+def wait_publication(c, before, after):
+    end = time.monotonic() + 30
+    while True:
+        rows = c.execute(QUERY).fetchall()
+        if rows == after:
+            return
+        assert rows == before, ("partial publication", rows)
+        assert time.monotonic() < end, rows
+        time.sleep(0.1)
+
+
 def run(port, phase):
     peak = phase.endswith("-peak")
     phase = phase.removesuffix("-peak")
@@ -32,7 +47,9 @@ def run(port, phase):
                 "INSERT INTO orders VALUES('A',100),('B',90)",
                 "INSERT INTO refunds VALUES('A',1),('B',2)",
                 PARENT.format(target="GROSS", source="ORDERS"),
-                PARENT.format(target="RETURNS_DT", source="REFUNDS").replace("SUM(", "MAX(" if peak else "SUM("),
+                PARENT.format(target="RETURNS_DT", source="REFUNDS").replace(
+                    "SUM(", "MAX(" if peak else "SUM("
+                ),
                 JOIN,
             ):
                 c.execute(sql)
@@ -48,16 +65,14 @@ def run(port, phase):
             try:
                 c.execute(JOIN.replace("MART_SALES", "BLOCKED"))
             except lh.Error as exc:
-                assert exc.code == "COMMIT_CONFLICT",exc
+                assert exc.code == "COMMIT_CONFLICT", exc
             else:
                 raise AssertionError("materialized a stale parent pair")
             history = "SELECT NAME,STATE FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())"
             start = time.monotonic()
             while True:
                 wait_rows = c.execute(history).fetchall()
-                assert c.execute(
-                    "SELECT net FROM mart_sales WHERE category='A'"
-                ).fetchone() == (99,), wait_rows
+                assert c.execute(QUERY).fetchall() == INITIAL, wait_rows
                 if (
                     time.monotonic() - start > 3
                     and ("LH_DT_MART_SALES", "SKIPPED") in wait_rows
@@ -81,11 +96,12 @@ def run(port, phase):
             "GD.S.GROSS.CATEGORY",
             "GD.S.RETURNS_DT.CATEGORY",
         }
+        assert c.execute(QUERY).fetchall() == INITIAL
         c.execute("ALTER TASK GD.S.LH_DT_MART_SALES RESUME")
-        query = "SELECT category,net FROM mart_sales ORDER BY category"
-        wait(c, query, [("A", 119)])
+        updated = [("A", 119)]
+        wait_publication(c, INITIAL, updated)
         c.execute("INSERT INTO refunds VALUES('A',3),('B',5)")
-        wait(c, query, [("A", 117 if peak else 116), ("B", 85)])
+        wait_publication(c, updated, [("A", 117 if peak else 116), ("B", 85)])
         for side in ("left", "right"):
             wait(c, "SELECT COUNT(*) FROM mart_sales_lh_" + side, [(0,)])
         print("MATCH chain", flush=True)
