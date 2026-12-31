@@ -395,14 +395,14 @@ if [[ "${1:-}" == --3m-distributed ]]; then
   exit 0
 fi
 if [[ "${1:-}" == --3m-chain ]]; then
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" start
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "start${2:+-$2}"
   kill -KILL "${pids[1]}" "${pids[0]}"
   wait "${pids[1]}" 2>/dev/null || true
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" resume
+  PYTHONPATH=clients/python python3 -B scripts/stage3m_chain.py "$edge" "resume${2:+-$2}"
   exit 0
 fi
 if [[ "${1:-}" == --3m-span ]]; then

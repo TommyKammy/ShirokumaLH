@@ -16,6 +16,8 @@ SELECT category,COUNT(*) AS lines,SUM(cents) AS net FROM GD.S.{source} GROUP BY 
 
 
 def run(port, phase):
+    peak = phase.endswith("-peak")
+    phase = phase.removesuffix("-peak")
     with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
         c = conn.cursor()
         if phase == "start":
@@ -30,7 +32,7 @@ def run(port, phase):
                 "INSERT INTO orders VALUES('A',100),('B',90)",
                 "INSERT INTO refunds VALUES('A',1),('B',2)",
                 PARENT.format(target="GROSS", source="ORDERS"),
-                PARENT.format(target="RETURNS_DT", source="REFUNDS"),
+                PARENT.format(target="RETURNS_DT", source="REFUNDS").replace("SUM(", "MAX(" if peak else "SUM("),
                 JOIN,
             ):
                 c.execute(sql)
@@ -83,7 +85,7 @@ def run(port, phase):
         query = "SELECT category,net FROM mart_sales ORDER BY category"
         wait(c, query, [("A", 119)])
         c.execute("INSERT INTO refunds VALUES('A',3),('B',5)")
-        wait(c, query, [("A", 116), ("B", 85)])
+        wait(c, query, [("A", 117 if peak else 116), ("B", 85)])
         for side in ("left", "right"):
             wait(c, "SELECT COUNT(*) FROM mart_sales_lh_" + side, [(0,)])
         print("MATCH chain", flush=True)

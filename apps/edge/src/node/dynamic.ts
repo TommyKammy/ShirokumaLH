@@ -5,7 +5,7 @@ import { edgeError } from "../core/wasm";
 
 const id = "[A-Z_][A-Z0-9_]{0,62}";
 const table = `${id}\\.${id}\\.${id}`;
-const create = new RegExp(`^CREATE DYNAMIC TABLE (${table}) TARGET_LAG *= *'([1-9][0-9]{0,3}) (MINUTES?|SECONDS?)' WAREHOUSE *= *(${id}) AS SELECT (${id}) *, *COUNT\\(\\*\\) AS LINES *, *SUM\\((${id})\\) AS NET FROM (${table}) GROUP BY \\5$`);
+const create = new RegExp(`^CREATE DYNAMIC TABLE (${table}) TARGET_LAG *= *'([1-9][0-9]{0,3}) (MINUTES?|SECONDS?)' WAREHOUSE *= *(${id}) AS SELECT (${id}) *, *COUNT\\(\\*\\) AS LINES *, *(SUM|MIN|MAX)\\((${id})\\) AS NET FROM (${table}) GROUP BY \\5$`);
 const refresh = new RegExp(`^ALTER DYNAMIC TABLE (${table}) REFRESH$`);
 function task(target: string) {
   const [db, schema, name] = target.split(".");
@@ -45,15 +45,15 @@ export function dynamicPlan(sql: string): string[] | undefined {
   const pair = joined.exec(cmd);
   if (pair) return joinPlan(pair);
   const parts = create.exec(cmd);
-  if (!parts) throw edgeError("FEATURE_NOT_SUPPORTED", "Expected a single grouped COUNT and SUM with fully qualified names.");
-  const [,target,lag,unit,warehouse,key,amount,source] = parts;
+  if (!parts) throw edgeError("FEATURE_NOT_SUPPORTED", "Expected a single grouped COUNT and SUM, MIN or MAX with fully qualified names.");
+  const [,target,lag,unit,warehouse,key,fn,amount,source] = parts;
   const minutes = Number(lag) / (unit!.startsWith("SECOND") ? 60 : 1);
   if (!Number.isInteger(minutes) || minutes > 1440 || target === source || key === "LINES" || key === "NET")
     throw edgeError("INVALID_PARAMETER_VALUE", "Expected a distinct source and target, a valid key and 1-1440 whole minutes.");
   const stream = target + "_LH_CHANGES";
   if (source === stream) throw edgeError("INVALID_PARAMETER_VALUE", "Reserved stream name.");
   const name = task(target!);
-  const aggregate = `SELECT ${key}, COUNT(*) AS lines, SUM(${amount}) AS net FROM ${source} GROUP BY ${key}`;
+  const aggregate = `SELECT ${key}, COUNT(*) AS lines, ${fn}(${amount}) AS net FROM ${source} GROUP BY ${key}`;
   const same = (l: string,r: string) => `(${l}.${key}=${r}.${key} OR (${l}.${key} IS NULL AND ${r}.${key} IS NULL))`;
   return [
     `CREATE STREAM ${stream} ON TABLE ${source}`,
@@ -151,7 +151,7 @@ export async function executeDynamic(db: import("node:sqlite").DatabaseSync, pla
       plan[2] = plan[2]!.replace(/SCHEDULE = '[^']+'/, "AFTER "+task(source));
     }
   }
-  const [,key,amount,rightAmount] = /SELECT (?:A\.)?(\w+)(?: AS \w+)?, COUNT\(\*\) AS lines, SUM\((?:A\.)?(\w+)(?:[+-]B\.(\w+))?\)/.exec(plan.at(-3)!)!;
+  const [,key,amount,rightAmount] = /SELECT (?:A\.)?(\w+)(?: AS \w+)?, COUNT\(\*\) AS lines, (?:SUM|MIN|MAX)\((?:A\.)?(\w+)(?:[+-]B\.(\w+))?\)/.exec(plan.at(-3)!)!;
   const keys = sources.map(s=>s+"."+key);
   const lineage = JSON.stringify({
     [key!]: keys,
