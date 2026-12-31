@@ -7,6 +7,27 @@ from clients.dbt import monthly
 
 
 class MonthlyTests(unittest.TestCase):
+    def test_writer_tracks_growth_shrinkage_and_retry(self):
+        cur, build = Mock(), Mock()
+        cur.execute.return_value.fetchone.return_value = (True,)
+        estimate = monthly.WriterEstimate(rows=1000)
+        estimate.record("INSERT", 10)
+        self.assertEqual(estimate.refresh(cur, build), "incremental")
+        estimate.record("DELETE", 10)
+        build.side_effect = RuntimeError("interrupted")
+        with self.assertRaises(RuntimeError):
+            estimate.refresh(cur, build)
+        self.assertEqual((estimate.rows, estimate.images), (1000, 10))
+        build.side_effect = None
+        self.assertEqual(estimate.refresh(cur, build), "rebuild")
+        estimate.record("UPDATE", 4)
+        self.assertEqual((estimate.rows, estimate.images), (1000, 8))
+        estimate.record("DELETE", 1000)
+        self.assertEqual(estimate.refresh(cur, build), "rebuild")
+        self.assertEqual((estimate.rows, estimate.images), (0, 0))
+        with self.assertRaises(ValueError):
+            estimate.record("DELETE", 1)
+
     def test_boundary(self):
         for images, expected in [
             (0, "reuse"),
