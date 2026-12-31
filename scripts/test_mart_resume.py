@@ -60,3 +60,30 @@ class GenerationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pin(self.db)
             self.db.execute("rollback")
+
+    def test_retry_prepared_pair_repairs_both_grants(self):
+        from mart_resume import freeze
+
+        db = self.db
+        grants = []
+
+        class Catalog:
+            def execute(self, sql):
+                if sql.startswith("SHOW TABLES"):
+                    return db.execute(
+                        "select 0, upper(table_name) from information_schema.tables"
+                    )
+                if sql.startswith("GRANT SELECT"):
+                    grants.append(sql)
+                    return None
+                return db.execute(sql)
+
+        freeze(Catalog(), 1)
+        self.assertEqual(
+            grants,
+            [
+                "GRANT SELECT ON TABLE GD.S.PUB_FACT_1 TO ROLE BI_READ",
+                "GRANT SELECT ON TABLE GD.S.PUB_SUMMARY_1 TO ROLE BI_READ",
+            ],
+        )
+        self.assertEqual(pin(db), names(0))

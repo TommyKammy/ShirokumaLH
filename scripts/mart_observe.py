@@ -13,8 +13,6 @@ def observe(api, other, c, origin, tmp, save, fetch):
         raise ValueError("Need distinguishable generations")
 
     def register(pair):
-        for table in pair:
-            c.execute(f"GRANT SELECT ON TABLE GD.S.{table} TO ROLE BI_READ")
         return save(api, origin, pair[0], pair)[1]
 
     def dashboard(client, ids, expected):
@@ -24,13 +22,13 @@ def observe(api, other, c, origin, tmp, save, fetch):
 
     def python(pair, expected):
         for sql in (
-            f"SELECT category,COUNT(*),SUM(cents) FROM {pair[0]} GROUP BY category ORDER BY category",
-            f"SELECT category,n,total FROM {pair[1]} ORDER BY category",
+            f"SELECT category,COUNT(*),SUM(cents) FROM GD.S.{pair[0]} GROUP BY category ORDER BY category",
+            f"SELECT category,n,total FROM GD.S.{pair[1]} ORDER BY category",
         ):
             if [list(row) for row in c.execute(sql).fetchall()] != expected:
                 raise RuntimeError("Python generation mismatch")
 
-    before = pin(c)
+    before = pin(c, qualified=True)
     if before != names(0):
         raise RuntimeError("Premature publication")
     charts = register(before)
@@ -38,7 +36,7 @@ def observe(api, other, c, origin, tmp, save, fetch):
     rounds = [0, 0]
     with ThreadPoolExecutor(max_workers=3) as pool:
         while rounds[1] < 3:
-            pair = pin(c)
+            pair = pin(c, qualified=True)
             if pair == names(1) and not rounds[1]:
                 # These requests use the generation selected before the cutover.
                 dashboard(api, charts, old)

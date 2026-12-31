@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from uuid import UUID
 
 from mart_reader import names, pin
 from quickstart_dbt import (
@@ -45,6 +46,8 @@ def freeze(c, generation):
             c.execute(f"CREATE TABLE {target} CLONE {source}")
     # A previous attempt may already have created either clone. Never replace it.
     verify_pair(c, pair)
+    for table in pair:
+        c.execute(f"GRANT SELECT ON TABLE GD.S.{table} TO ROLE BI_READ")
 
 
 def operations(c, batch):
@@ -57,7 +60,11 @@ def operations(c, batch):
             f"INSERT INTO mart_ops VALUES ({batch},'{_operation()}','{_operation()}')"
         )
         rows = c.execute(query).fetchall()
-    if len(rows) != 1 or not all(rows[0]) or len(set(rows[0])) != 2:
+    if (
+        len(rows) != 1
+        or len(set(rows[0])) != 2
+        or any(not isinstance(op, str) or str(UUID(op)) != op for op in rows[0])
+    ):
         raise RuntimeError("Ambiguous operation journal")
     return dict(
         zip(("LH_MART_OP_FACT", "LH_MART_OP_BY_CATEGORY"), rows[0], strict=True)
@@ -84,12 +91,18 @@ def resume(port, token):
             DBT_SEND_ANONYMOUS_USAGE_STATS="false",
             PYTHONPATH="",
         )
-        env.update(operations(c, batch))
+        journal = operations(c, batch)
+        env.update(journal)
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             shutil.copytree(ROOT / "samples/quickstart/dbt", tmp / "project")
             invoke(tmp, env, "resume", changes, timeout=600)
             invoke(tmp, env, "resume_tests", changes, True, timeout=600)
+        for op in journal.values():
+            proofs = c.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+            if len(proofs) != 1 or tuple(proofs[0][:3]) != (op, "MERGE", "COMMITTED"):
+                raise RuntimeError(f"Unconfirmed dbt MERGE {proofs}")
+        verify_pair(c, ("fact", "by_category"))
         freeze(c, batch)
         mark_done(c, batch)
         if pin(c) != names(batch):

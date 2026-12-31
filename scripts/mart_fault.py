@@ -65,7 +65,6 @@ def crash(tmp, env, changes):
 def exercise(port, tmp, env, changes, db, old, verify):
     crash(tmp, env, changes)
     token = env["DBT_ENV_SECRET_LH_TOKEN"]
-    env["DBT_ENV_SECRET_LH_TOKEN"] = token
     cmd = [sys.executable, "-B", "scripts/mart_resume.py", "--port", str(port)]
 
     def recover():

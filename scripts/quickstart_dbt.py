@@ -231,7 +231,17 @@ def run_mart(port, token, c, db, tlc, scale=None, verify=None, bi=False):
             c.execute(
                 "CREATE TABLE mart_ops(batch_id BIGINT,detail_op VARCHAR,summary_op VARCHAR)"
             )
+            for sql in (
+                "CREATE ROLE BI_READ",
+                "GRANT ROLE BI_READ TO USER ADMIN",
+                "GRANT USAGE ON WAREHOUSE WH TO ROLE BI_READ",
+                "ALTER USER ADMIN SET DEFAULT_WAREHOUSE = WH",
+                "GRANT USAGE ON DATABASE GD TO ROLE BI_READ",
+                "GRANT USAGE ON SCHEMA GD.S TO ROLE BI_READ",
+            ):
+                c.execute(sql)
             freeze(c, 0)
+            c.execute("GRANT SELECT ON TABLE GD.S.MART_DONE TO ROLE BI_READ")
         new_category = max(row[0] for row in initial[1]) + 1
         for sql in [
             f"UPDATE sales SET cents=12345,category={new_category} WHERE id=1",
