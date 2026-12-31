@@ -497,7 +497,18 @@ struct FlatRow {
     value: String,
 }
 
+#[cfg(test)]
 fn flatten_rows(text: &str, seq: i64, use_this: bool, recursive: bool) -> Result<Vec<FlatRow>> {
+    expand_rows(text, seq, use_this, recursive, "", "BOTH")
+}
+fn expand_rows(
+    text: &str,
+    seq: i64,
+    use_this: bool,
+    recursive: bool,
+    root: &str,
+    mode: &str,
+) -> Result<Vec<FlatRow>> {
     let value = parse(text)
         .map_err(|_| EngineError::new(ErrorCode::InvalidValueForType, "Invalid JSON value."))?;
     let mut rows = Vec::new();
@@ -507,10 +518,11 @@ fn flatten_rows(text: &str, seq: i64, use_this: bool, recursive: bool) -> Result
         prefix: &str,
         seq: i64,
         use_this: bool,
-        recursive: bool,
+        options: (bool, &str),
         rows: &mut Vec<FlatRow>,
         bytes: &mut usize,
     ) -> Result<()> {
+        let (recursive, mode) = options;
         let parent = use_this.then(|| value.to_text());
         let mut emit =
             |key: Option<String>, index: Option<i64>, path: String, item: &Json| -> Result<()> {
@@ -536,21 +548,24 @@ fn flatten_rows(text: &str, seq: i64, use_this: bool, recursive: bool) -> Result
                     parent: if recursive { parent.clone() } else { None },
                 });
                 if recursive && matches!(item, Json::Array(_) | Json::Object(_)) {
-                    visit(item, &path, seq, use_this, true, rows, bytes)?
+                    visit(item, &path, seq, use_this, options, rows, bytes)?
                 }
                 Ok(())
             };
         match value {
-            Json::Array(items) => {
+            Json::Array(items) if mode != "OBJECT" => {
                 for (i, item) in items.iter().enumerate() {
                     emit(None, Some(i as i64), format!("{prefix}[{i}]"), item)?
                 }
             }
-            Json::Object(entries) => {
+            Json::Object(entries) if mode != "ARRAY" => {
                 for (key, item) in entries {
-                    let path = if !recursive {
-                        format!("['{key}']")
-                    } else if key.is_empty() || key.contains(['.', '[', ']', char::from(39)]) {
+                    let path = if !recursive && prefix.is_empty() {
+                        format!("['{}']", key.replace(char::from(39), "''"))
+                    } else if key.is_empty()
+                        || key.contains(['.', '[', ']', char::from(39), '"'])
+                        || key.chars().any(char::is_whitespace)
+                    {
                         format!("{prefix}['{}']", key.replace(char::from(39), "''"))
                     } else if prefix.is_empty() {
                         key.clone()
@@ -564,7 +579,15 @@ fn flatten_rows(text: &str, seq: i64, use_this: bool, recursive: bool) -> Result
         }
         Ok(())
     }
-    visit(&value, "", seq, use_this, recursive, &mut rows, &mut bytes)?;
+    visit(
+        &value,
+        root,
+        seq,
+        use_this,
+        (recursive, mode),
+        &mut rows,
+        &mut bytes,
+    )?;
     Ok(rows)
 }
 
@@ -1068,6 +1091,14 @@ impl ScalarUDFImpl for VariantFn {
                     .as_any()
                     .downcast_ref::<BooleanArray>()
                     .ok_or_else(|| udf_error("Expected a boolean"))?;
+                let strings = |n: usize| {
+                    arrays[n]
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| udf_error("Expected FLATTEN string option"))
+                };
+                let prefixes = strings(3)?;
+                let modes = strings(4)?;
                 let mut builder = ListBuilder::new(StringBuilder::new());
                 for i in 0..inputs.len() {
                     let seq = if seqs.is_null(i) {
@@ -1079,11 +1110,13 @@ impl ScalarUDFImpl for VariantFn {
                         vec![]
                     } else {
                         let use_this = !flags.is_null(i) && flags.value(i);
-                        flatten_rows(
+                        expand_rows(
                             inputs.value(i),
                             seq,
                             use_this,
                             self.name.contains("_recursive_"),
+                            prefixes.value(i),
+                            modes.value(i),
                         )
                         .map_err(|e| udf_error(&e.message))?
                     };
@@ -1107,7 +1140,8 @@ impl ScalarUDFImpl for VariantFn {
                             None
                         };
                         builder.values().append_value(
-                            serde_json::json!([seq, null, "", null, null, parent]).to_string(),
+                            serde_json::json!([seq, null, prefixes.value(i), null, null, parent])
+                                .to_string(),
                         );
                     }
                     for row in rows {
@@ -1247,7 +1281,13 @@ pub fn register(ctx: &SessionContext) {
             | "__lh_flatten_recursive_outer_rows"
             | "__lh_flatten_outer_rows"
             | "__lh_flatten_rows" => {
-                vec![DataType::Utf8, DataType::Int64, DataType::Boolean]
+                vec![
+                    DataType::Utf8,
+                    DataType::Int64,
+                    DataType::Boolean,
+                    DataType::Utf8,
+                    DataType::Utf8,
+                ]
             }
             _ => vec![DataType::Utf8],
         };

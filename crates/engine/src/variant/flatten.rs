@@ -29,10 +29,77 @@ fn rows_function(outer: bool, recursive: bool) -> &'static str {
     }
 }
 
-fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, (bool, bool))> {
+struct Options {
+    outer: bool,
+    recursive: bool,
+    prefix: String,
+    mode: String,
+}
+
+// Parse the constant once, not once per input row. Never interpolate raw keys as SQL.
+fn segments(path: &str) -> Result<String> {
+    let invalid = || EngineError::syntax("Invalid FLATTEN PATH");
+    let mut chars = path.chars().peekable();
+    let mut parts = Vec::<serde_json::Value>::new();
+    while chars.peek().is_some() {
+        let bracket = chars.peek() == Some(&'[');
+        if bracket {
+            chars.next();
+        } else if !parts.is_empty() && chars.next() != Some('.') {
+            return Err(invalid());
+        }
+        let mut key = String::new();
+        match chars.peek().copied() {
+            Some(q @ ('"' | '\'')) => {
+                chars.next();
+                loop {
+                    let ch = chars.next().ok_or_else(invalid)?;
+                    if ch == q {
+                        if chars.peek() != Some(&q) {
+                            break;
+                        }
+                        chars.next();
+                    }
+                    key.push(ch);
+                }
+                parts.push(key.into());
+            }
+            _ if bracket => {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    key.push(chars.next().ok_or_else(invalid)?);
+                }
+                parts.push(key.parse::<u64>().map_err(|_| invalid())?.into());
+            }
+            _ => {
+                while let Some(&ch) = chars.peek() {
+                    if matches!(ch, '.' | '[') {
+                        break;
+                    }
+                    if matches!(ch, ']' | '"' | '\'') || ch.is_whitespace() {
+                        return Err(invalid());
+                    }
+                    key.push(ch);
+                    chars.next();
+                }
+                if key.is_empty() {
+                    return Err(invalid());
+                }
+                parts.push(key.into());
+            }
+        }
+        if bracket && chars.next() != Some(']') {
+            return Err(invalid());
+        }
+    }
+    serde_json::to_string(&parts).map_err(|_| invalid())
+}
+
+fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, Options)> {
     let mut input = None;
     let mut outer = None;
     let mut recursive = None;
+    let mut prefix = None;
+    let mut mode = None;
     for arg in args {
         match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
@@ -67,20 +134,60 @@ fn flatten_arg_list(args: &[FunctionArg]) -> Result<(Expr, (bool, bool))> {
                 };
                 outer = Some(flag);
             }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(Expr::Value(v)),
+                ..
+            } if prefix.is_none() && name.value.eq_ignore_ascii_case("PATH") => {
+                let ast::Value::SingleQuotedString(text) = &v.value else {
+                    return Err(EngineError::syntax("PATH expects a string literal"));
+                };
+                prefix = Some(text.clone());
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(Expr::Value(v)),
+                ..
+            } if mode.is_none() && name.value.eq_ignore_ascii_case("MODE") => {
+                let ast::Value::SingleQuotedString(text) = &v.value else {
+                    return Err(EngineError::syntax("MODE expects a string literal"));
+                };
+                let text = text.to_ascii_uppercase();
+                if !matches!(text.as_str(), "ARRAY" | "OBJECT" | "BOTH") {
+                    return Err(EngineError::syntax("Invalid FLATTEN MODE"));
+                }
+                mode = Some(text);
+            }
             _ => {
                 return Err(EngineError::unsupported(
-                    "FLATTEN expects INPUT and optional boolean OUTER and RECURSIVE",
+                    "FLATTEN expects INPUT and optional PATH, MODE, OUTER and RECURSIVE",
                 ));
             }
         }
     }
+    let mut input = input.ok_or_else(|| EngineError::syntax("FLATTEN requires INPUT"))?;
+    let prefix = prefix.unwrap_or_default();
+    if !prefix.is_empty() {
+        input = make_call(
+            "__lh_variant_get",
+            &[
+                input,
+                parse_expr_sql(&super::sql_string(&segments(&prefix)?))?,
+            ],
+        )?;
+    }
     Ok((
-        input.ok_or_else(|| EngineError::syntax("FLATTEN requires INPUT"))?,
-        (outer.unwrap_or(false), recursive.unwrap_or(false)),
+        input,
+        Options {
+            outer: outer.unwrap_or(false),
+            recursive: recursive.unwrap_or(false),
+            prefix,
+            mode: mode.unwrap_or_else(|| "BOTH".into()),
+        },
     ))
 }
 
-fn flatten_input(args: &FunctionArguments) -> Result<(Expr, (bool, bool))> {
+fn flatten_input(args: &FunctionArguments) -> Result<(Expr, Options)> {
     let FunctionArguments::List(list) = args else {
         return Err(EngineError::unsupported(
             "FLATTEN requires INPUT => expression",
@@ -601,7 +708,17 @@ fn table_function_derived(
     alias: Option<TableAlias>,
     this_used: bool,
 ) -> Result<TableFactor> {
-    let (input, (outer, recursive)) = flatten_input(&func.args)?;
+    let (
+        input,
+        Options {
+            outer,
+            recursive,
+            prefix,
+            mode,
+        },
+    ) = flatten_input(&func.args)?;
+    let prefix = super::sql_string(&prefix);
+    let mode = super::sql_string(&mode);
     let rows_fn = rows_function(outer, recursive);
     let alias_name = alias
         .as_ref()
@@ -627,7 +744,7 @@ fn table_function_derived(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {cols} FROM (SELECT UNNEST({rows_fn}(\"__SHIROKUMA_FLAT_INPUT\", 1, {use_this})) AS \"__SHIROKUMA_FLAT\", \"__SHIROKUMA_FLAT_INPUT\" FROM (SELECT ({input}) AS \"__SHIROKUMA_FLAT_INPUT\") AS \"__SHIROKUMA_FLAT_SRC\") AS \"__SHIROKUMA_FLAT_ROWS\""
+        "SELECT {cols} FROM (SELECT UNNEST({rows_fn}(\"__SHIROKUMA_FLAT_INPUT\", 1, {use_this}, {prefix}, {mode})) AS \"__SHIROKUMA_FLAT\", \"__SHIROKUMA_FLAT_INPUT\" FROM (SELECT ({input}) AS \"__SHIROKUMA_FLAT_INPUT\") AS \"__SHIROKUMA_FLAT_SRC\") AS \"__SHIROKUMA_FLAT_ROWS\""
     );
     let mut query = parse_query_sql(&sql)?;
     query.order_by = None;
@@ -916,7 +1033,20 @@ fn correlated_flatten_query(
             })
             .collect::<Vec<_>>()
     };
-    for (n, (input, alias, (outer, recursive))) in flatten_specs.into_iter().enumerate() {
+    for (
+        n,
+        (
+            input,
+            alias,
+            Options {
+                outer,
+                recursive,
+                prefix,
+                mode,
+            },
+        ),
+    ) in flatten_specs.into_iter().enumerate()
+    {
         let mut input = input;
         for (prior_alias, prior_hidden, prior_input_hidden) in &aliases {
             rewrite_flat_refs(
@@ -976,7 +1106,13 @@ fn correlated_flatten_query(
         let use_this = bool_expr(this_used[n])?;
         let rows = make_call(
             rows_function(outer, recursive),
-            &[input_ref, seq_ref, use_this],
+            &[
+                input_ref,
+                seq_ref,
+                use_this,
+                parse_expr_sql(&super::sql_string(&prefix))?,
+                parse_expr_sql(&super::sql_string(&mode))?,
+            ],
         )?;
         let unnested = make_call("UNNEST", &[rows])?;
         let mut inner = parse_query_sql("SELECT 1")?;
@@ -1166,5 +1302,31 @@ impl VisitorMut for FlattenRewriter<'_> {
             return ControlFlow::Break(e);
         }
         ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::segments;
+
+    #[test]
+    fn quoted_and_indexed_paths() {
+        assert_eq!(
+            segments(r#"a[0]."b.c"['d''e']["雪"]"#).unwrap(),
+            r#"["a",0,"b.c","d'e","雪"]"#
+        );
+        for bad in [
+            "a.",
+            ".a",
+            "a..b",
+            "a[]",
+            "a[-1]",
+            "a[1",
+            "[1]k",
+            "a['x]",
+            "a[18446744073709551616]",
+        ] {
+            assert!(segments(bad).is_err(), "{bad}");
+        }
     }
 }
