@@ -14,7 +14,7 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 ## ローカルQuickstart（段階4）
 
-**プレビュー候補は Apple Silicon Mac 上の単一 Native 構成です。** [固定版での再現手順と既知の制限](samples/quickstart/PREVIEW.md)に従い、`make preview-check` で合成売上の SQL・Python・dbt・Superset を順番に検証できます。外部公開と本番利用の判断は別です。下記の個別デモは通常の開発用です。
+**[v0.1.0-preview.1](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.1) は Apple Silicon Mac 上の単一 Native 向け実験版です。** Assets の `ShirokumaLH-a43aba21d96e.tar.gz` と `.sha256` を使ってください。 [固定版での再現手順と既知の制限](samples/quickstart/PREVIEW.md)に従い、`make preview-check` で合成売上の SQL・Python・dbt・Superset を順番に検証できます。明細と集計の確定には時点差があります。[段階5の開発計画](docs/plans/stage-4.md)は配布版の機能に含みません。下記の個別デモは通常の開発用です。
 
 初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
 
