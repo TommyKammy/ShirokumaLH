@@ -3,12 +3,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=target/lh-quickstart
 runner=(uv run --no-project --python 3.11 --with duckdb==1.4.3 --with pyarrow==27.0.0)
+locks=samples/quickstart/locks
+compose=(docker compose -f deploy/native/compose.yaml)
+store_image=chrislusf/seaweedfs:4.55
+if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
+  compose+=(-f "$locks/compose.yaml")
+  store_image=$(awk '/image: &store / {print $3}' "$locks/compose.yaml")
+  case "$1" in
+    demo-python*) profile=notebook ;;
+    demo-*-*m-tlc) profile=large ;;
+    demo-bi*|demo-dbt*) profile=dbt ;;
+    *) profile=sql ;;
+  esac
+  runner=(uv run --no-project --python 3.11.14 --with-requirements "$locks/$profile.txt")
+fi
 check_mount() {
   local src
   src="$(pwd -P)/deploy/native"
   docker run --rm --network none --entrypoint sh \
     --mount "type=bind,src=$src,dst=/check,readonly" \
-    chrislusf/seaweedfs:4.55 -c 'test -s /check/s3.json && test -f /check/s3.json && test -f /check/setup-lakekeeper.sh' || {
+    "$store_image" -c 'test -s /check/s3.json && test -f /check/s3.json && test -f /check/setup-lakekeeper.sh' || {
       echo "Docker cannot read $src. Share the checkout directory with your local Docker VM, or clone under your home directory." >&2
       exit 1
     }
@@ -41,9 +55,9 @@ case "${1:-}" in
     docker info >/dev/null
     docker compose version
     if docker compose pull --help | grep -q -- '--policy'; then
-      docker compose -f deploy/native/compose.yaml pull --policy missing
+      "${compose[@]}" pull --policy missing
     else
-      docker compose -f deploy/native/compose.yaml pull
+      "${compose[@]}" pull
     fi
     check_mount
     rustup target add wasm32-unknown-unknown

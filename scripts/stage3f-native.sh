@@ -9,7 +9,11 @@ proxy=""
 worker=""
 observer=""
 bench_compose() {
-  docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
+  local base=(docker compose -p "$project" -f deploy/native/compose.yaml)
+  if [[ "${QUICKSTART_LOCKED:-}" == 1 ]]; then
+    base+=(-f samples/quickstart/locks/compose.yaml)
+  fi
+  "${base[@]}" -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM

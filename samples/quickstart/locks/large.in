@@ -1,0 +1,2 @@
+-r dbt.in
+pyiceberg[pyarrow]==0.12.0
