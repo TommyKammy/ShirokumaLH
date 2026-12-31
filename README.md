@@ -47,6 +47,8 @@ make demo-clean
 
 同じガイド HTML は [public/index.html](deploy/cloudflare/template/public/index.html) をローカルで直接開いて確認できます（秘密入力・外部スクリプト・外部 CSS・外部フォント・画像読み込みなし）。ガイド Worker の配備・リクエスト・転送にも Cloudflare アカウントの利用枠や料金がかかる場合があるため、[費用のガード](docs/ops/cloudflare-cost-guard.md)を確認し、不要になったガイド Worker は撤去してください。
 
+[3Dの導入記録](docs/ops/stage3d-onboarding.md)では origin の公開状態は未確認でした。今回のローカル検証では外部の配備ボタンを操作していません。
+
 **前提設定**: リポジトリ origin の公開（外部環境でのボタン操作・デプロイ完了は未検証）、専用 D1 `<prefix>-auth` と結果用 R2 `<prefix>-results`、専用 Basin Catalog とデータバケット、21列の監査ストリーム、OIDC クライアントとコールバック、秘密を含まない `site.json`（`prefix`・`origin`・`issuer`・`clientId`・`adminSubject`・`databaseId`・`streamId`・`auditNamespace`）、0600 の Warehouse/Edge 秘密ファイル、使う場合のステージ設定が必要です。詳細は [Deploy テンプレート案内](deploy/cloudflare/template/README.md) に記載しています。今回のローカル検証では実デプロイを行わず、架空の配布 URL や実在しないデモ環境は使いません。
 
 ボタンでガイドを開いた後、または手元から導入する場合は、既存の [Cloudflare 配布手順](deploy/cloudflare/README.md) とガイド付き CLI を使います。ガイド付き CLI の既定は**ローカル dry-run**で、外部通信もサービス変更も行いません。
