@@ -697,6 +697,9 @@ fn combined_ranges<'a>(
         }
         result.push((i, j, start, end));
     }
+    if result.len() > 512 && std::env::var_os("LH_DELTA_COST").is_some() {
+        eprintln!("stream limit=merged_ranges ranges={}", result.len());
+    }
     (result.len() <= 512).then_some(result)
 }
 
@@ -972,6 +975,15 @@ pub(crate) async fn evaluate(
             }
             (before, after)
         } else {
+            if std::env::var_os("LH_DELTA_COST").is_some() {
+                eprintln!(
+                    "stream full snapshots={} old_files={} new_files={} depth_exceeded={}",
+                    chain.len(),
+                    old.len(),
+                    new.len(),
+                    chain.len() > 4096
+                );
+            }
             (reader.read_tasks(old).await?, reader.read_tasks(new).await?)
         };
         if policies.is_empty() && source.timestamp_zones.is_empty() {
@@ -1311,6 +1323,22 @@ mod tests {
                 .into(),
             }
         };
+        // Valid linked summaries at exactly 4 MiB, then one more byte.
+        // Recompute the checksum so only the cumulative budget rejects it.
+        let padded = |n: usize, size: usize| {
+            let mut s = edge(&n.to_string(), &(n + 1).to_string(), 1);
+            let props = &mut s.additional_properties;
+            let json = props.get_mut("shirokuma.file-ranges.v2").unwrap();
+            json.push_str(&" ".repeat(size - json.len()));
+            let check = crate::snapshot::range_checksum(json);
+            props.insert("shirokuma.file-ranges.check".into(), check);
+            s
+        };
+        let mut linked: Vec<_> = (0..128).map(|i| padded(i, 32768)).collect();
+        let check = |chain: &[Summary]| combined_ranges(chain.iter(), &[task("0")], &[task("128")]);
+        assert_eq!(check(&linked), Some(vec![(0, 0, 1, 2)]));
+        linked[127] = padded(127, 32769);
+        assert_eq!(check(&linked), None);
         let mut history = [edge("a", "e", 1), edge("b", "d", 3), edge("e", "c", 1)];
         assert_eq!(
             combined_ranges(history.iter(), &old, &new),
