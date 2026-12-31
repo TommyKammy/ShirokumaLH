@@ -370,6 +370,28 @@ impl Conversion {
             self.name,
             "to_timestamp" | "to_timestamp_ntz" | "try_to_timestamp_ntz"
         );
+        if matches!(self.name, "to_timestamp_ntz" | "try_to_timestamp_ntz")
+            && model.eq_ignore_ascii_case("AUTO")
+            && let Ok(n) = text.trim().parse::<i128>()
+        {
+            // Integer strings use a per-row unit. Arrow NTZ storage is microseconds.
+            let us = if n < 31_536_000_000 {
+                n.checked_mul(1_000_000)
+            } else if n < 31_536_000_000_000 {
+                n.checked_mul(1_000)
+            } else if n < 31_536_000_000_000_000 {
+                Some(n)
+            } else {
+                Some(n / 1_000)
+            };
+            return us
+                .and_then(|v| i64::try_from(v).ok())
+                .filter(|v| {
+                    DateTime::from_timestamp_micros(*v)
+                        .is_some_and(|dt| (1..=9999).contains(&chrono::Datelike::year(&dt)))
+                })
+                .ok_or_else(|| invalid("Timestamp out of range"));
+        }
         parse_timestamp(text, model, self.setting("TIMEZONE", "UTC"), ntz)
     }
     fn offset(&self, text: &str, model: &str) -> Result<chrono::FixedOffset> {

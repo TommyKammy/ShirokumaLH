@@ -21,6 +21,13 @@ TS = pa.timestamp("us")
 ERR = "INVALID_VALUE_FOR_TYPE"
 RANGE = "NUMERIC_VALUE_OUT_OF_RANGE"
 GAP = [
+    ("TRY_TO_TIMESTAMP_NTZ('1704067200')", dt(2024, 1, 1), TS),
+    ("TO_TIMESTAMP_NTZ('1704067200000')", dt(2024, 1, 1), TS),
+    ("TRY_TO_TIMESTAMP_NTZ('1704067200000001')", dt(2024, 1, 1, 0, 0, 0, 1), TS),
+    ("TRY_TO_TIMESTAMP_NTZ('1704067200000001999')", dt(2024, 1, 1, 0, 0, 0, 1), TS),
+    ("TRY_TO_TIMESTAMP_NTZ('20240229','YYYYMMDD')", dt(2024, 2, 29), TS),
+    ("TRY_TO_TIMESTAMP_NTZ('999999999999999999999999999999')", None, TS),
+    ("TRY_TO_TIMESTAMP_NTZ('-1')", dt(1969, 12, 31, 23, 59, 59), TS),
     ("ROUND(1.25::NUMBER(4,2),NULL::DATE)", ERR, None),
     ("ROUND(1.25::NUMBER(4,2),NULL::BOOLEAN,'HALF_TO_EVEN')", ERR, None),
     ("ROUND(1.25::NUMBER(4,2),NULL::INT::BIGINT,'HALF_TO_EVEN')", None, DEC(38, 0)),
@@ -251,6 +258,12 @@ def boundaries(c):
             (None,),
         ] or c.arrow_table.schema.types != [TS]:
             raise AssertionError((table, values))
+    c.execute(
+        """INSERT INTO dates_in VALUES (4,'31536000000'),(5,'31536000000000'),(6,'31536000000000000')"""
+    )
+    c.execute("SELECT v FROM dates_v WHERE id>=4 ORDER BY id")
+    if c.fetchall() != [(dt(1971, 1, 1),)] * 3:
+        raise AssertionError("epoch unit boundaries in non-UTC session")
     c.execute("ALTER SESSION SET TIMEZONE='UTC'")
     for suffix in ("", " WHERE FALSE", " LIMIT 0"):
         try:
