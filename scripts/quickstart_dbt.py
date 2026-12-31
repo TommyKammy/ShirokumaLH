@@ -64,6 +64,51 @@ def snapshot(c, db, phase):
     return result
 
 
+def changed_keys(c, batch):
+    rows = c.execute(
+        f"SELECT id,category FROM mart_inbox WHERE batch_id={batch}"
+    ).fetchall()
+    if not rows or any(type(x) is not int for row in rows for x in row):
+        raise ValueError("Expected non-null integer Stream keys")
+    return {
+        "ids": sorted({r[0] for r in rows}),
+        "categories": sorted({r[1] for r in rows}),
+    }
+
+
+def consume(c, batch):
+    c.execute(f"INSERT INTO mart_inbox SELECT {batch},id,category FROM mart_stream")
+    if c.execute("SELECT COUNT(*) FROM mart_stream").fetchone() != (0,):
+        raise RuntimeError("Stream window not consumed")
+    return changed_keys(c, batch)
+
+
+def interrupt(tmp, env, c, variables, previous):
+    # Missing category keys deliberately fail only the downstream materialization.
+    try:
+        invoke(tmp, env, "interrupted", {"ids": variables["ids"]})
+    except subprocess.CalledProcessError as exc:
+        report = json.loads((tmp / "interrupted/run_results.json").read_text())
+        statuses = {
+            r["unique_id"].split(".")[-1]: r["status"] for r in report["results"]
+        }
+        if (
+            exc.returncode != 1
+            or statuses != {"fact": "success", "by_category": "error"}
+            or "Missing change keys" not in str(report)
+        ):
+            raise
+    else:
+        raise RuntimeError("Expected interruption between committed models")
+    check(c.execute(GROUPS).fetchall(), previous, "unchanged downstream model")
+    check(
+        c.execute("SELECT count(*) FROM fact WHERE id=3").fetchone(),
+        (0,),
+        "upstream cancellation",
+    )
+    print("PASS interrupted dbt run; restarting from persisted Stream keys", flush=True)
+
+
 def run_mart(port, token, c, db, tlc):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DBT_", "LH_"))}
     env.update(
@@ -99,7 +144,8 @@ def run_mart(port, token, c, db, tlc):
 
         initial, _, _ = build("initial", {})
         late = 10001 if tlc else 1001
-        categories = {row[1] for row in initial[0][:3]}
+        c.execute("CREATE STREAM mart_stream ON TABLE sales")
+        c.execute("CREATE TABLE mart_inbox(batch_id BIGINT,id BIGINT,category BIGINT)")
         new_category = max(row[0] for row in initial[1]) + 1
         for sql in [
             f"UPDATE sales SET cents=12345,category={new_category} WHERE id=1",
@@ -109,10 +155,10 @@ def run_mart(port, token, c, db, tlc):
         ]:
             c.execute(sql)
             db.execute(sql)
-        variables = {
-            "ids": [1, 2, 3, late],
-            "categories": sorted(categories | {new_category}),
-        }
+        window = consume(c, 1)
+        interrupt(tmp, env, c, window, initial[1])
+        variables = changed_keys(c, 1)
+        check(variables, window, "persisted Stream keys")
         incremental, _, _ = build("incremental", variables)
         replay, _, _ = build("repeat", variables)
         rebuilt, _, _ = build("rebuilt", {})
@@ -121,6 +167,12 @@ def run_mart(port, token, c, db, tlc):
         ):
             check(repeated, expected, f"repeat {table}")
             check(full, expected, f"incremental vs rebuilt {table}")
+        sql = f"DELETE FROM sales WHERE category={new_category}"
+        c.execute(sql)
+        db.execute(sql)
+        final, _, _ = build("last_category_removed", consume(c, 2))
+        if any(row[0] == new_category for row in final[1]):
+            raise RuntimeError("Stale category after last cancellation")
         publish(tlc, history)
 
 
@@ -186,7 +238,7 @@ th:first-child{{text-align:left}}p,thead{{background:#e7f6f3;color:#095b52;paddi
 {"".join(stages)}</table>
 <h2>リネージュ</h2><p>sales（入力） → fact（明細） → by_category（集計）</p>
 全再構築時の値の由来。絞り込み・グループ化条件を除く。<ul>{lines}</ul>
-<h2>変更後の集計</h2>訂正・取消・遅着は模擬データです。{note}
+<h2>全再構築時の集計（最終取消前）</h2>訂正・取消・遅着は模擬データです。{note}
 <table><thead><tr><th>区分</th><th>件数</th><th>金額あり</th><th>合計（セント）</th></tr></thead>{totals}</table></main></html>"""
 
 
