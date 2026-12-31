@@ -133,8 +133,8 @@ try {
     text = normalize(text);
     const foundAll = expected.every((needle) => text.includes(needle));
     let tablesReady = true;
-    if (rows.length) {
-      const tables = await page.locator('table').allInnerTexts();
+    if (foundAll && rows.length) {
+      const tables = await page.locator('table').allInnerTexts().catch(() => []);
       tablesReady = tables.filter(table => rows.every(row => normalize(table).includes(row))).length >= 2;
     }
     if (foundAll && tablesReady && text.length > 0) {
