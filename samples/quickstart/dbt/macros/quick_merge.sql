@@ -2,6 +2,11 @@
   {% set detail = model.name == 'fact' %}
   {% set key = 'id' if detail else 'category' %}
   {% set fields = ['category','cents'] if detail else ['n','priced','total'] %}
+  {% if flags.FULL_REFRESH %}
+    {% call statement('reset', auto_begin=false) %}
+      /*lh*/ drop table if exists {{ this.identifier }}
+    {% endcall %}
+  {% endif %}
   {% call statement('main', auto_begin=false) %}
     /*lh*/
     {% if flags.FULL_REFRESH %}
@@ -9,7 +14,7 @@
     {% else %}
       merge into {{ this.identifier }} t using (
         select k.changed_key, m.* from (
-          {% for value in var('ids' if detail else 'categories') %}
+          {% for value in var('ids' if detail else 'categories') | map('int') | unique %}
             select cast({{ value | int }} as bigint) as changed_key
             {% if not loop.last %} union all {% endif %}
           {% endfor %}

@@ -54,18 +54,18 @@ def invoke(tmp, env, phase, variables, test=False):
 
 def snapshot(c, db, phase):
     result = []
-    for sql, oracle in [
-        (DETAIL.format("fact"), DETAIL.format("sales")),
-        (GROUPS, REFERENCE),
+    for table, sql, oracle in [
+        ("fact", DETAIL.format("fact"), DETAIL.format("sales")),
+        ("by_category", GROUPS, REFERENCE),
     ]:
         rows = c.execute(sql).fetchall()
-        check(rows, db.execute(oracle).fetchall(), phase + " vs DuckDB")
+        check(rows, db.execute(oracle).fetchall(), f"{phase} {table} vs DuckDB")
         result.append(rows)
     return result
 
 
 def run_mart(port, token, c, db, tlc):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("DBT_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DBT_", "LH_"))}
     env.update(
         PYTHONPATH=str(ROOT / "clients/python"),
         LH_PORT=str(port),
@@ -104,11 +104,12 @@ def run_mart(port, token, c, db, tlc):
         }
         incremental, _, _ = build("incremental", variables)
         replay, _, _ = build("repeat", variables)
-        check(replay, incremental, "repeat")
-        for table in ("by_category", "fact"):
-            c.execute("DROP TABLE " + table)
         rebuilt, _, _ = build("rebuilt", {})
-        check(rebuilt, incremental, "incremental vs rebuilt")
+        for table, expected, repeated, full in zip(
+            ("fact", "by_category"), incremental, replay, rebuilt, strict=True
+        ):
+            check(repeated, expected, f"repeat {table}")
+            check(full, expected, f"incremental vs rebuilt {table}")
         publish(tlc, history)
 
 
@@ -151,13 +152,16 @@ def report_html(tlc, history):
             + "".join("<td>✓ 合格</td>" for _ in sorted(passed))
             + "</tr>"
         )
+    data, events, _ = history["rebuilt"]
+    models = {e["table"]: e for e in events}
+    note = "追加区分は実在の支払方法を表しません。" if tlc else ""
     lines = "".join(
         f"<li>{origin[0]} → {table}.{key}</li>"
         for table in ("fact", "by_category")
         for key, origin in models[table]["origins"].items()
     )
     totals = "".join(
-        f"<tr><th>{key}</th><td>{n:,}</td><td>{priced:,}</td><td>{total if total is not None else 'NULL'}</td></tr>"
+        f"<tr><th>{key}</th><td>{n:,}</td><td>{priced:,}</td><td>{format(total, ',') if total is not None else 'NULL'}</td></tr>"
         for key, n, priced, total in data[1]
     )
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8">
@@ -167,11 +171,11 @@ h2{{margin-top:2rem}}table{{border-collapse:collapse;width:100%}}th,td{{padding:
 th:first-child{{text-align:left}}p,thead{{background:#e7f6f3;color:#095b52;padding:1em}}li{{font-family:monospace}}</style>
 <main><small>SHIROKUMALH / DBT QUICKSTART</small><h1>{name}</h1>
 <p>✓ 増分更新・再適用・全再構築の明細と集計が一致。各段階で DuckDB と照合済み。</p>
-<h2>品質検査</h2><table><thead><tr><th>工程</th><th>明細</th><th>区分</th><th>集計の妥当性</th><th>明細キー</th><th>件数照合</th></tr></thead>
+<h2>品質検査</h2><table><thead><tr><th>工程</th><th>明細</th><th>区分</th><th>集計の妥当性</th><th>明細キー</th><th>件数・金額照合</th></tr></thead>
 {"".join(stages)}</table>
 <h2>リネージュ</h2><p>sales（入力） → fact（明細） → by_category（集計）</p>
 全再構築時の値の由来。絞り込み・グループ化条件を除く。<ul>{lines}</ul>
-<h2>変更後の集計</h2>訂正・取消・遅着は模擬データです。追加区分は実在の支払方法を表しません。
+<h2>変更後の集計</h2>訂正・取消・遅着は模擬データです。{note}
 <table><thead><tr><th>区分</th><th>件数</th><th>金額あり</th><th>合計（セント）</th></tr></thead>{totals}</table></main></html>"""
 
 

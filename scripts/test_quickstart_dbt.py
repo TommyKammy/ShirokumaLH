@@ -37,7 +37,7 @@ class MartTests(unittest.TestCase):
 
     def test_invalid_count(self):
         self.db.execute("update by_category set priced=3")
-        self.assertEqual(self.failures(), {"category_counts"})
+        self.assertEqual(self.failures(), {"category_counts", "reconcile"})
 
     def test_changed_null_without_count_change(self):
         self.db.execute("update fact set cents=0 where cents is null")
@@ -46,5 +46,6 @@ class MartTests(unittest.TestCase):
 
     def test_total_drift(self):
         self.db.execute("update by_category set total=201")
+        self.assertEqual(self.failures(), {"reconcile"})
         with self.assertRaisesRegex(RuntimeError, "mismatch"):
             snapshot(self.db, self.db, "wrong total")
