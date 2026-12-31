@@ -247,8 +247,16 @@ await query(
   "CREATE VIEW V_EVENT_NAMES AS SELECT payload:user.name::VARCHAR AS name FROM V_EVENTS WHERE id=1",
 );
 assert.deepEqual(await rows("SELECT name FROM V_EVENT_NAMES"), [["Ada"]]);
+assert.deepEqual(
+  await rows("SELECT f.value FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'), MODE => 'ARRAY')) f"),
+  [["1"]],
+);
+assert.deepEqual(
+  await rows("SELECT f.value FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'), MODE => 'OBJECT')) f"),
+  [],
+);
 await assert.rejects(
-  query("SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'), MODE => 'ARRAY'))"),
+  query("SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'), MODE => 'BAD'))"),
   /FEATURE_NOT_SUPPORTED|SYNTAX_ERROR/,
 );
 // Correlated FLATTEN wildcards expose source + six FLATTEN columns, never internal helpers.
