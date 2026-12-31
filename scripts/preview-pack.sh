@@ -12,7 +12,7 @@ stage=$(mktemp -d "$out/pack.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 git archive --format=tar.gz --prefix="$name/" -o "$stage/$name.tar.gz" "$rev" -- \
   .cargo .gitignore Cargo.lock Cargo.toml LICENSE Makefile README.md apps clients \
-  crates deploy/native docs native package.json pnpm-lock.yaml pnpm-workspace.yaml \
+  crates deploy docs native package.json pnpm-lock.yaml pnpm-workspace.yaml \
   rust-toolchain.toml samples scripts tests tools tsconfig.base.json \
   ':(exclude,glob)docs/measurements/**/*.png'
 (
