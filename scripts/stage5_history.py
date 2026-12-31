@@ -33,6 +33,10 @@ def history(c, pid, work, depth):
                 trace = [s.strip() for s in log if s.startswith("stream ")]
             print("ROUTE", trace, flush=True)
             assert rows == [(1, 2, 10, "DELETE"), (1, 2, 10 + n, "INSERT")], rows
+            # Same generation, no SQL result cache. Keep the first read separate.
+            for trial in range(1, 4):
+                with measure(work, pid, f"repeat-{n}-{trial}"):
+                    assert c.execute(SQL).fetchall() == rows
             if n > 1:
                 route = "stream indexed" if n <= 4096 else "stream full"
                 assert any(
@@ -155,7 +159,7 @@ def bounds(c, pid, work):
             assert any("stream indexed" in s and "ranges=512" in s for s in trace)
         else:
             assert any("limit=merged_ranges ranges=513" in s for s in trace) and any(
-                s.startswith("stream full") for s in trace
+                s.startswith("stream full") and "paired=true" in s for s in trace
             )
     print("PASS bounds", flush=True)
 
