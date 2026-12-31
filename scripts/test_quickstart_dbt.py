@@ -3,7 +3,7 @@
 import unittest
 
 import duckdb
-from quickstart_dbt import ROOT, TESTS, snapshot
+from quickstart_dbt import ROOT, TESTS, changed_keys, snapshot
 
 
 class MartTests(unittest.TestCase):
@@ -49,3 +49,17 @@ class MartTests(unittest.TestCase):
         self.assertEqual(self.failures(), {"reconcile"})
         with self.assertRaisesRegex(RuntimeError, "mismatch"):
             snapshot(self.db, self.db, "wrong total")
+
+    def test_move_and_repeat(self):
+        self.db.execute("""create table mart_inbox(batch_id bigint,id bigint,category bigint);
+         insert into mart_inbox values (1,10,2),(1,10,5),(1,10,2),(2,3,4)""")
+        self.assertEqual(changed_keys(self.db, 1), {"ids": [10], "categories": [2, 5]})
+        self.assertEqual(changed_keys(self.db, 2), {"ids": [3], "categories": [4]})
+        with self.assertRaises(ValueError):
+            changed_keys(self.db, 3)
+
+    def test_missing_key(self):
+        self.db.execute("""create table mart_inbox(batch_id bigint,id bigint,category bigint);
+         insert into mart_inbox values (1,10,null)""")
+        with self.assertRaises(ValueError):
+            changed_keys(self.db, 1)
