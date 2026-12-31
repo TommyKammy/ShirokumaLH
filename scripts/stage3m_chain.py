@@ -31,8 +31,8 @@ def wait_publication(c, before, after):
 
 
 def run(port, phase):
-    peak = phase.endswith("-peak")
-    phase = phase.removesuffix("-peak")
+    phase, _, variant = phase.partition("-")
+    fn = {"": "SUM", "peak": "MAX", "floor": "MIN"}[variant]
     with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
         c = conn.cursor()
         if phase == "start":
@@ -48,7 +48,7 @@ def run(port, phase):
                 "INSERT INTO refunds VALUES('A',1),('B',2)",
                 PARENT.format(target="GROSS", source="ORDERS"),
                 PARENT.format(target="RETURNS_DT", source="REFUNDS").replace(
-                    "SUM(", "MAX(" if peak else "SUM("
+                    "SUM(", fn + "("
                 ),
                 JOIN,
             ):
@@ -101,7 +101,15 @@ def run(port, phase):
         updated = [("A", 119)]
         wait_publication(c, INITIAL, updated)
         c.execute("INSERT INTO refunds VALUES('A',3),('B',5)")
-        wait_publication(c, updated, [("A", 117 if peak else 116), ("B", 85)])
+        result = [("A", {"SUM": 116, "MAX": 117, "MIN": 119}[fn]), ("B", 85)]
+        wait_publication(c, updated, result)
+        if variant:
+            extreme = 3 if fn == "MAX" else 1
+            c.execute(f"DELETE FROM refunds WHERE category='A' AND cents={extreme}")
+            reduced = [("A", 119 if fn == "MAX" else 117), ("B", 85)]
+            wait_publication(c, result, reduced)
+            c.execute("UPDATE refunds SET cents=NULL WHERE category='A'")
+            wait_publication(c, reduced, [("A", None), ("B", 85)])
         for side in ("left", "right"):
             wait(c, "SELECT COUNT(*) FROM mart_sales_lh_" + side, [(0,)])
         print("MATCH chain", flush=True)
