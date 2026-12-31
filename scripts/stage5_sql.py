@@ -21,6 +21,11 @@ TS = pa.timestamp("us")
 ERR = "INVALID_VALUE_FOR_TYPE"
 RANGE = "NUMERIC_VALUE_OUT_OF_RANGE"
 GAP = [
+    ("ROUND(1.25::NUMBER(4,2),NULL::DATE)", ERR, None),
+    ("ROUND(1.25::NUMBER(4,2),NULL::BOOLEAN,'HALF_TO_EVEN')", ERR, None),
+    ("ROUND(1.25::NUMBER(4,2),NULL::INT::BIGINT,'HALF_TO_EVEN')", None, DEC(38, 0)),
+    ("ROUND(1.25::NUMBER(4,2),TRY_CAST(NULL AS INT),'HALF_TO_EVEN')", None, DEC(38, 0)),
+    ("TRY_CAST(NULL AS TIMESTAMP_NTZ)", None, TS),
     ("ROUND(2.51::DOUBLE,0,'HALF_TO_EVEN')", "FEATURE_NOT_SUPPORTED", None),
     ("ROUND(2.51::NUMBER(4,2),0,UPPER('half_to_even'))", ERR, None),
     ("ROUND(2.51::NUMBER(4,2),0,'HALF_TO_EVEN')", D(3), DEC(38, 0)),
@@ -212,6 +217,41 @@ def boundaries(c):
     )
     if c.fetchall() != [(D(2), D(3)), (D(-4), D(-4)), (D(3), D(3)), (None, None)]:
         raise AssertionError("rounding mode collision")
+    c.execute("SELECT ROUND(n,NULL,'HALF_TO_EVEN') AS v FROM samples")
+    if c.fetchall() != [(None,)] * 4:
+        raise AssertionError("NULL scale")
+    try:
+        c.execute("SELECT ROUND(1::NUMBER(5,2)/id,NULL) AS v FROM samples")
+    except lh.Error as exc:
+        if exc.code != RANGE:
+            raise
+    else:
+        raise AssertionError("hidden division by zero")
+    c.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
+    c.execute("CREATE TABLE dates_in(id BIGINT, txt VARCHAR)")
+    c.execute(
+        "INSERT INTO dates_in VALUES (1,'2024-02-29 12:34:56'),(2,'bad'),(3,NULL)"
+    )
+    c.execute(
+        "CREATE VIEW dates_v AS SELECT id, TRY_TO_TIMESTAMP_NTZ(txt) AS v, id>0 AS ok FROM dates_in"
+    )
+    c.execute("DESC VIEW dates_v")
+    desc = c.fetchall()
+    if len(desc) != 3 or desc[1][1] != "TIMESTAMP_NTZ" or desc[2][0] != "OK":
+        raise AssertionError(desc)
+    c.execute(
+        "CREATE TABLE dates_out AS SELECT id,TRY_CAST(txt AS TIMESTAMP_NTZ) AS v FROM dates_in"
+    )
+    for table in ("dates_v", "dates_out"):
+        c.execute(f"SELECT v FROM {table} ORDER BY id")
+        values = c.fetchall()
+        if values != [
+            (dt(2024, 2, 29, 12, 34, 56),),
+            (None,),
+            (None,),
+        ] or c.arrow_table.schema.types != [TS]:
+            raise AssertionError((table, values))
+    c.execute("ALTER SESSION SET TIMEZONE='UTC'")
     for suffix in ("", " WHERE FALSE", " LIMIT 0"):
         try:
             c.execute("SELECT ROUND(n,id,'HALF_TO_EVEN') AS e FROM samples" + suffix)

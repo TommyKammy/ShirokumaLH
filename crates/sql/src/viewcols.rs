@@ -743,7 +743,9 @@ impl<'a> ExprTypes<'a> {
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
                     "TIME_FROM_PARTS" => Some("TIME".to_string()),
-                    "TIMESTAMP_FROM_PARTS" => Some("TIMESTAMP_NTZ".to_string()),
+                    "TIMESTAMP_FROM_PARTS" | "TRY_TO_TIMESTAMP_NTZ" => {
+                        Some("TIMESTAMP_NTZ".to_string())
+                    }
                     "NEXT_DAY" | "PREVIOUS_DAY" | "DATE_FROM_PARTS" => Some("DATE".to_string()),
                     "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
                     "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),

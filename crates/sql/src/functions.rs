@@ -259,6 +259,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("TRY_TO_NUMBER", R),
     ("TRY_TO_NUMERIC", R),
     ("TRY_TO_TIMESTAMP", R),
+    ("TRY_TO_TIMESTAMP_NTZ", R),
     // コンテキスト（仕様書 §5.1）
     ("CURRENT_ACCOUNT", R),
     ("CURRENT_AVAILABLE_ROLES", R),

@@ -993,6 +993,7 @@ impl<'a> ScopeCastPass<'a> {
                         "TIME_FROM_PARTS" | "__LH_TIME_FROM_PARTS" => Some("TIME"),
                         "TIMESTAMP_FROM_PARTS"
                         | "__LH_TIMESTAMP_FROM_PARTS"
+                        | "TRY_TO_TIMESTAMP_NTZ"
                         | "TRY_TO_TIMESTAMP"
                         | "__LH_TRY_TO_TIMESTAMP" => Some("TIMESTAMP_NTZ"),
                         "TRY_TO_DATE"
