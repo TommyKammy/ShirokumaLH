@@ -72,8 +72,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       else db.prepare("DELETE FROM integer_profiles WHERE id=?").run(key);
       return Response.json({columns:[{name:"INTEGER_MODE",type:"text"}],rows:[[mode[1]]]});
     }
-    if ((cmd.includes("CAST") || cmd.includes("::")) &&
-        db.prepare("SELECT 1 FROM integer_profiles WHERE id=?").get(key)) {
+    if (db.prepare("SELECT 1 FROM integer_profiles WHERE id=?").get(key)) {
       sql = core.call({op:"wide_integer_casts",sql}).sql;
     }
     if (resolve) {

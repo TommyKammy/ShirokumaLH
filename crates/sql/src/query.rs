@@ -211,7 +211,7 @@ pub fn lower_joined_change(stmt: &mut sqlparser::ast::Statement) {
     });
 }
 
-/// Opt-in Native cast profile. Leave storage declarations and implicit casts alone.
+/// Opt-in Native cast profile. Use the existing exact decimal storage and arithmetic paths.
 pub fn wide_integer_casts(sql: &str) -> Result<String> {
     use sqlparser::ast::{DataType, ObjectNamePart, visit_expressions_mut};
     use std::ops::ControlFlow;
@@ -219,46 +219,87 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
     let Ok(mut statement) = parse_statement(sql) else {
         return Ok(sql.to_owned());
     };
-    use sqlparser::ast::SetExpr;
-    let query = match &mut statement {
-        Statement::Query(q) => Some(q.as_mut()),
-        Statement::CreateView(v) => Some(v.query.as_mut()),
-        Statement::CreateTable(t) => t.query.as_deref_mut(),
-        _ => None,
-    };
-    let Some(query) = query else {
-        return Ok(sql.to_owned());
-    };
-    if !matches!(
-        query.body.as_ref(),
-        SetExpr::Select(_) | SetExpr::Query(_) | SetExpr::SetOperation { .. }
-    ) {
-        return Ok(sql.to_owned());
+    fn widen(data_type: &mut DataType) -> bool {
+        let integer = match data_type {
+            DataType::TinyInt(None)
+            | DataType::SmallInt(None)
+            | DataType::Int(None)
+            | DataType::Integer(None)
+            | DataType::BigInt(None) => true,
+            DataType::Custom(name, args) if args.is_empty() => {
+                matches!(name.0.as_slice(), [ObjectNamePart::Identifier(i)] if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("BYTEINT"))
+            }
+            _ => false,
+        };
+        if integer {
+            *data_type = DataType::Custom(
+                sqlparser::ast::ObjectName::from(sqlparser::ast::Ident::new("NUMBER")),
+                vec!["38".into(), "0".into()],
+            );
+        }
+        integer
     }
     let mut changed = false;
-    let _: ControlFlow<()> = visit_expressions_mut(query, |e| {
-        if let Expr::Cast { data_type, .. } = e {
-            let integer = match data_type {
-                DataType::TinyInt(None)
-                | DataType::SmallInt(None)
-                | DataType::Int(None)
-                | DataType::Integer(None)
-                | DataType::BigInt(None) => true,
-                DataType::Custom(name, args) if args.is_empty() => {
-                    matches!(name.0.as_slice(), [ObjectNamePart::Identifier(i)] if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("BYTEINT"))
-                }
-                _ => false,
-            };
-            if integer {
-                *data_type = DataType::Custom(
-                    sqlparser::ast::ObjectName::from(sqlparser::ast::Ident::new("NUMBER")),
-                    vec!["38".into(), "0".into()],
-                );
-                changed = true;
+    let query = match &mut statement {
+        Statement::CreateTable(t) => {
+            for col in &mut t.columns {
+                changed |= widen(&mut col.data_type);
             }
+            t.query.as_deref_mut()
         }
-        ControlFlow::Continue(())
-    });
+        Statement::CreateView(v) => Some(v.query.as_mut()),
+        Statement::Query(q) => Some(q.as_mut()),
+        _ => None,
+    };
+    fn exact_operand(expr: &mut Expr, literal_pair: bool) -> bool {
+        use sqlparser::ast::{CastKind, Value};
+        let Expr::Value(v) = expr else { return false };
+        let text = match &v.value {
+            Value::SingleQuotedString(text) => text,
+            Value::Number(text, _) if literal_pair => text,
+            _ => return false,
+        };
+        let digits = text.trim().strip_prefix(['+', '-']).unwrap_or(text.trim());
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut data_type = DataType::Int(None);
+        widen(&mut data_type);
+        *expr = Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(expr.clone()),
+            data_type,
+            format: None,
+            array: false,
+        };
+        true
+    }
+    let mut visit = |e: &mut Expr| {
+        use sqlparser::ast::BinaryOperator::{Divide, Minus, Multiply, Plus};
+        if let Expr::BinaryOp {
+            left,
+            op: Plus | Minus | Multiply | Divide,
+            right,
+        } = e
+        {
+            let literal_pair =
+                matches!(left.as_ref(), Expr::Value(_)) && matches!(right.as_ref(), Expr::Value(_));
+            changed |= exact_operand(left, literal_pair);
+            changed |= exact_operand(right, literal_pair);
+        }
+        if let Expr::Cast { data_type, .. } = e {
+            changed |= widen(data_type);
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    if let Some(q) = query {
+        let _ = visit_expressions_mut(q, &mut visit);
+    } else if matches!(
+        statement,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+    ) {
+        let _ = visit_expressions_mut(&mut statement, &mut visit);
+    }
     Ok(if changed {
         statement.to_string()
     } else {
@@ -276,10 +317,15 @@ fn wide_integer_cast_scope() {
         assert!(wide_integer_casts(sql).unwrap().contains("NUMBER("));
     }
     for sql in [
-        "CREATE WAREHOUSE FORECAST",
-        "CREATE TABLE t (a INT DEFAULT CAST('1' AS INT))",
+        "CREATE TABLE t (a INT NOT NULL, b BYTEINT)",
         "INSERT INTO t SELECT 1::INT",
         "WITH t AS (SELECT 1::INT) INSERT INTO x SELECT * FROM t",
+    ] {
+        assert!(wide_integer_casts(sql).unwrap().contains("NUMBER("));
+    }
+    for sql in [
+        "CREATE WAREHOUSE FORECAST",
+        "CREATE TABLE t (a VARCHAR, b NUMBER(9,2))",
     ] {
         assert_eq!(wide_integer_casts(sql).unwrap(), sql);
     }
