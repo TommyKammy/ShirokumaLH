@@ -219,6 +219,11 @@ def run(port, tmp, title):
                 )
                 api.login()
                 other.login()
+                if title == "Models" and os.getenv("LH_MULTI"):
+                    from stage7_models import exercise
+
+                    exercise(c,tmp,origin,api,other,save,fetch,int(os.environ["LH_GENERATION_SIZE"]))
+                    return
                 if title == "Generations" and os.getenv("LH_GENERATION_SIZE"):
                     from stage7_charts import exercise
 

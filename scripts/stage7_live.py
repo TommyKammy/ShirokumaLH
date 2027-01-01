@@ -6,8 +6,8 @@ import sys
 from pathlib import Path
 
 import shirokumalh as lh
+from sales_fixture import load
 from stage3f_restart import admin_token
-from stage6_prune import load
 
 
 def run(port, work, size):
@@ -35,7 +35,7 @@ def run(port, work, size):
                 "scripts/quickstart_bi.py",
                 port,
                 str(work),
-                "Generations",
+                "Models" if os.getenv("LH_MULTI") else "Generations",
             ],
             check=True,
             env=dict(
@@ -44,6 +44,10 @@ def run(port, work, size):
                 LH_GENERATION_SIZE=str(size),
             ),
         )
+        if os.getenv("LH_MULTI"):
+            from stage7_consumers import verify
+
+            verify(port, work, size)
 
 
 if __name__ == "__main__":

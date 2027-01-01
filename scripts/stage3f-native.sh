@@ -182,6 +182,12 @@ if [[ "${1:-}" == --3l-publish ]]; then
   export LH_3L_PUBLISH=1
   set -- --atomic-edge "${2:?before or after}"
 fi
+if [[ "${1:-}" == --7-multi ]]; then
+  [[ -n "$project" && $# == 2 && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_MULTI=1 SHIROKUMA_GENERATIONS="$work/generations"
+  mkdir "$SHIROKUMA_GENERATIONS"
+  set -- --7-live "$2"
+fi
 if [[ "${1:-}" == --7-restart ]]; then
   [[ -n "$project" && ( "${3:-}" == 1000000 || "${3:-}" == 100000000 ) ]] || exit 2
   export LH_GENERATION_RESTART="$3" SHIROKUMA_GENERATIONS="$work/generations"
@@ -500,6 +506,21 @@ if [[ "${1:-}" == --6-mixed ]]; then
   source deploy/native/env.sh
   export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
   PYTHONPATH=clients/python python3 -B scripts/stage6_mixed.py "$edge" "$engine_pid" "$work" "$engine"
+  exit 0
+fi
+if [[ "${1:-}" == --7-parallel ]]; then
+  [[ -n "$project" && $# == 2 ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage7_parallel.py "$edge" "$engine_pid" load "$2"
+  for degree in 4 8 16; do
+    kill -KILL "${pids[1]}" "${pids[0]}"
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    pids=()
+    export SHIROKUMA_TARGET_PARTITIONS="$degree"
+    unset SHIROKUMA_DECODED_CACHE_MIB
+    start engine "$engine" run_engine
+    start edge "$edge" run_edge
+    PYTHONPATH=clients/python python3 -B scripts/stage7_parallel.py "$edge" "${pids[0]}" "$degree" "$2"
+  done
   exit 0
 fi
 if [[ "${1:-}" == --7-live ]]; then
