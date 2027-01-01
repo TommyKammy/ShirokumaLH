@@ -355,3 +355,23 @@ fn wide_integer_cast_scope() {
     assert!(out.contains("'AS INT'"));
     parse_statement(&out).unwrap();
 }
+
+/// Collect unqualified relation references for Native publication CTEs.
+pub fn publication_relations(sql: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let _: std::ops::ControlFlow<()> =
+        sqlparser::ast::visit_relations(&parse_statement(sql)?, |name| {
+            if let Some(parts) = crate::classify::normalize_name(name)
+                && parts.len() == 1
+            {
+                names.extend(parts);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+    Ok(names)
+}
+
+#[test]
+fn publication_relation_scope() {
+    assert_eq!(publication_relations("SELECT 'FACT', x.summary FROM (SELECT * FROM orders) x JOIN GD.S.STOCK ON TRUE /* summary */").unwrap(), ["ORDERS"]);
+}

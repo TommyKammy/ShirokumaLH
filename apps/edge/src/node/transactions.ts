@@ -96,7 +96,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       sql = core.call({op:"wide_integer_casts",sql}).sql;
     }
     if (resolve) {
-      const resolved = resolve(key, sql, !row && !allowed && !operation);
+      const resolved = resolve(key, sql, !row && !allowed && !operation, core);
       if (resolved instanceof Response) return resolved;
       if (resolved !== undefined) {
         busy.add(key);

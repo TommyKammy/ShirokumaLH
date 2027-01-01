@@ -347,11 +347,25 @@ class Session:
             or ";" in sql
         ):
             raise ValueError("expected USE GENERATION or one pinned SELECT")
+        from sqlglot import exp, parse_one
+        from sqlglot.optimizer.scope import traverse_scope
+
+        used = {
+            source.name if source.this.args.get("quoted") else source.name.upper()
+            for scope in traverse_scope(parse_one(sql, read="snowflake"))
+            for source in scope.sources.values()
+            if isinstance(source, exp.Table)
+            and not source.db
+            and isinstance(source.this, exp.Identifier)
+        }
         aliases = ", ".join(
             f"{name} AS (SELECT * FROM GD.S.{table})"
             for name, table in zip(self.history.models, self.tables, strict=True)
+            if name in used
         )
-        return self.cursor.execute(f"WITH {aliases} {sql}").fetchall()
+        return self.cursor.execute(
+            f"WITH {aliases} {sql}" if aliases else sql
+        ).fetchall()
 
 
 @contextmanager

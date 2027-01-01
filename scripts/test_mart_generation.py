@@ -35,6 +35,19 @@ class Tests(unittest.TestCase):
             self.assertEqual(s.execute("USE GENERATION LATEST"), 1)
             self.assertEqual(s.tables, pair(winner))
 
+    def test_bind_only_used_relations(self):
+        from unittest.mock import Mock
+
+        cursor = Mock()
+        with Session(self.h, cursor) as s:
+            s.execute("USE GENERATION 0")
+            s.execute("SELECT 'SUMMARY' FROM (SELECT * FROM FACT) t")
+            sql = cursor.execute.call_args.args[0]
+            self.assertIn("PUB_FACT_", sql)
+            self.assertNotIn("PUB_SUMMARY_", sql)
+            s.execute("SELECT 1")
+            cursor.execute.assert_called_with("SELECT 1")
+
     def test_gc(self):
         with Session(self.h, None) as s:
             s.execute("USE GENERATION 0")

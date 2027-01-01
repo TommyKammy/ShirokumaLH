@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { edgeError } from "../core/wasm";
+import { edgeError, type CoreWasm } from "../core/wasm";
 
 export function generations(root: string, clock = Date.now, busy = new Set<string>(), idleMs = 30 * 60_000) {
   const db = new DatabaseSync(join(root, "history.sqlite"));
@@ -53,7 +53,7 @@ export function generations(root: string, clock = Date.now, busy = new Set<strin
       if ((error as {errcode?:number}).errcode !== 5) console.error("Generation expiry failed",error);
     }
   }, Math.min(60000,idleMs)).unref();
-  function resolve(key: string, sql: string, regular: boolean): Response | string | undefined {
+  function resolve(key: string, sql: string, regular: boolean, core?: CoreWasm): Response | string | undefined {
     const id = digest(key);
     const cmd = sql.trim().replace(/;$/, "").trim();
     const use = /^USE\s+GENERATION\s+(LATEST|[0-9]{1,18})$/i.exec(cmd);
@@ -100,7 +100,10 @@ export function generations(root: string, clock = Date.now, busy = new Set<strin
       if (!Array.isArray(models) || !models.length || models.length>64 ||
           !models.every(x=>typeof x==="string" && /^[A-Z_][A-Z0-9_]{0,62}$/.test(x)) || new Set(models).size!==models.length)
         throw edgeError("COMMIT_CONFLICT","Invalid publication models.");
-      const bindings = models.map(name => `${name} AS (SELECT * FROM GD.S.PUB_${name}_${suffix})`);
+      if (!core) throw edgeError("INTERNAL_ERROR","Missing SQL parser.");
+      const used = new Set(core.call({op:"publication_relations",sql:cmd}).names);
+      const bindings = models.filter(name=>used.has(name)).map(name => `${name} AS (SELECT * FROM GD.S.PUB_${name}_${suffix})`);
+      if (!bindings.length) return cmd;
       return `WITH ${bindings.join(", ")} ${cmd}`;
     } catch (error) {
       if ((error as {errcode?:number}).errcode === 5)

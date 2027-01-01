@@ -699,6 +699,7 @@ export type CoreRequest =
   | { op: "stage_query_plan"; session: string; sql: string }
   | { op: "stage_match"; pattern: string; keys: string[] }
   | { op: "classify_operation"; sql: string }
+  | { op: "publication_relations"; sql: string }
   | { op: "wide_integer_casts"; sql: string }
   | { op: "session_batch"; statements: string[] }
   | { op: "classify"; sql: string }
@@ -832,6 +833,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           : R extends { op: "stage_query_plan" } ? StageQueryPlan
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
+          : R extends { op: "publication_relations" } ? { names: string[] }
           : R extends { op: "wide_integer_casts" } ? { sql: string }
           : R extends { op: "session_batch" } ? { table: string; joinTable?: string | null; deferred?: boolean; keys: string[]; sql: string; read: boolean; insertCheck?: string | null }
           : R extends { op: "classify" }
