@@ -1,5 +1,7 @@
 # 段階5の完了判定と段階6のロードマップ
 
+段階6は[preview.3](../measurements/preview-3.md)、段階7は[PR #155](../measurements/stage-7-06.md)で完了。単一ノードの限界測定は[8-05](stage-8.md)へ移管した。以下は策定時の計画。
+
 [PR #153](https://github.com/TommyKammy/ShirokumaLH/pull/153) の ac10e6c を基準に、個人開発向け単一 Native の段階5を完了とする。対象は Apple Silicon Mac。旧計画の未検証項目は下表の移管先で判定する。00a正式採取は明示承認まで保留。段階3E、Cloudflare本番検証と課金は凍結。
 
 |工程と記録|確認した範囲|未達項目の移管先|

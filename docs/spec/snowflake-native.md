@@ -1,5 +1,11 @@
 # Snowflake互換仕様の追補
 
+## 段階7-07　配布経路
+
+[PR #155](https://github.com/TommyKammy/ShirokumaLH/pull/155) で統合。USING・NATURAL JOINの非修飾キーは結合出力から型を決め、右表などの修飾列には外部結合のNULL拡張を適用する。世代固定時は参照するモデルだけをCTEに展開し、未参照表への権限を要求しない。公開障害試験は台帳の初期化後に停止点を有効化する。
+
+[Quickstart](../../samples/quickstart/PREVIEW.md) の追加2工程だけで専用設定と一時台帳を用意する。固定中は通常のSELECTから利用し、プールへ戻す前に明示解除する。処理中のリセットと設定変更は拒否する。期限切れのCOMMIT・ROLLBACKは設定を復活させない。未解決の制約は[段階8](../plans/stage-8.md)を参照。
+
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
 ## 段階7-06 開発版
