@@ -277,7 +277,7 @@ it("migrates prior policy records and binds suspend/resume to the task identity"
     };
     expect(result.rows[0]?.slice(-4, -2)).toEqual([
       "AUTO",
-      "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET",
+      "HALF_TARGET_WITH_32_KEY_BUDGET",
     ]);
     await change("SUSPEND");
     await change("RESUME");

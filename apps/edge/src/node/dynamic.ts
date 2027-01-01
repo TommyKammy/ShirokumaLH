@@ -251,8 +251,11 @@ export function dynamicPlan(sql: string): Plan | undefined {
       .join(" AND ");
   // Decide within the consuming MERGE. Include both old and live keys on a
   // rebuild so stale groups are removed and missing groups are restored.
+  // For targets larger than the 32-key pushdown budget keep a selective
+  // refresh until the delta itself outgrows that budget. Small targets
+  // retain the original half-coverage reconciliation behavior.
   const refreshKeys = auto
-    ? `WITH LH_DELTA AS (${changed}), LH_FULL AS (SELECT COUNT(*) AS LH_SIZE FROM LH_DELTA HAVING COUNT(*)>0 AND COUNT(*)*2 >= (SELECT COUNT(*) FROM ${target}))
+    ? `WITH LH_DELTA AS (${changed}), LH_FULL AS (SELECT COUNT(*) AS LH_SIZE FROM LH_DELTA HAVING COUNT(*)>0 AND COUNT(*)*2 >= (SELECT CASE WHEN COUNT(*) BETWEEN 33 AND 65 THEN 66 ELSE COUNT(*) END FROM ${target}))
     SELECT * FROM LH_DELTA
     UNION SELECT ${qualified("")} FROM ${target} WHERE EXISTS (SELECT 1 FROM LH_FULL)
     UNION SELECT ${qualified("")} FROM ${source} WHERE EXISTS (SELECT 1 FROM LH_FULL)`
@@ -262,7 +265,7 @@ export function dynamicPlan(sql: string): Plan | undefined {
     guard?: string,
   ) => `CREATE TASK ${name} WAREHOUSE = ${warehouse} SCHEDULE = '${minutes} MINUTES'${when} AS MERGE INTO ${target} t USING (SELECT ${qualified("k.")},${columns.map((c) => "o." + c).join(",")}${guard ? ", (" + guard + ") AS LH_PARENT_PENDING" : ""} FROM (${refreshKeys}) k LEFT JOIN (${aggregate}) o ON ${same("k", "o")}) s ON ${same("t", "s")}
      WHEN MATCHED AND s.${count} IS NULL THEN DELETE
-     WHEN MATCHED THEN UPDATE SET ${columns.map((c) => c + "=s." + c).join(",")}
+     WHEN MATCHED AND (${columns.map((c) => `(t.${c}<>s.${c} OR (t.${c} IS NULL AND s.${c} IS NOT NULL) OR (t.${c} IS NOT NULL AND s.${c} IS NULL))`).join(" OR ")}) THEN UPDATE SET ${columns.map((c) => c + "=s." + c).join(",")}
      WHEN NOT MATCHED AND s.${count} IS NOT NULL THEN INSERT (${[...groupKeys, ...columns].join(",")}) VALUES (${[...groupKeys, ...columns].map((c) => "s." + c).join(",")})`;
   const plan: Plan = [
     ...streams.map((s, j) => `CREATE STREAM ${s} ON TABLE ${sources[j]}`),
@@ -342,11 +345,13 @@ export async function executeDynamic(
         row.push(
           "FULL",
           input?.adaptive ? "AUTO" : "INCREMENTAL",
-          input?.adaptive
-            ? "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET"
-            : String(input?.source).includes(",")
-              ? "UNION_OF_PARENT_STREAM_KEYS"
-              : "DISTINCT_STREAM_KEYS",
+          input?.adaptive === 2
+            ? "HALF_TARGET_WITH_32_KEY_BUDGET"
+            : input?.adaptive
+              ? "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET"
+              : String(input?.source).includes(",")
+                ? "UNION_OF_PARENT_STREAM_KEYS"
+                : "DISTINCT_STREAM_KEYS",
           input?.source ?? null,
           input?.lineage ?? null,
         );
@@ -458,7 +463,7 @@ export async function executeDynamic(
     registeredId = row[12];
     db.prepare(
       "INSERT OR REPLACE INTO dynamic_inputs(task_id,source,lineage,minutes,adaptive) VALUES(?,?,?,?,?)",
-    ).run(row[12], sources.join(","), lineage, minutes, Number(auto));
+    ).run(row[12], sources.join(","), lineage, minutes, auto ? 2 : 0);
     db.prepare("INSERT OR REPLACE INTO dynamic_tasks VALUES(?,?)").run(
       target,
       row[12],
