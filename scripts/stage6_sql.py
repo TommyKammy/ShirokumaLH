@@ -83,3 +83,7 @@ if __name__ == "__main__":
         ]:
             cursor.execute(sql)
         gap(cursor)
+        if len(sys.argv) == 3:
+            from stage6_bike import verify
+
+            verify(cursor, sys.argv[2])
