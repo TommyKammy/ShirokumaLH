@@ -740,6 +740,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 受付後24時間を過ぎても監査に結果が届かない場合、履歴には `UNKNOWN`（`AUDIT_RESULT_PENDING`）と表示する。同じイベントの結果が後で記録されれば結果を優先する。監査の表示によって操作台帳の状態は変更しない。
 
+開発版の単一 Native は、通常の SELECT の `PROFILE` に独自の [edge 区間計測](../measurements/stage-6-01.md) を追加する。エンジン実行と結果キャッシュ命中を区別し、未計測時は省略する。静的計画には含めない。
+
 履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
 
 `INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER` は名前付き引数 `USER_NAME`、`QUERY_ID`、`RESULT_LIMIT` を受け付ける。`QUERY_ID` は単一の文字列リテラルで、直近7日の期間・既存の認可条件・指定した利用者名に加えてクエリ ID の完全一致を適用した後で `RESULT_LIMIT`（既定100、1〜10000）による件数制限を行う。`QUERY_HISTORY` と `QUERY_HISTORY_BY_WAREHOUSE` は `QUERY_ID` を受け付けない。認可は従来どおりで、権限のない他人の履歴は返さない。

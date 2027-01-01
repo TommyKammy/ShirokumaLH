@@ -1,3 +1,4 @@
+import type { EdgeTiming } from "../query/timing";
 // ウェアハウスのDOの、文を実行に移す門（段階0の計画07。仕様書 §4.3の13「ウェアハウスで実行する文」）。
 //
 // 文は (1) 同時実行の枠を待つ（キュー） → (2) エンジン（Container）が動いているのを確かめる → (3) 認可を確定する
@@ -195,6 +196,7 @@ export type GateResult =
       request: WarehouseRequest;
       response: Response;
       version: number;
+      timing?: EdgeTiming;
       profile?: string;
       /** 結果キャッシュのヒット。新しいIDの保存に使う内部情報で、公開応答には出さない。 */
       cache?: {
@@ -239,6 +241,8 @@ interface Run {
   clientRequestId?: string;
   /** WarehouseGate.submitを通る通常SQL。AI・内部読み取り・書き込みと分ける。 */
   normalSql?: boolean;
+  startedAt?: number;
+  sentAt?: number;
   /** 問い合わせID（エンジンでの中断に使う）。 */
   id: string;
   /** `ABORT ALL QUERIES` で中断する。 */
@@ -615,7 +619,7 @@ export class WarehouseGate {
     const ticket = ++this.arrivals;
     const run: Run = {
       id: crypto.randomUUID(), abort: new AbortController(), sent: false,
-      normalSql: true, session: envelope.session,
+      normalSql: true, session: envelope.session, startedAt: performance.now(),
       ...(envelope.clientRequestId === undefined ? {} : { clientRequestId: envelope.clientRequestId }),
     };
     if (actor) run.actor = actor;
@@ -649,6 +653,9 @@ export class WarehouseGate {
       if (hit) {
         checkDeadline(run.deadlineMs, this.now);
         throwIfAborted(run);
+        if (hit.kind === "engine" && run.startedAt !== undefined) {
+          hit.timing = { source: "result_cache", lookup_ms: Math.round(performance.now() - run.startedAt) };
+        }
         return hit;
       }
     }
@@ -687,6 +694,7 @@ export class WarehouseGate {
     if (!this.limitKnown) await this.loadLimit();
     throwIfAborted(run);
     checkDeadline(run.deadlineMs, this.now);
+    const queuedAt = performance.now();
     run.queuedSince = this.now();
     const queuedMs = this.queuedTimeoutMs(session);
     const queueDeadline = queuedMs > 0 ? run.queuedSince + queuedMs : undefined;
@@ -697,6 +705,7 @@ export class WarehouseGate {
       timeoutError: limit.timeoutError,
       signal: run.abort.signal,
     });
+    const acquiredAt = performance.now();
     let released = false;
     let leased = false;
     let completed = false;
@@ -740,6 +749,7 @@ export class WarehouseGate {
       }
       throwIfAborted(run);
       checkDeadline(run.deadlineMs, this.now);
+      const admissionAt = performance.now();
       let admitted = await admit(false, size);
       if (binding.auditNamespace && admitted.kind === "probe" && this.account.auditNamespace) {
         // 監査の書き出しを待った後に権限を取り直す。古い束縛では送信しない。
@@ -757,6 +767,15 @@ export class WarehouseGate {
       // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
       // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
+      const receivedAt = performance.now();
+      const timing: EdgeTiming | undefined = run.startedAt !== undefined && run.sentAt !== undefined ? {
+        source: "engine",
+        preflight_ms: Math.round(queuedAt - run.startedAt),
+        queue_ms: Math.round(acquiredAt - queuedAt),
+        setup_ms: Math.round(admissionAt - acquiredAt),
+        admission_ms: Math.round(run.sentAt - admissionAt),
+        engine_wait_ms: Math.round(receivedAt - run.sentAt),
+      } : undefined;
       const resultProfile = await this.profileFromResponse(response, size, run.id, run.deadlineMs);
       completed = true;
       const held = size;
@@ -768,6 +787,7 @@ export class WarehouseGate {
         request: admitted.request,
         response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
         version: admitted.version,
+        ...(timing && { timing }),
         ...(resultProfile !== null ? { profile: resultProfile } : {}),
       };
     } catch (e) {
@@ -1866,6 +1886,7 @@ export class WarehouseGate {
           this.now(),
         );
         run.sent = true;
+        run.sentAt = performance.now();
         return this.engine.execute(size, {
           ...request,
           timeout_ms: remaining.timeoutMs,
@@ -1891,7 +1912,7 @@ export class WarehouseGate {
               toolDeadline,
               this.now(),
             );
-        if (w.run) w.run.sent = true;
+        if (w.run) { w.run.sent = true; w.run.sentAt = performance.now(); }
         return this.engine.execute(size, {
           ...request,
           ...(remaining === undefined ? {} : {
@@ -1903,6 +1924,7 @@ export class WarehouseGate {
       });
       return { kind: "started", response, request, version };
     }
+    if (w.run) w.run.sentAt = performance.now();
     return { kind: "started", response: this.engine.execute(size, request), request, version };
   }
 
