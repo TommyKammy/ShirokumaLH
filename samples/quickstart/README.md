@@ -2,7 +2,7 @@
 
 Docker上にPostgreSQL、Lakekeeper、SeaweedFSを起動し、ホスト上のRustエンジンとNode Edgeを通じてIcebergを操作します。デモは一回完結型で、終了時に専用Composeプロジェクトとデータを削除します。Cloudflare、Snowflake、外部アカウントの設定は不要です。
 
-4工程を固定版でまとめて確認する場合は[プレビューの手順](PREVIEW.md)を使います。以下は個別に試す手順です。
+6工程を固定版でまとめて確認する場合は[プレビューの手順](PREVIEW.md)を使います。以下は個別に試す手順です。
 
 ## 初回の準備
 
