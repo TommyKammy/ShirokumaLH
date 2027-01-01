@@ -1,5 +1,6 @@
 """Local column graph and bounded SQL quality checks for Native Workbench."""
 
+import json
 import re
 
 import sqlglot
@@ -151,3 +152,51 @@ def run_checks(cursor, sources, nodes, checks):
     cursor.execute("ALTER SESSION SET USE_CACHED_RESULT=TRUE")
     rules = [inspect_rule(cursor, **spec)[0] for spec in checks]
     return {"version": 1, "sources": sources, "nodes": nodes, "rules": rules}
+
+
+def dynamic_nodes(rows, definitions, sources):
+    """Convert SHOW DYNAMIC TABLES to edges in caller-declared build order.
+
+    definitions maps a fully qualified model to its (task ID, creation query ID).
+    COUNT(*) row dependencies conservatively include every declared input column.
+    """
+    known = list(sources)
+    nodes = []
+    for table, (task_id, qid) in definitions.items():
+        db, schema, model = name(table, 3).split(".")
+        matches = [
+            row
+            for row in rows
+            if tuple(row[:3]) == ("LH_DT_" + model, db, schema) and row[12] == task_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("missing or replaced dynamic task")
+        edges = json.loads(matches[0][-1])
+        if not edges:
+            raise ValueError("empty lineage")
+        outputs = []
+        for alias, parents in edges.items():
+            inputs = []
+            for parent in parents:
+                if parent.endswith(".*"):
+                    members = [s for s in known if s.startswith(parent[:-1])]
+                    if not members:
+                        raise ValueError("missing source columns")
+                    inputs.extend(members)
+                elif parent in known:
+                    inputs.append(parent)
+                else:
+                    raise ValueError("unknown dynamic input")
+            column = table + "." + name(alias)
+            outputs.append(column)
+            nodes.append(
+                {
+                    "column": column,
+                    "inputs": list(dict.fromkeys(inputs)),
+                    "kind": "DYNAMIC",
+                    "queryId": checked_id(qid),
+                }
+            )
+        known.extend(outputs)
+    graph(nodes, sources)
+    return nodes

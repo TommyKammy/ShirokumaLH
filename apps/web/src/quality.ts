@@ -31,7 +31,7 @@ export function parseReport(text: string) {
   const done = new Set(d.sources);
   for (const n of d.nodes) {
     check(
-      ["VIEW", "CTAS", "dbt"].includes(n.kind) &&
+      ["VIEW", "CTAS", "dbt", "DYNAMIC"].includes(n.kind) &&
         Array.isArray(n.inputs) &&
         n.inputs.length > 0 &&
         n.inputs.length <= 32 &&
