@@ -28,3 +28,20 @@ it("selects the caller and ID before the history limit", () => {
     "USER_NAME => 'ME', QUERY_ID => 'abc', RESULT_LIMIT",
   );
 });
+it("distinguishes key-only changes, sibling outputs and malformed graphs", () => {
+  const d = structuredClone(report);
+  d.rules[0]!.key = "D.S.V.A";
+  expect(impact(parseReport(JSON.stringify(d)), "D.S.T.A").rules).toHaveLength(1);
+  const bad = (value: unknown) => expect(() => parseReport(JSON.stringify(value))).toThrow();
+  for (const opts of [
+    { bounds: 1 },
+    { kind: "range", reference: undefined, bounds: [2, 1] },
+    { key: "D.S.T.A" },
+    { queryId: "'" },
+  ])
+    bad({ ...d, rules: [{ ...d.rules[0], ...opts }] });
+  bad({ ...d, nodes: [...d.nodes, d.nodes[0]] });
+  bad({ ...d, sources: [...d.sources, "bad"] });
+  bad({ ...d, nodes: [{ ...d.nodes[0], inputs: ["D.S.V.B"] }, d.nodes[1]] });
+  expect(historySql(true, "QUERY_HISTORY", "ME", false, "abc")).not.toContain("QUERY_ID =>");
+});

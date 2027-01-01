@@ -12,6 +12,9 @@ class Checks(unittest.TestCase):
         )
         for sql in [
             "SELECT * FROM D.S.T",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM D.S.OTHER WHERE id=1) THEN a END AS c FROM D.S.T",
+            "SELECT a FROM D.S.FUNC(1)",
+            "SELECT a AS x,b AS X FROM D.S.T",
             "SELECT a FROM D.S.T JOIN x USING(a)",
             'SELECT "a" FROM D.S.T',
             "SELECT a FROM D.S.T;SELECT b FROM D.S.T",
@@ -55,6 +58,25 @@ class Checks(unittest.TestCase):
                     ).fetchall(),
                     expected,
                 )
+
+    def test_contract(self):
+        for kind, opts in [
+            ("range", {}),
+            ("range", {"bounds": [0, 2**53]}),
+            ("reference", {}),
+            ("unique", {"bounds": [1, 2]}),
+        ]:
+            with self.assertRaises(ValueError):
+                check_sql("D.S.T", "K", "C", kind, **opts)
+        with self.assertRaises(ValueError):
+            check_sql("D.S.T", "K", "A" * 129, "required")
+        with self.assertRaises(ValueError):
+            run_checks(
+                None,
+                ["D.S.T.A"],
+                projection("D.S.V", "VIEW", "SELECT a FROM D.S.X", "q"),
+                [{}],
+            )
 
     def test_sample(self):
         with duckdb.connect() as db:

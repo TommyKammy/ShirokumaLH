@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -90,9 +91,53 @@ def run(port, work):
         c.execute("CREATE DATABASE GD")
         c.execute("CREATE SCHEMA GD.S")
         c.execute("USE SCHEMA GD.S")
+        local = runpy.run_path(str(Path(__file__).with_name("stage3f-native.py")))[
+            "local_api"
+        ]
+        local(
+            port,
+            "POST",
+            "/v1/dev/users",
+            {
+                "name": "QA_READER",
+                "subject": "quality-reader",
+                "no_secondary_roles": True,
+            },
+            token,
+        )
+        c.execute("CREATE ROLE QA_READ")
+        c.execute("GRANT ROLE QA_READ TO USER QA_READER")
+        c.execute("GRANT USAGE ON WAREHOUSE WH TO ROLE QA_READ")
         load(c, 10_000_000, 20)
         nodes = prepare(c, port, token, work)
         verify(c, db, nodes, work)
+        reader = local(port, "POST", "/v1/sessions", {"user": "QA_READER"})["token"]
+        qid = checked_id(
+            json.loads((work / "quality.json").read_text())["rules"][0]["queryId"]
+        )
+        with lh.connect(f"http://localhost:{port}", token=reader) as conn2:
+            other = conn2.cursor()
+            other.execute("USE ROLE QA_READ")
+            other.execute("USE WAREHOUSE WH")
+            assert other.execute("SELECT 1").fetchone() == (1,)
+            assert (
+                other.execute(
+                    f"SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'QA_READER', QUERY_ID => '{qid}'))"
+                ).fetchall()
+                == []
+            )
+            try:
+                other.execute(f"SELECT * FROM TABLE(RESULT_SCAN('{qid}'))").fetchall()
+            except lh.Error as error:
+                print("reader rejection", error.code, flush=True)
+                assert error.code in {
+                    "OBJECT_NOT_FOUND",
+                    "ACCESS_DENIED",
+                    "INSUFFICIENT_PRIVILEGES",
+                }
+            else:
+                raise AssertionError("another user read saved results")
+            print("PASS isolation", flush=True)
 
 
 def verify(c, db, nodes, work):
@@ -152,7 +197,7 @@ def verify(c, db, nodes, work):
         print("PASS", rule["target"], rule["kind"], rule["count"], flush=True)
     for qid in {checked_id(item["queryId"]) for item in nodes + rules}:
         assert c.execute(
-            f"SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => '{qid}'))"
+            f"SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'ADMIN', QUERY_ID => '{qid}'))"
         ).fetchall() == [(qid,)]
     (work / "quality.json").write_text(json.dumps(report))
     print("PASS quality report", flush=True)

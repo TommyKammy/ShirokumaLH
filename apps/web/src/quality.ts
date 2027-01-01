@@ -50,6 +50,7 @@ export function parseReport(text: string) {
         ["required", "unique", "reference", "range"].includes(r.kind),
     );
     check(r.kind === "reference" ? known.has(r.reference!) : r.reference === undefined);
+    if (r.kind !== "range") check(r.bounds === undefined);
     if (r.kind === "range")
       check(
         Array.isArray(r.bounds) &&
@@ -114,8 +115,8 @@ export function qualityView(v: View) {
       check(f.size <= 1048576);
       const d = parseReport(await f.text());
       if (id !== seq || v.signal.aborted) return;
-      reports.set(v.client, { scope, data: d });
       render(d);
+      reports.set(v.client, { scope, data: d });
     } catch {
       if (id === seq) {
         const e = el("p", "", "レポートを読み込めません。形式・列の依存順・容量（1 MB以内）を確認してください。");

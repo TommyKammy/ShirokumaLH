@@ -1,6 +1,7 @@
 // Disposable local Native stack only. Use the development session instead of OIDC.
 import AxeBuilder from "@axe-core/playwright";
 import { chromium } from "playwright";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
 const port = process.argv[2];
@@ -53,6 +54,15 @@ try {
   await page.goto(url);
   await btn("品質とリネージュ").click();
   const f = page.locator("input[type=file]");
+  const report = JSON.parse(readFileSync(process.argv[3], "utf8"));
+  const bad = structuredClone(report);
+  bad.rules[0].bounds = 1;
+  await f.setInputFiles({
+    name: "invalid.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(bad)),
+  });
+  await page.getByText(/レポートを読み込めません/).waitFor();
   await f.setInputFiles(process.argv[3]);
   await page.getByText("要確認 5 / 6 検査").waitFor();
   await inspect("quality");
@@ -76,6 +86,8 @@ try {
   await btn("生成SQL").last().click();
   await btn("照会する").click();
   await page.locator(".inspector").waitFor();
+  await btn("全履歴に戻る").click();
+  await btn("全履歴に戻る").waitFor({ state: "hidden" });
   // Last step on this disposable stack. The whole dbt view fails to bind.
   await sql("ALTER TABLE GD.S.ORDER_COPY RENAME COLUMN qty TO qty_old");
   for (const column of ["quantity", "product_id"])
