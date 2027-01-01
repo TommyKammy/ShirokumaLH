@@ -104,8 +104,13 @@ def setup(c, count):
     old = verify(c, "initial")
     action(c, "RET", "SUSPEND")
     c.execute("DELETE FROM refunds WHERE category='Books'")
-    start = time.monotonic()
+    action(c, "FACT", "SUSPEND")
     c.execute("UPDATE mart_sales SET units=11 WHERE id=0")
+    assert c.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT sold_month,category FROM fact_lh_changes) d"
+    ).fetchone() == (1,)
+    start = time.monotonic()
+    action(c, "FACT", "RESUME")
     wait(
         c,
         "SELECT kinds FROM fact WHERE sold_month=DATE '2024-01-01' AND category='Books'",
@@ -122,6 +127,31 @@ def setup(c, count):
     assert c.execute(READ).fetchall() == old
     (WORK / "old").write_text(repr(old))
     print("PASS stopped parent; child pending", flush=True)
+
+
+def check_boundary(c):
+    # Only this disposable probe deliberately removes a target group.
+    c.execute("CREATE TABLE sample_keys(k BIGINT,v BIGINT)")
+    c.execute("INSERT INTO sample_keys VALUES (1,0),(2,0),(3,0),(4,0),(5,0)")
+    c.execute(
+        DDL.format("probe").replace("WH AS", "WH REFRESH_MODE=AUTO AS")
+        + "SELECT k,COUNT(*) AS n,SUM(v) AS total FROM GD.S.SAMPLE_KEYS GROUP BY k"
+    )
+    action(c, "PROBE", "SUSPEND")
+    c.execute("DELETE FROM probe WHERE k=5")
+    c.execute("UPDATE sample_keys SET v=1 WHERE k=1")
+    action(c, "PROBE", "RESUME")
+    wait(c, "SELECT total FROM probe WHERE k=1", [(1,)])
+    assert c.execute("SELECT COUNT(*) FROM probe").fetchone() == (4,)
+    action(c, "PROBE", "SUSPEND")
+    c.execute("UPDATE sample_keys SET v=2 WHERE k<=2")
+    action(c, "PROBE", "RESUME")
+    wait(
+        c,
+        "SELECT * FROM probe ORDER BY k",
+        [(1, 1, 2), (2, 1, 2), (3, 1, 0), (4, 1, 0), (5, 1, 0)],
+    )
+    print("PASS AUTO incremental 1/4, full 2/4", flush=True)
 
 
 def resume(c):
@@ -187,6 +217,7 @@ def resume(c):
         ).fetchall() == [(qid,)]
     (WORK / "quality.json").write_text(json.dumps(report))
     print("PASS dynamic lineage and quality", flush=True)
+    check_boundary(c)
 
 
 if __name__ == "__main__":
