@@ -76,6 +76,9 @@ def check_bundle(archive):
             "README.md",
             "scripts/quickstart.sh",
             "scripts/preview-check.sh",
+            "scripts/quickstart_publication.py",
+            "scripts/mart_generation.py",
+            "scripts/sales_fixture.py",
             "samples/quickstart/analysis.ipynb",
         ]:
             require(bundle.getmember(f"{name}/{path}").isfile(), path)

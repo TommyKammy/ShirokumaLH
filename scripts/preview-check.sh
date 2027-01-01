@@ -48,7 +48,7 @@ uv pip sync --python "$SUPERSET_PYTHON" samples/quickstart/locks/superset.txt
 uv pip install --python "$SUPERSET_PYTHON" --no-deps --no-build-isolation --offline clients/bi
 uv pip check --python "$SUPERSET_PYTHON"
 "$SUPERSET_PYTHON" -I -B scripts/preview_env.py superset
-for mode in demo-test demo-python demo-dbt demo-bi; do
+for mode in demo-test demo-python demo-dbt demo-bi demo-numeric demo-generation; do
   bash scripts/quickstart.sh "$mode"
   echo "PASS preview $mode"
 done
