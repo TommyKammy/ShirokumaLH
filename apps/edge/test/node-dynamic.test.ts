@@ -12,7 +12,7 @@ it("limits Native refresh to a single grouped definition", () => {
     ddl + "; DROP TABLE D.S.SRC",
     ddl.replace("60", "59"),
     ddl.replace("BY K", "BY V"),
-    ddl.replace("SUM", "AVG"),
+    ddl.replace("SUM", "MEDIAN"),
   ])
     expect(() => dynamicPlan(sql)).toThrow();
   expect(dynamicPlan("SELECT 1")).toBeUndefined();
@@ -211,4 +211,37 @@ it("unregisters failed RESUME on HTTP errors and exceptions", async () => {
       db.close();
     }
   }
+});
+
+it("uses ordered composite keys and preserves right-side NULLs in left joins", () => {
+  const sql = pair
+    .replace("a.k,", "a.k,a.j,")
+    .replace(
+      " SUM(a.net-b.net)",
+      " AVG(b.net) AS discount, COUNT(DISTINCT a.net)",
+    )
+    .replace(" JOIN ", " LEFT JOIN ")
+    .replace("b.k GROUP BY a.k", "b.k AND a.j=b.j GROUP BY a.k,a.j");
+  const plan = dynamicPlan(sql)!;
+  expect(plan[2]).toContain("LEFT JOIN D.S.Y B ON A.K=B.K AND A.J=B.J");
+  expect(plan[3]).toContain("t.J IS NULL AND s.J IS NULL");
+  expect(plan[3]).toContain("COUNT(DISTINCT A.NET)");
+  expect(JSON.parse(plan.model!.lineage).DISCOUNT[0]).toBe("D.S.Y.NET");
+  for (const bad of [
+    sql.replace("a.j=b.j", "a.j=b.k"),
+    sql.replace("a.j,", "a.k,"),
+    sql.replace("DISTINCT ", ""),
+    sql.replace("a.k,a.j,", "a.j,a.k,"),
+  ])
+    expect(() => dynamicPlan(bad)).toThrow();
+});
+it("makes full reconciliation opt-in and changes state only through registered tasks", () => {
+  const plan = dynamicPlan(ddl.replace("W AS", "W REFRESH_MODE=AUTO AS"))!;
+  expect(plan.model!.auto).toBe(true);
+  expect(plan[2]).toContain("COUNT(*)*2");
+  expect(plan[2]).toContain("FROM D.S.SRC WHERE EXISTS");
+  for (const action of ["SUSPEND", "RESUME"])
+    expect(dynamicPlan("ALTER DYNAMIC TABLE D.S.DT " + action)).toEqual([
+      "ALTER TASK D.S.LH_DT_DT " + action,
+    ]);
 });
