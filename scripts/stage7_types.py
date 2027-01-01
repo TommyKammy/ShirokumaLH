@@ -409,6 +409,10 @@ def integer_storage(c):
             "SELECT 9223372036854775807 + 1, 4000000000 * 4000000000"
         ).fetchone() != (Decimal(2**63), Decimal(16 * 10**18)):
             raise AssertionError("literal arithmetic")
+        if c.execute(
+            "SELECT n1 % ('2'), n1 + (-'2') FROM wide_store WHERE n1>0"
+        ).fetchone() != (Decimal(1), Decimal(high - 2)):
+            raise AssertionError("nested integer operands")
         print("GAP 30 30 PASS", flush=True)
     finally:
         c.execute("RESET PUBLICATION SESSION")

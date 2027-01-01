@@ -251,6 +251,19 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
         Statement::Query(q) => Some(q.as_mut()),
         _ => None,
     };
+    fn operand(mut expr: &mut Expr) -> &mut Expr {
+        use sqlparser::ast::UnaryOperator;
+        loop {
+            match expr {
+                Expr::Nested(inner)
+                | Expr::UnaryOp {
+                    op: UnaryOperator::Plus | UnaryOperator::Minus,
+                    expr: inner,
+                } => expr = inner,
+                _ => return expr,
+            }
+        }
+    }
     fn exact_operand(expr: &mut Expr, literal_pair: bool) -> bool {
         use sqlparser::ast::{CastKind, Value};
         let Expr::Value(v) = expr else { return false };
@@ -275,15 +288,16 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
         true
     }
     let mut visit = |e: &mut Expr| {
-        use sqlparser::ast::BinaryOperator::{Divide, Minus, Multiply, Plus};
+        use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
         if let Expr::BinaryOp {
             left,
-            op: Plus | Minus | Multiply | Divide,
+            op: Plus | Minus | Multiply | Divide | Modulo,
             right,
         } = e
         {
-            let literal_pair =
-                matches!(left.as_ref(), Expr::Value(_)) && matches!(right.as_ref(), Expr::Value(_));
+            let left = operand(left);
+            let right = operand(right);
+            let literal_pair = matches!(left, Expr::Value(_)) && matches!(right, Expr::Value(_));
             changed |= exact_operand(left, literal_pair);
             changed |= exact_operand(right, literal_pair);
         }
@@ -296,7 +310,7 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
         let _ = visit_expressions_mut(q, &mut visit);
     } else if matches!(
         statement,
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
     ) {
         let _ = visit_expressions_mut(&mut statement, &mut visit);
     }
@@ -319,6 +333,9 @@ fn wide_integer_cast_scope() {
     for sql in [
         "CREATE TABLE t (a INT NOT NULL, b BYTEINT)",
         "INSERT INTO t SELECT 1::INT",
+        "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET a=CAST(s.x AS INT)",
+        "SELECT a % (-'2') FROM t",
+        "SELECT x + (('2')) FROM t",
         "WITH t AS (SELECT 1::INT) INSERT INTO x SELECT * FROM t",
     ] {
         assert!(wide_integer_casts(sql).unwrap().contains("NUMBER("));
