@@ -1,11 +1,5 @@
 # Snowflake互換仕様
 
-## 段階7統合版とpreview.4の適用範囲
-
-単一Nativeの現行差分は[仕様追補](snowflake-native.md)を優先する。整数別名の既定はLONGのまま。通常セッションで `ALTER SESSION SET INTEGER_MODE = 'NUMBER38'` を実行すると対象の整数列と変換をNUMBER(38,0)で処理する。[Snowflakeの整数別名](https://docs.snowflake.com/en/sql-reference/data-types-numeric)は標準で38桁となるため、既定の挙動に差がある。既存列の自動移行は行わない。
-
-`USE GENERATION LATEST`、番号指定、`UNSET GENERATION`、`RESET PUBLICATION SESSION` は独自拡張。専用マートの読取りを固定できる。独立した任意のSELECT間や外部Icebergクライアントへの同一時点保証はない。以下の段階別数値は当時の記録とする。
-
 | 項目 | 内容 |
 |---|---|
 | 状態 | 確定（段階0 計画02、2026-11-29）。以後の変更は下の「更新の規則」に従い、コアの型・判定・テストと同じPRで直す |

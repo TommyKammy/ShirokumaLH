@@ -1,5 +1,11 @@
 # Snowflake互換仕様の追補
 
+## 段階7統合版とpreview.4の適用範囲
+
+整数別名の既定はLONGのまま。通常セッションで `ALTER SESSION SET INTEGER_MODE = 'NUMBER38'` を実行すると対象の整数列と変換をNUMBER(38,0)で処理する。[Snowflakeの整数別名](https://docs.snowflake.com/en/sql-reference/data-types-numeric)は標準で38桁となるため、既定の挙動に差がある。既存列の自動移行は行わない。
+
+`USE GENERATION LATEST`、番号指定、`UNSET GENERATION`、`RESET PUBLICATION SESSION` は独自拡張。専用マートの読取りを固定できる。独立した任意のSELECT間や外部Icebergクライアントへの同一時点保証はない。以下の段階別数値は当時の記録とする。
+
 ## 段階7-07　配布経路
 
 [PR #155](https://github.com/TommyKammy/ShirokumaLH/pull/155) で統合。USING・NATURAL JOINの非修飾キーは結合出力から型を決め、右表などの修飾列には外部結合のNULL拡張を適用する。世代固定時は参照するモデルだけをCTEに展開し、未参照表への権限を要求しない。公開障害試験は台帳の初期化後に停止点を有効化する。
