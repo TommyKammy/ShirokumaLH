@@ -366,7 +366,7 @@ export async function executeDynamic(
   }
   const { auto, sources, lineage, minutes, statement } =
     plan.model ?? unsupported();
-  const source = sources[0]!;
+
   const target = plan.at(-1)!.split(" ")[2]!;
   const seen = new Set<string>();
   const cursors = new Set<string>();
@@ -404,26 +404,22 @@ export async function executeDynamic(
           "Dynamic source task was removed or replaced.",
         );
     }
-    if (sources.length === 2) {
-      const guard = [...cursors]
-        .map((s) => `SYSTEM$STREAM_HAS_DATA('${s}')`)
-        .join(" OR ");
-      // Do not materialize an already stale pair, even on the first CTAS.
-      const response = await child(`SELECT (${guard}) AS LH_PARENT_PENDING`);
-      if (!response.ok) return response;
-      const state = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
-      if (state.numRows !== 1 || state.getChildAt(0)?.get(0) !== false)
-        throw edgeError(
-          "COMMIT_CONFLICT",
-          "Refresh the dynamic parents before creating this join.",
-        );
-      plan = [...plan];
-      plan[3] = statement(guard);
-    }
-    if (sources.length === 1) {
-      plan = [...plan];
-      plan[2] = plan[2]!.replace(/SCHEDULE = '[^']+'/, "AFTER " + task(source));
-    }
+    // A suspended child may miss its parent completion. Keep its own schedule
+    // so an unconsumed child stream can catch up without a new parent write.
+    const guard = [...cursors]
+      .map((s) => `SYSTEM$STREAM_HAS_DATA('${s}')`)
+      .join(" OR ");
+    // Do not materialize an already stale child, even on the first CTAS.
+    const response = await child(`SELECT (${guard}) AS LH_PARENT_PENDING`);
+    if (!response.ok) return response;
+    const state = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
+    if (state.numRows !== 1 || state.getChildAt(0)?.get(0) !== false)
+      throw edgeError(
+        "COMMIT_CONFLICT",
+        "Refresh the dynamic parents before creating this child.",
+      );
+    plan = [...plan];
+    plan[1 + sources.length] = statement(guard);
   }
   const created: string[] = [];
   let registeredId: string | undefined;

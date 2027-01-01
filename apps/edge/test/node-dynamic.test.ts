@@ -245,3 +245,57 @@ it("makes full reconciliation opt-in and changes state only through registered t
       "ALTER TASK D.S.LH_DT_DT " + action,
     ]);
 });
+
+it("migrates prior policy records and binds suspend/resume to the task identity", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(
+    "CREATE TABLE dynamic_inputs(task_id TEXT PRIMARY KEY,source TEXT NOT NULL,lineage TEXT NOT NULL,minutes INTEGER NOT NULL); INSERT INTO dynamic_inputs VALUES('old','D.S.T','{}',1)",
+  );
+  let id = "created";
+  const calls: string[] = [];
+  const responder = async (sql: string) => {
+    calls.push(sql);
+    return Response.json({
+      columns: [{ name: "NAME", type: "VARCHAR" }],
+      rows: [["LH_DT_DT", "D", "S", ...Array(9).fill(null), id]],
+    });
+  };
+  const execute = (sql: string) =>
+    executeDynamic(db, dynamicPlan(sql)!, responder, responder);
+  const change = (action: string) =>
+    execute("ALTER DYNAMIC TABLE D.S.DT " + action);
+  try {
+    await expect(change("RESUME")).rejects.toThrow("not found");
+    expect(
+      db
+        .prepare("SELECT adaptive FROM dynamic_inputs WHERE task_id='old'")
+        .get()?.adaptive,
+    ).toBe(0);
+    await execute(ddl.replace("W AS", "W REFRESH_MODE=AUTO AS"));
+    const result = (await (await execute("SHOW DYNAMIC TABLES")).json()) as {
+      rows: string[][];
+    };
+    expect(result.rows[0]?.slice(-4, -2)).toEqual([
+      "AUTO",
+      "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET",
+    ]);
+    await change("SUSPEND");
+    await change("RESUME");
+    id = "other";
+    for (const op of ["SUSPEND", "RESUME"])
+      await expect(change(op)).rejects.toThrow("not found");
+    expect(calls.filter((s) => s.startsWith("ALTER TASK"))).toHaveLength(3);
+  } finally {
+    db.close();
+  }
+});
+it("supports four grouped keys but rejects a fifth", () => {
+  for (const keys of ["A,B,C,D", "A,B,C,D,E"]) {
+    const plan = () =>
+      dynamicPlan(
+        ddl.replace("SELECT K", "SELECT " + keys).replace("BY K", "BY " + keys),
+      );
+    if (keys.endsWith("E")) expect(plan).toThrow();
+    else expect(plan()?.[2]).toContain("t.D IS NULL AND s.D IS NULL");
+  }
+});

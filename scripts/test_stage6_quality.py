@@ -85,6 +85,9 @@ class Checks(unittest.TestCase):
         cols = ["D.S.T.K", "D.S.T.V"]
         nodes = dynamic_nodes([row], {"D.S.M": ("id1", "q")}, cols)
         self.assertEqual(nodes[0]["inputs"], cols)
+        for missing in [[], ["D.S.T.V"]]:
+            with self.assertRaises(ValueError):
+                dynamic_nodes([row], {"D.S.M": ("id1", "q")}, missing)
         for rows in [[], [row, row], [row]]:
             with self.assertRaises(ValueError):
                 dynamic_nodes(rows, {"D.S.M": ("id2", "q")}, cols)

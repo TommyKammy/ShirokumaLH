@@ -120,7 +120,9 @@ def setup(c, count):
     for _ in range(6):
         assert c.execute(READ).fetchall() == old
         time.sleep(0.4)
-    assert c.execute("SELECT COUNT(*) FROM mart_lh_left").fetchone()[0] > 0
+    assert c.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT sold_month,category FROM mart_lh_left) d"
+    ).fetchone() == (1,)
     action(c, "MART", "SUSPEND")
     action(c, "RET", "RESUME")
     wait(c, "SELECT COUNT(*) FROM ret", [(0,)])
@@ -152,6 +154,19 @@ def check_boundary(c):
         [(1, 1, 2), (2, 1, 2), (3, 1, 0), (4, 1, 0), (5, 1, 0)],
     )
     print("PASS AUTO incremental 1/4, full 2/4", flush=True)
+    c.execute(
+        DDL.format("child")
+        + "SELECT k,COUNT(*) AS n,SUM(total) AS value_sum FROM GD.S.PROBE GROUP BY k"
+    )
+    action(c, "CHILD", "SUSPEND")
+    c.execute("UPDATE sample_keys SET v=42 WHERE k=1")
+    wait(c, "SELECT total FROM probe WHERE k=1", [(42,)])
+    wait(c, "SELECT COUNT(*) FROM probe_lh_changes", [(0,)])
+    assert c.execute("SELECT value_sum FROM child WHERE k=1").fetchone() == (2,)
+    action(c, "CHILD", "RESUME")
+    wait(c, "SELECT value_sum FROM child WHERE k=1", [(42,)])
+    wait(c, "SELECT COUNT(*) FROM child_lh_changes", [(0,)])
+    print("PASS single-parent catch-up", flush=True)
 
 
 def resume(c):
@@ -161,6 +176,7 @@ def resume(c):
     assert repr(old) == (WORK / "old").read_text()
     action(c, "MART", "RESUME")
     old = verify(c, "restart", old)
+    action(c, "MART", "SUSPEND")
     action(c, "FACT", "SUSPEND")
     c.execute("UPDATE mart_sales SET units=13 WHERE id>=1 AND id<=90")
     changed = c.execute(
@@ -171,6 +187,13 @@ def resume(c):
     action(c, "FACT", "RESUME")
     wait(c, "SELECT COUNT(*) FROM fact WHERE kinds>=8", [(91,)])
     print("dense seconds", round(time.monotonic() - start, 3), flush=True)
+    emitted = c.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT sold_month,category FROM mart_lh_left) d"
+    ).fetchone()[0]
+    print("dense downstream keys", emitted, flush=True)
+    # Streams expose net changes, not every key visited by MERGE.
+    assert emitted == changed, emitted
+    action(c, "MART", "RESUME")
     old = verify(c, "dense", old)
     c.execute(
         "INSERT INTO refunds VALUES(DATE '2024-01-01','Books',NULL),(DATE '2024-01-01','Books',4)"
