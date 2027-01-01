@@ -8,13 +8,15 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 **公開リポジトリで個人開発中の実験的なプロジェクトです。** [段階3Fの開発手順とローカル試験](docs/plans/stage-3f-development.md)から、機能ごとに試せます。
 
-**未リリース・本番未公開です。** 3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照してください（3D 用の配布物には同梱しません）。このリポジトリの配布物・導入ガイド・ローカル回帰試験はローカル検証の範囲であり、本番配備・運用・公開を保証しません。今回のローカル実装・検証では実デプロイ・実アカウント操作を行っていません。計画は[段階3 実装計画](docs/plans/stage-3.md)を参照してください。
+**ローカル実験版を公開中です。本番環境は未公開です。** 3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照してください（3D 用の配布物には同梱しません）。このリポジトリの配布物・導入ガイド・ローカル回帰試験はローカル検証の範囲であり、本番配備・運用・公開を保証しません。今回のローカル実装・検証では実デプロイ・実アカウント操作を行っていません。計画は[段階3 実装計画](docs/plans/stage-3.md)を参照してください。
 
 **導入前に** [データ保持・削除と個人 PAT の制約](docs/ops/stage3e-data-and-pat.md)を確認してください。初回の評価は合成データに限ります。個人データの完全消去保証と、個人に依存しないアプリの常時連携は初回サポート対象外です。
 
-## ローカルQuickstart（段階4）
+## ローカルQuickstart
 
-**[v0.1.0-preview.1](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.1) は Apple Silicon Mac 上の単一 Native 向け実験版です。** Assets の `ShirokumaLH-a43aba21d96e.tar.gz` と `.sha256` を使ってください。 [固定版での再現手順と既知の制限](samples/quickstart/PREVIEW.md)に従い、`make preview-check` で合成売上の SQL・Python・dbt・Superset を順番に検証できます。明細と集計の確定には時点差があります。[段階5の開発計画](docs/plans/stage-4.md)は配布版の機能に含みません。下記の個別デモは通常の開発用です。
+**[v0.1.0-preview.2](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.2)** は Apple Silicon Mac の単一 Native 向けソース実験版です。Assets の `ShirokumaLH-ac10e6cb068b.tar.gz` と `ShirokumaLH-ac10e6cb068b.sha256` を使い、[前提と手順](samples/quickstart/PREVIEW.md)に従って `make preview-check` を実行します。SQL・Python・dbt・Superset の合成売上デモを順に検証します。専用マートでは公開世代を固定できますが、作業表を直接読むと明細と集計に時点差があります。
+
+[段階5の完了範囲・段階6の計画](docs/plans/stage-6.md) ｜ [配布物の検証記録](docs/measurements/preview-2.md)。段階6の診断機能は開発版向けです。
 
 初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
 
