@@ -2,6 +2,14 @@
 
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
+## 段階7-01 開発版
+
+preview.3 公開後の変更。対象は単一 Native。詳細は[実装・検証記録](../measurements/stage-7-01.md)。
+
+- 直接列を使う外部結合では相手のない側をNULL許容にする。FULL OUTERでは両側が対象。結合前のNOT NULL制約は変更しない。
+- [ROUND](https://docs.snowflake.com/en/sql-reference/functions/round) の動的な整数桁指定では入力の小数桁数を保持する。NUMBER(p,s) に対する結果はNUMBER(38,s)。指定範囲はローカル実装の−38〜38。Snowflakeの全範囲は対象外。
+- セッションの現地時刻が重複する場合、オフセット指定がなければ先の瞬間を選ぶ。明示したオフセットは優先する。欠落時刻はTO_TIMESTAMP_LTZでエラー、TRY_TO_TIMESTAMP_LTZでNULL。Iceberg保存では時点を保持し、LTZの表示はセッションに従う。夏時間の規則はローカル仕様で、Snowflake実機との比較は未実施。
+
 ## 段階6の開発版
 
 [第25次と導入結果](../measurements/stage-6-06.md)。既存640式に21式を追加。Nativeでは数値4引数の [HAVERSINE](https://docs.snowflake.com/en/sql-reference/functions/haversine) を緯度、経度、緯度、経度の順で指定する。単位は度、戻り値はkm単位のDOUBLE。いずれかがNULLならNULL。VIEWとCTASでも利用できる。座標範囲外や非数値の暗黙変換は保証しない。
