@@ -1054,3 +1054,25 @@ async fn round_by_row_preserves_scale_and_detects_overflow() {
     let bad = query("SELECT ROUND('999999999999999999999999999999999999.99'::NUMBER(38,2),k,'HALF_TO_EVEN') FROM (VALUES(0),(1)) t(k)").await.unwrap_err();
     assert!(bad.to_string().contains("overflow"), "{bad}");
 }
+
+#[tokio::test]
+async fn dynamic_round_scale_limits_and_untyped_null() {
+    check(
+        "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (VALUES (-38),(38)) t(k) ORDER BY k",
+        &[Some("0.00"), Some("1.23")],
+    )
+    .await;
+    check(
+        "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (SELECT NULL AS k) t",
+        &[None],
+    )
+    .await;
+    for n in [-39, 39] {
+        let err = query(&format!(
+            "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (VALUES (0),({n})) t(k)"
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("ROUND scale overflow"), "{err}");
+    }
+}

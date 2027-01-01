@@ -788,11 +788,24 @@ impl<'a> ExprTypes<'a> {
                             Some(e) if null_round_scale(e) == Some(true) => Some(0),
                             Some(e) => round_places(e),
                         };
-                        fixed_shape(&self.typed(args[0])?.0).map(|(_, s)| {
-                            format!(
-                                "NUMBER(38,{})",
-                                places.unwrap_or(s.into()).clamp(0, s.into())
-                            )
+                        let dynamic = if places.is_none() {
+                            let ty = self.typed(args[1])?.0;
+                            matches!(
+                                ty.as_str(),
+                                "BIGINT"
+                                    | "INT"
+                                    | "INTEGER"
+                                    | "SMALLINT"
+                                    | "TINYINT"
+                                    | "BYTEINT"
+                                    | "NULL"
+                            ) || matches!(fixed_shape(&ty), Some((_, 0)))
+                        } else {
+                            false
+                        };
+                        fixed_shape(&self.typed(args[0])?.0).and_then(|(_, s)| {
+                            let n = places.or_else(|| dynamic.then_some(s.into()))?;
+                            Some(format!("NUMBER(38,{})", n.clamp(0, s.into())))
                         })
                     }
                     "CONVERT_TIMEZONE" if args.len() == 3 => Some("TIMESTAMP_NTZ".into()),

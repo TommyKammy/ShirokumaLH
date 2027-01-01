@@ -370,9 +370,12 @@ impl ScalarUDFImpl for Fixed {
         };
         let x = decimal(0)?;
         let y = decimal(arrays.len() - 1)?;
-        if let FixedOp::Binary(_, a, b, _) = self.op
-            && (x.scale() != a || y.scale() != b)
-        {
+        let valid = match self.op {
+            FixedOp::Binary(_, a, b, _) => x.scale() == a && y.scale() == b,
+            FixedOp::Round(..) => x.scale() == self.scale,
+            FixedOp::DynamicRound(_) => x.scale() == self.scale && y.scale() == 0,
+        };
+        if !valid {
             return Err(DataFusionError::Internal(
                 "Decimal operand scales changed after analysis".into(),
             ));
@@ -1419,7 +1422,7 @@ fn rewrite_with_formats(
                 )));
             }
             let ty = f.args[1].get_type(schema)?;
-            if is_integer(&ty) || matches!(ty, DataType::Decimal128(_, 0)) {
+            if is_integer(&ty) || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null) {
                 return Ok(Transformed::yes(Fixed::expr(
                     FixedOp::DynamicRound(even), scale,
                     vec![f.args[0].clone(), cast(f.args[1].clone(), DataType::Decimal128(38, 0))],
@@ -1434,7 +1437,7 @@ fn rewrite_with_formats(
                 return Err(datafusion::arrow::error::ArrowError::CastError("Expected integer ROUND scale".into()).into());
             }
             return Err(DataFusionError::NotImplemented(
-                "ROUND mode requires Decimal128 NUMBER and a constant scale".into(),
+                "ROUND mode requires Decimal128 NUMBER and an integer scale".into(),
             ));
         }
         if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
