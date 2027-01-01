@@ -279,6 +279,14 @@ it("migrates prior policy records and binds suspend/resume to the task identity"
       "AUTO",
       "HALF_TARGET_WITH_32_KEY_BUDGET",
     ]);
+    db.prepare("UPDATE dynamic_inputs SET adaptive=1 WHERE task_id=?").run(id);
+    const legacy = (await (await execute("SHOW DYNAMIC TABLES")).json()) as {
+      rows: string[][];
+    };
+    expect(legacy.rows[0]?.slice(-4, -2)).toEqual([
+      "AUTO",
+      "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET",
+    ]);
     await change("SUSPEND");
     await change("RESUME");
     id = "other";
