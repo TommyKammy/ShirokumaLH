@@ -130,6 +130,7 @@ class History:
 
     def publish_retry(self, request, payload, prepare, attempts=8, *, drop=None):
         """With a collector, sweep stale candidates on entry and after completion."""
+
         def sweep():
             if drop is not None:
                 try:

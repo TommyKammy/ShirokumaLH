@@ -316,10 +316,10 @@ def integer_profile(c):
             ] or c.arrow_table.schema.types != [pa.decimal128(38, 0)] * len(cases):
                 raise AssertionError((sql, c.arrow_table.schema))
         for obj in ("VIEW integer_v", "TABLE integer_t"):
-            actual = [r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()]
-            if actual != [
-                "NUMBER(38,0)"
-            ] * len(cases):
+            actual = [
+                r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()
+            ]
+            if actual != ["NUMBER(38,0)"] * len(cases):
                 raise AssertionError((obj, actual))
     finally:
         c.execute("ALTER SESSION SET INTEGER_MODE = 'LONG'")

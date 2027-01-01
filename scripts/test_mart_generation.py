@@ -127,8 +127,9 @@ class Tests(unittest.TestCase):
         from unittest.mock import patch
 
         key = str(uuid4())
-        with patch.object(self.h, "reap", side_effect=OSError("offline")), self.assertLogs(
-            "mart_generation", level="ERROR"
+        with (
+            patch.object(self.h, "reap", side_effect=OSError("offline")),
+            self.assertLogs("mart_generation", level="ERROR"),
         ):
             g = self.h.publish_retry(key, "input", lambda *_: None, drop=lambda _: None)
         self.assertEqual(g, 1)

@@ -6,8 +6,8 @@ import time
 from threading import Event, Thread
 
 import shirokumalh as lh
-from stage3f_restart import admin_token
 from sales_fixture import load
+from stage3f_restart import admin_token
 
 
 def run(port, pid, mode, size):
