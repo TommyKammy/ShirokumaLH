@@ -6,6 +6,17 @@ def nullability(c):
     c.execute("CREATE TABLE rhs(id BIGINT NOT NULL)")
     c.execute("INSERT INTO lhs VALUES (1, 2),(2, NULL)")
     c.execute("INSERT INTO rhs VALUES (1),(3)")
+    key_type = c.execute("DESC TABLE lhs").fetchone()[1]
+    for name, join in (
+        ("using_key", "LEFT JOIN rhs USING(id)"),
+        ("natural_key", "NATURAL LEFT JOIN rhs"),
+    ):
+        c.execute(
+            f"CREATE VIEW {name} AS SELECT id, rhs.id AS right_id FROM lhs {join}"
+        )
+        desc = c.execute("DESC VIEW " + name).fetchall()
+        if [(r[1], r[3]) for r in desc] != [(key_type, "N"), (key_type, "Y")]:
+            raise AssertionError((name, desc))
     cases = [
         ("SELECT id,n FROM lhs", [False, True], [(1, 2), (2, None)]),
         ("INNER", [False, False], [(1, 1)]),

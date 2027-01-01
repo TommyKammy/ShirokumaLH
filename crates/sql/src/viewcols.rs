@@ -413,7 +413,10 @@ impl Deriver<'_> {
         // 列の型を引く。修飾子（`t`・`s.t`・`d.s.t`）は、項目の修飾子の末尾と比べる（`t.*` と同じ）。
         // 一致する列が複数あって型が違えば、型は分からないとする。
         // 列を引く。`Err` は見つからない（定義が読めないので公開しない）、`Ok(None)` は複数あって型が違う。
-        let types = ExprTypes { from: &from };
+        let types = ExprTypes {
+            from: &from,
+            output: &star,
+        };
         let typed = |e: &Expr| -> Result<(String, bool)> { types.typed(e) };
         let mut out = Vec::new();
         for item in &s.projection {
@@ -581,6 +584,7 @@ fn function_exprs(f: &sqlparser::ast::Function) -> Option<Vec<&Expr>> {
 }
 
 struct ExprTypes<'a> {
+    output: &'a [OutCol],
     from: &'a [(Vec<String>, Vec<OutCol>)],
 }
 
@@ -589,8 +593,9 @@ impl<'a> ExprTypes<'a> {
         let mut hits = self
             .from
             .iter()
-            .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
+            .filter(|(q, _)| !qualifier.is_empty() && q.ends_with(qualifier))
             .flat_map(|(_, c)| c.iter())
+            .chain(self.output.iter().filter(|_| qualifier.is_empty()))
             .filter(|c| c.name == name);
         let Some(first) = hits.next() else {
             let shown = qualifier
