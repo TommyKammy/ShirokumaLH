@@ -523,6 +523,11 @@ if [[ "${1:-}" == --6-profile ]]; then
   PYTHONPATH=clients/python python3 -B scripts/stage6_profile.py "$edge"
   exit 0
 fi
+if [[ "${1:-}" == --6-sql ]]; then
+  [[ -n "$project" && $# -le 2 ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage6_sql.py "$edge" "${@:2}"
+  exit 0
+fi
 if [[ "${1:-}" == --5-sql ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python:clients/bi python3 -B scripts/stage5_sql.py "$edge"

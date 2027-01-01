@@ -129,6 +129,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("SIN", R),
     ("SQRT", R),
     ("SQUARE", R),
+    ("HAVERSINE", R),
     ("TAN", R),
     ("TRUNC", R),
     ("TRUNCATE", R),

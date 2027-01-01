@@ -80,7 +80,7 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("INITCAP", [_] | [_, _])
         | ("TRANSLATE", [_, _, _])
         | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
-        | ("INSERT", [_, _, _, _])
+        | ("INSERT" | "HAVERSINE", [_, _, _, _])
         | ("GETBIT" | "BITSHIFTLEFT" | "BITSHIFTRIGHT" | "BITAND" | "BITOR" | "BITXOR", [_, _])
         | (
             "SOUNDEX" | "SOUNDEX_P123" | "RTRIMMED_LENGTH" | "UNICODE" | "BIT_LENGTH" | "BITNOT"
@@ -311,6 +311,7 @@ enum Operation {
     Base64Encode,
     Base64Decode { tolerant: bool },
     Square,
+    Haversine,
     Divide { null_divisor_zero: bool },
     SplitPart,
     NullIfZero,
@@ -404,6 +405,13 @@ impl ScalarUDFImpl for Compatible {
                     ) =>
             {
                 Ok(DataType::Int64)
+            }
+            (Operation::Haversine, [_, _, _, _])
+                if types
+                    .iter()
+                    .all(|t| is_numeric_type(t) || *t == DataType::Null) =>
+            {
+                Ok(DataType::Float64)
             }
             (Operation::Square, [a]) if is_numeric_type(a) || *a == DataType::Null => {
                 Ok(DataType::Float64)
@@ -805,6 +813,28 @@ impl ScalarUDFImpl for Compatible {
                         v => v.try_as_str().flatten().map(str::len),
                     };
                     ScalarValue::Int64(length.map(|n| n as i64 * 8))
+                }
+                Operation::Haversine => {
+                    if arrays
+                        .iter()
+                        .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+                    {
+                        ScalarValue::Float64(None)
+                    } else {
+                        let radians = |j: usize| -> DFResult<f64> {
+                            Ok(f64::try_from(
+                                ScalarValue::try_from_array(&arrays[j], i)?
+                                    .cast_to(&DataType::Float64)?,
+                            )?
+                            .to_radians())
+                        };
+                        let (lat, lon, to_lat, to_lon) =
+                            (radians(0)?, radians(1)?, radians(2)?, radians(3)?);
+                        let h = ((to_lat - lat) / 2.0).sin().powi(2)
+                            + lat.cos() * to_lat.cos() * ((to_lon - lon) / 2.0).sin().powi(2);
+                        // Radius 6371 km. Clamp roundoff near antipodal points.
+                        ScalarValue::Float64(Some(12742.0 * h.clamp(0.0, 1.0).sqrt().asin()))
+                    }
                 }
                 Operation::Square => {
                     let ScalarValue::Float64(v) = input.cast_to(&DataType::Float64)? else {
@@ -1798,6 +1828,7 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
         ("__lh_rtrimmed_length", Operation::RtrimmedLength, 1),
         ("__lh_unicode", Operation::Unicode, 1),
         ("__lh_bit_length", Operation::BitLength, 1),
+        ("__lh_haversine", Operation::Haversine, 4),
         ("__lh_square", Operation::Square, 1),
         ("__lh_split_part", Operation::SplitPart, 3),
         ("__lh_strtok", Operation::Strtok, 3),
