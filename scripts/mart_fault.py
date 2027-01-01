@@ -141,11 +141,18 @@ def observe(port, tmp, old, new, recover):
 
 READ_PAIR = """
 {% macro observe_pair(expected) %}
-  {% for attempt in range(2000) %}
-    {% set g = run_query('SELECT COUNT(*) FROM GD.S.mart_done').rows[0][0]|int %}
-    {% if g not in [0,1] or (attempt == 0 and g != 0) %}
+  {% do run_query('ALTER SESSION SET USE_CACHED_RESULT=FALSE') %}
+  {% set deadline = modules.datetime.datetime.now() + modules.datetime.timedelta(seconds=1500) %}
+  {% for attempt in range(100000) %}
+    {% if modules.datetime.datetime.now() > deadline %}
+      {{ exceptions.raise_compiler_error('publication timeout') }}
+    {% endif %}
+    {% set ids = run_query('SELECT batch_id FROM GD.S.mart_done ORDER BY batch_id').rows|map('list')|list %}
+    {% set latest = ids|length %}
+    {% if ids not in [[], [[1]]] or (attempt == 0 and latest != 0) %}
       {{ exceptions.raise_compiler_error('unexpected publication') }}
     {% endif %}
+    {% for g in range(latest + 1) %}
     {% for sql in ['SELECT category,COUNT(*),SUM(cents) FROM GD.S.PUB_FACT_' ~ g ~ ' GROUP BY category ORDER BY category',
                    'SELECT category,n,total FROM GD.S.PUB_SUMMARY_' ~ g ~ ' ORDER BY category'] %}
       {% set actual = run_query(sql).rows|map('list')|list %}
@@ -153,8 +160,9 @@ READ_PAIR = """
         {{ exceptions.raise_compiler_error('mixed dbt publication ' ~ actual) }}
       {% endif %}
     {% endfor %}
+    {% endfor %}
     {% if attempt == 0 %}{{ log('paired reader ready', info=True) }}{% endif %}
-    {% if g == 1 %}
+    {% if latest == 1 %}
       {{ log('paired reader passed after ' ~ attempt, info=True) }}
       {{ return(none) }}
     {% endif %}
@@ -166,13 +174,16 @@ READ_PAIR = """
 
 def concurrent_read(tmp, env, recover):
     import shutil
+    import tempfile
 
-    project = tmp / "reader"
-    shutil.copytree(tmp / "project", project)
+    project = Path(tempfile.mkdtemp(dir=tmp)) / "reader"
+    shutil.copytree(
+        tmp / "project", project, ignore=shutil.ignore_patterns("target", "logs")
+    )
     (project / "macros").mkdir(exist_ok=True)
     (project / "macros/observe_pair.sql").write_text(READ_PAIR)
     args = {"expected": json.loads((tmp / "expected.json").read_text())}
-    output = tmp / "observer.log"
+    output = project.parent / "observer.log"
     with (
         output.open("w") as log,
         subprocess.Popen(
