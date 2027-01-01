@@ -210,3 +210,51 @@ pub fn lower_joined_change(stmt: &mut sqlparser::ast::Statement) {
         output: None,
     });
 }
+
+/// Opt-in Native cast profile. Leave storage declarations and implicit casts alone.
+pub fn wide_integer_casts(sql: &str) -> Result<String> {
+    use sqlparser::ast::{DataType, ObjectNamePart, visit_expressions_mut};
+    use std::ops::ControlFlow;
+    let mut statement = parse_statement(sql)?;
+    let mut changed = false;
+    let _: ControlFlow<()> = visit_expressions_mut(&mut statement, |e| {
+        if let Expr::Cast { data_type, .. } = e {
+            let integer = match data_type {
+                DataType::TinyInt(None)
+                | DataType::SmallInt(None)
+                | DataType::Int(None)
+                | DataType::Integer(None)
+                | DataType::BigInt(None) => true,
+                DataType::Custom(name, args) if args.is_empty() => {
+                    matches!(name.0.as_slice(), [ObjectNamePart::Identifier(i)] if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("BYTEINT"))
+                }
+                _ => false,
+            };
+            if integer {
+                *data_type = DataType::Custom(
+                    sqlparser::ast::ObjectName::from(sqlparser::ast::Ident::new("NUMBER")),
+                    vec!["38".into(), "0".into()],
+                );
+                changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    Ok(if changed {
+        statement.to_string()
+    } else {
+        sql.to_owned()
+    })
+}
+
+#[test]
+fn wide_integer_cast_scope() {
+    let sql = "SELECT 'AS INT', CAST(a AS VARCHAR) AS bigint_col";
+    assert_eq!(wide_integer_casts(sql).unwrap(), sql);
+    let out =
+        wide_integer_casts("SELECT CAST(a AS INT), TRY_CAST(b AS BYTEINT), c::BIGINT, 'AS INT'")
+            .unwrap();
+    assert_eq!(out.replace(' ', "").matches("NUMBER(38,0)").count(), 3);
+    assert!(out.contains("'AS INT'"));
+    parse_statement(&out).unwrap();
+}

@@ -73,6 +73,7 @@ pub enum Request {
         pattern: String,
         keys: Vec<String>,
     },
+    WideIntegerCasts { sql: String },
     SessionBatch {
         statements: Vec<String>,
     },
@@ -239,6 +240,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
                     "Invalid stage pattern.",
                 )
             }),
+        Request::WideIntegerCasts { sql } => shirokuma_sql::query::wide_integer_casts(&sql).map(|sql| json!({"sql":sql})),
         Request::SessionBatch { statements } => shirokuma_sql::session_batch::plan(&statements).map(|plan| json!({
             "table":plan.table,"deferred":plan.deferred,"joinTable":plan.join_table,"keys":plan.keys.iter().map(i64::to_string).collect::<Vec<_>>(),"sql":plan.sql,"read":plan.read,"insertCheck":plan.insert_check
         })),

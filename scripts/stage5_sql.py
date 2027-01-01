@@ -19,6 +19,7 @@ from stage7_types import (
     dst,
     dynamic_round,
     integer_aliases,
+    integer_profile,
     integer_round,
     nullability,
     wide_integers,
@@ -399,6 +400,7 @@ def run(port):
         integer_round(c)
         integer_aliases(c)
         wide_integers(c)
+        integer_profile(c)
         dst(c)
         dbt(port)
         for kind in ("table", "view"):

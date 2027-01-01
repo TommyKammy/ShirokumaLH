@@ -55,6 +55,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
+  db.exec("CREATE TABLE IF NOT EXISTS integer_profiles(id TEXT PRIMARY KEY)");
   const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS,clock,busy) : undefined;
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
@@ -64,6 +65,17 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
+    const mode = /^ALTER SESSION SET INTEGER_MODE\s*=\s*'(NUMBER38|LONG)'$/.exec(cmd);
+    if (mode) {
+      if (row || allowed || operation) throw edgeError("FEATURE_NOT_SUPPORTED","Use a regular session outside a transaction.");
+      if (mode[1]==="NUMBER38") db.prepare("INSERT OR IGNORE INTO integer_profiles VALUES(?)").run(key);
+      else db.prepare("DELETE FROM integer_profiles WHERE id=?").run(key);
+      return Response.json({columns:[{name:"INTEGER_MODE",type:"text"}],rows:[[mode[1]]]});
+    }
+    if (/^(?:--[^\n]*(?:\n|$)\s*|\/\*[\s\S]*?\*\/\s*)*(SELECT|WITH|CREATE\s+(OR\s+REPLACE\s+)?(TABLE|VIEW))\b/.test(cmd) &&
+        db.prepare("SELECT 1 FROM integer_profiles WHERE id=?").get(key)) {
+      sql = core.call({op:"wide_integer_casts",sql}).sql;
+    }
     if (resolve) {
       const resolved = resolve(key, sql, !row && !allowed && !operation);
       if (resolved instanceof Response) return resolved;

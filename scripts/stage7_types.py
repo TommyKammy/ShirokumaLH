@@ -284,3 +284,45 @@ def wide_integers(c):
         ]:
             raise AssertionError((sql, rows, c.arrow_table.schema))
     print("GAP 28", len(cases), "PASS + VIEW/CTAS", flush=True)
+
+
+def integer_profile(c):
+    """Gap 29. Explicit cast profile, with a 64-bit default for legacy clients."""
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    hi = "9" * 38
+    overflow = "1" + "0" * 38
+    cases = []
+    for alias in ("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT"):
+        cases.extend(
+            [
+                (f"CAST('{hi}' AS {alias})", Decimal(hi)),
+                (f"'-{hi}'::{alias}", Decimal("-" + hi)),
+                (f"TRY_CAST('9223372036854775808' AS {alias})", Decimal(2**63)),
+                (f"TRY_CAST('{overflow}' AS {alias})", None),
+                (f"TRY_CAST(NULL AS {alias})", None),
+            ]
+        )
+    query = "SELECT " + ",".join(f"{expr} AS n{i}" for i, (expr, _) in enumerate(cases))
+    c.execute("ALTER SESSION SET INTEGER_MODE = 'NUMBER38'")
+    try:
+        c.execute("CREATE VIEW integer_v AS " + query)
+        c.execute("CREATE TABLE integer_t AS SELECT * FROM integer_v")
+        for sql in (query, "SELECT * FROM integer_v", "SELECT * FROM integer_t"):
+            if c.execute(sql).fetchall() != [
+                tuple(v for _, v in cases)
+            ] or c.arrow_table.schema.types != [pa.decimal128(38, 0)] * len(cases):
+                raise AssertionError((sql, c.arrow_table.schema))
+        for obj in ("VIEW integer_v", "TABLE integer_t"):
+            actual = [r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()]
+            if actual != [
+                "NUMBER(38,0)"
+            ] * len(cases):
+                raise AssertionError((obj, actual))
+    finally:
+        c.execute("ALTER SESSION SET INTEGER_MODE = 'LONG'")
+    if c.execute("SELECT TRY_CAST('9223372036854775808' AS INT)").fetchone() != (None,):
+        raise AssertionError("integer mode leak")
+    print("GAP 29", len(cases), "PASS + VIEW/CTAS", flush=True)
