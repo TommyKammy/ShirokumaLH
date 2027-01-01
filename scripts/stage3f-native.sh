@@ -250,7 +250,13 @@ if [[ "${1:-}" == --3i-gc ]]; then
   for _ in {1..50}; do [[ -s "$work/read.port" ]] && break; sleep 0.1; done
   catalog="127.0.0.1:$(cat "$work/read.port")"
 fi
-if [[ "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
+if [[ "${1:-}" == --6-io ]]; then
+  export LH_DELTA_COST=1 LH_PROFILE_DETAIL=1 LH_METER=1
+  unset SHIROKUMA_DECODED_CACHE_MIB
+else
+  unset LH_PROFILE_DETAIL
+fi
+if [[ "${1:-}" == --6-io || "${1:-}" == --3n-changes || "${1:-}" == --3n-tlc || "${1:-}" == --3j-scan || "${1:-}" == --3j-load || "${1:-}" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
   if [[ "$1" == --3n-changes || "$1" == --3m-profile || "${1:-}" == --3m-span || "${1:-}" == --5-history || "${1:-}" == --5-volume ]]; then
     export LH_DELTA_COST=1 LH_METER=1
     unset SHIROKUMA_DECODED_CACHE_MIB
@@ -475,6 +481,10 @@ fi
 if [[ "${1:-}" == --4-generated ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage4_generated.py "$edge" "$work"
+  exit 0
+fi
+if [[ "${1:-}" == --6-io ]]; then
+  PYTHONPATH=clients/python python3 -B scripts/stage6_io.py "$edge" "$engine_pid" "$work" "$engine"
   exit 0
 fi
 if [[ "${1:-}" == --6-profile ]]; then

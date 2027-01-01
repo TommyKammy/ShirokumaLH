@@ -92,12 +92,16 @@ def stats(engine, reset=False):
         conn.close()
 
 
-def spill(c, n, engine, pid):
+def spill_sql(n):
     # Order IDs by residue then quotient. The first n%997 buckets have
     # one extra row, so each rank is predictable without a second sort.
-    sql = f"""SELECT COUNT(*), SUM(CASE WHEN id>=0 AND id<{n} AND rn =
+    return f"""SELECT COUNT(*), SUM(CASE WHEN id>=0 AND id<{n} AND rn =
         (id%997)*{n // 997}+LEAST(id%997,{n % 997})+FLOOR(id/997)+1 THEN 1 ELSE 0 END)
         FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id%997,id) AS rn FROM mart_sales) ranked"""
+
+
+def spill(c, n, engine, pid):
+    sql = spill_sql(n)
     initial = stats(engine, True)
     assert initial["spill_used"] == initial["spill_files"] == 0
     with monitor(pid) as rss:

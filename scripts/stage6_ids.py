@@ -4,10 +4,15 @@ import json
 import re
 
 
-def diagnose(cursor, qid):
-    """Use a separate history cursor with an active warehouse."""
+def checked_id(qid):
     if not isinstance(qid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", qid):
         raise ValueError("invalid client query ID")
+    return qid
+
+
+def diagnose(cursor, qid):
+    """Use a separate history cursor with an active warehouse."""
+    qid = checked_id(qid)
     rows = cursor.execute(
         f"SELECT QUERY_ID, PROFILE FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => '{qid}'))"
     ).fetchall()
@@ -24,7 +29,7 @@ def diagnose(cursor, qid):
                 for k in ("op", "depth", "rows", "bytes", "elapsed_ns", "spill_bytes")
                 if k in node
             }
-            for node in plan.get("nodes", [])
+            for node in plan.get("nodes") or []
         ],
     }
 
