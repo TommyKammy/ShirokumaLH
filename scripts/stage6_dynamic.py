@@ -170,28 +170,56 @@ def check_boundary(c):
 
     # Isolate reconciliation scope from net Stream rows: removing a
     # sentinel on the target is deliberate only in this disposable probe.
-    c.execute("CREATE TABLE budget_keys(k BIGINT, v BIGINT)")
-    c.execute(
-        "INSERT INTO budget_keys VALUES " + ",".join(f"({k},1)" for k in range(41))
-    )
-    c.execute(
-        DDL.format("budget").replace("WH AS", "WH REFRESH_MODE=AUTO AS")
-        + "SELECT k, COUNT(*) AS n, SUM(v) AS total FROM GD.S.BUDGET_KEYS GROUP BY k"
-    )
-    action(c, "BUDGET", "SUSPEND")
-    c.execute("DELETE FROM budget WHERE k=40")
-    for delta in (32, 33):
-        c.execute(f"UPDATE budget_keys SET v={delta} WHERE k<{delta}")
-        action(c, "BUDGET", "RESUME")
-        wait(c, "SELECT COUNT(*) FROM budget_lh_changes", [(0,)])
-        action(c, "BUDGET", "SUSPEND")
-        assert c.execute(
-            f"SELECT COUNT(*) FROM budget WHERE total={delta}"
-        ).fetchone() == (delta,)
-        assert c.execute("SELECT COUNT(*) FROM budget WHERE k=40").fetchone() == (
-            int(delta > 32),
+    for n, changes in [(32, [15, 16]), (33, [32, 33]), (40, [32, 33]), (65, [32, 33])]:
+        src = f"BUDGET_KEYS_{n}"
+        dst = f"BUDGET_{n}"
+        c.execute(f"CREATE TABLE {src}(k BIGINT NOT NULL, v BIGINT)")
+        c.execute(
+            f"INSERT INTO {src} VALUES " + ",".join(f"({k},1)" for k in range(n + 1))
         )
-    print("PASS AUTO budget 32/40 and 33/40", flush=True)
+        c.execute(
+            DDL.format(dst).replace("WH AS", "WH REFRESH_MODE=AUTO AS")
+            + f"SELECT k, COUNT(*) AS n, SUM(v) AS total FROM GD.S.{src} GROUP BY k"
+        )
+        action(c, dst, "SUSPEND")
+        c.execute(f"DELETE FROM {dst} WHERE k={n}")
+        for full, delta in enumerate(changes):
+            c.execute(f"UPDATE {src} SET v={delta} WHERE k<{delta}")
+            action(c, dst, "RESUME")
+            wait(c, f"SELECT COUNT(*) FROM {dst}_lh_changes", [(0,)])
+            action(c, dst, "SUSPEND")
+            assert c.execute(
+                f"SELECT COUNT(*) FROM {dst} WHERE total={delta}"
+            ).fetchone() == (delta,)
+            assert c.execute(f"SELECT COUNT(*) FROM {dst} WHERE k={n}").fetchone() == (
+                full,
+            )
+        print("PASS AUTO budget", n, changes, flush=True)
+
+
+def check_multifile(c):
+    # Each insert creates a separate Iceberg data file. The first key is
+    # a string. The second is nullable and used for bounded target scans.
+    for table in ("changes_src", "merge_dst"):
+        c.execute(f"CREATE TABLE {table}(region VARCHAR,k BIGINT,v BIGINT)")
+    c.execute("INSERT INTO merge_dst VALUES ('A',1,10),('A',NULL,20)")
+    c.execute("INSERT INTO merge_dst VALUES ('B',2,30),('B',NULL,40)")
+    c.execute("CREATE STREAM key_changes ON TABLE changes_src")
+    c.execute("INSERT INTO changes_src VALUES ('A',NULL,5),('B',2,7),('B',3,8)")
+    c.execute("""MERGE INTO merge_dst t USING (SELECT region,k,v FROM key_changes) s
+        ON (t.region=s.region OR (t.region IS NULL AND s.region IS NULL))
+        AND (t.k=s.k OR (t.k IS NULL AND s.k IS NULL))
+        WHEN MATCHED THEN UPDATE SET v=s.v
+        WHEN NOT MATCHED THEN INSERT (region,k,v) VALUES(s.region,s.k,s.v)""")
+    assert c.execute("SELECT region,k,v FROM merge_dst ORDER BY v").fetchall() == [
+        ("A", None, 5),
+        ("B", 2, 7),
+        ("B", 3, 8),
+        ("A", 1, 10),
+        ("B", None, 40),
+    ]
+    assert c.execute("SELECT COUNT(*) FROM key_changes").fetchone() == (0,)
+    print("PASS multi-file null-safe target", flush=True)
 
 
 def resume(c):
@@ -266,6 +294,7 @@ def resume(c):
     (WORK / "quality.json").write_text(json.dumps(report))
     print("PASS dynamic lineage and quality", flush=True)
     check_boundary(c)
+    check_multifile(c)
 
 
 if __name__ == "__main__":

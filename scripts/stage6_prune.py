@@ -70,6 +70,14 @@ def run(port, pid, work, engine, size):
             if directory is None:
                 directory = scan_directory(lines, parts)
             info = summarize(lines, trace, directory)
+            assert st["spill_used"] == st["spill_files"] == 0
+            if label in ("point", "neutral"):
+                assert info["data_GET"]["files"] == 2, info
+                selected, available = info["span_groups"]
+                assert 0 < selected < available, info
+            if label == "spread":
+                assert info["data_GET"]["files"] == min(parts, 3) + 1, info
+
             print(
                 label,
                 round(elapsed, 3),
@@ -116,7 +124,9 @@ def run(port, pid, work, engine, size):
                 == actual
             )
             print("MATCH", label, len(actual), flush=True)
-            return {task.file.file_path for task in t.scan().plan_files()}
+            return t.current_snapshot().snapshot_id, {
+                task.file.file_path for task in t.scan().plan_files()
+            }
 
         snapshot = check("initial")
         for label, sql in [
@@ -153,10 +163,12 @@ def run(port, pid, work, engine, size):
                     time.sleep(0.2)
                 c.execute(suspend)
             new = check(label)
+            # Even a no-op must commit the stream offset, not a new data file.
+            assert snapshot[0] != new[0]
             if label == "neutral":
-                assert snapshot == new
+                assert snapshot[1] == new[1]
             else:
-                assert snapshot != new
+                assert snapshot[1] != new[1]
             snapshot = new
 
 
