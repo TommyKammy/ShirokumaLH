@@ -5,7 +5,7 @@ import re
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 class Conflict(RuntimeError):
@@ -24,6 +24,11 @@ class History:
         self.path = self.root / "history.sqlite"
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS requests(request TEXT PRIMARY KEY,g INTEGER NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS candidates(op TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS abandoned(op TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS native_pins(session TEXT PRIMARY KEY,g INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS pins_g ON native_pins(g);
             CREATE TABLE IF NOT EXISTS history(
               g INTEGER PRIMARY KEY, op TEXT UNIQUE NOT NULL,
               payload TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
@@ -47,6 +52,11 @@ class History:
         ):
             raise ValueError("invalid publication")
         with self.write() as db:
+            if db.execute(
+                "SELECT 1 FROM candidates WHERE op=? UNION ALL SELECT 1 FROM abandoned WHERE op=?",
+                (op, op),
+            ).fetchone():
+                raise Conflict("reserved candidate")
             prior = db.execute(
                 "SELECT g,payload FROM history WHERE op=?", (op,)
             ).fetchone()
@@ -66,6 +76,98 @@ class History:
             )
             return base + 1
 
+    def publish_retry(self, request, payload, prepare, attempts=8):
+        """Rebuild immutable candidates against the winning publication on conflict.
+
+        prepare(base, sources, targets) must finish and validate all writes before
+        returning; it may run multiple times. Use a stable logical request UUID.
+        """
+        request = str(UUID(request))
+        if (
+            type(attempts) is not int
+            or attempts < 1
+            or not isinstance(payload, str)
+            or not payload
+        ):
+            raise ValueError("invalid publication")
+
+        def receipt(db):
+            row = db.execute(
+                "SELECT g,payload FROM requests WHERE request=?", (request,)
+            ).fetchone()
+            if row and row[1] != payload:
+                raise Conflict("request mismatch")
+            return row[0] if row else None
+
+        for _ in range(attempts):
+            op = str(uuid4())
+            with ExitStack() as pending:
+                with self.write() as db:
+                    done = receipt(db)
+                    if done is not None:
+                        return done
+                    row = db.execute(
+                        "SELECT g,op FROM history ORDER BY g DESC LIMIT 1"
+                    ).fetchone()
+                    base, sources = (row[0], pair(row[1])) if row else (-1, None)
+                    if row:
+                        lease = pending.enter_context(self.lease(base))
+                        fcntl.flock(lease, fcntl.LOCK_SH)
+                    lock = pending.enter_context((self.root / op).open("x"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    db.execute("INSERT INTO candidates VALUES(?)", (op,))
+                prepare(base, sources, pair(op))
+                with self.write() as db:
+                    done = receipt(db)
+                    if done is not None:
+                        return done
+                    if (
+                        db.execute(
+                            "SELECT coalesce(max(g),-1) FROM history"
+                        ).fetchone()[0]
+                        != base
+                    ):
+                        continue
+                    db.execute(
+                        "INSERT INTO history(g,op,payload) VALUES(?,?,?)",
+                        (base + 1, op, payload),
+                    )
+                    db.execute(
+                        "INSERT INTO requests VALUES(?,?,?)",
+                        (request, base + 1, payload),
+                    )
+                    db.execute("DELETE FROM candidates WHERE op=?", (op,))
+                (self.root / op).unlink(missing_ok=True)
+                return base + 1
+        raise Conflict("retry limit")
+
+    def reap(self, drop):
+        """Drop only registered, abandoned candidates. Use idempotent DROP."""
+        count = 0
+        with (self.root / "collector.lock").open("a") as collector:
+            fcntl.flock(collector, fcntl.LOCK_EX)
+            with self.write() as db:
+                candidates = db.execute("SELECT op FROM candidates").fetchall()
+            for (op,) in candidates:
+                with (self.root / op).open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    with self.write() as db:
+                        if not db.execute(
+                            "SELECT 1 FROM candidates WHERE op=?", (op,)
+                        ).fetchone():
+                            continue
+                    for table in pair(op):
+                        drop(table)
+                    with self.write() as db:
+                        db.execute("DELETE FROM candidates WHERE op=?", (op,))
+                        db.execute("INSERT INTO abandoned VALUES(?)", (op,))
+                    count += 1
+                (self.root / op).unlink(missing_ok=True)
+        return count
+
     def lease(self, g):
         return (self.root / f"{g}.lock").open("a")
 
@@ -76,7 +178,8 @@ class History:
         with self.write() as db:
             limit = db.execute("SELECT max(g)-? FROM history", (keep,)).fetchone()[0]
             for (g,) in db.execute(
-                "SELECT g FROM history WHERE retired=0 AND g<=?", (limit,)
+                "SELECT g FROM history WHERE retired=0 AND g<=? AND NOT EXISTS (SELECT 1 FROM native_pins p WHERE p.g=history.g)",
+                (limit,),
             ).fetchall():
                 # No reader can acquire a new lease while this write lock is held.
                 try:
@@ -173,3 +276,15 @@ class Session:
         return self.cursor.execute(
             f"WITH FACT AS (SELECT * FROM GD.S.{fact}), SUMMARY AS (SELECT * FROM GD.S.{summary}) {sql}"
         ).fetchall()
+
+
+@contextmanager
+def protected_charts(history, generation, targets):
+    """Hold the dataset's exact generation across all chart requests, including failures."""
+    if type(generation) is not int or generation < 0:
+        raise ValueError("invalid chart generation")
+    with Session(history, None) as reader:
+        reader.execute(f"USE GENERATION {generation}")
+        if reader.tables != targets:
+            raise Conflict("chart publication changed")
+        yield

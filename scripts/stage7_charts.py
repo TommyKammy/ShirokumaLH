@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
-from mart_generation import History, Session, pair
+from mart_generation import History, Session, pair, protected_charts
 
 
 def interrupt(root, op, when):
@@ -53,9 +53,9 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
         ] != expected:
             raise ValueError("bad candidate")
 
-    def register(op):
+    def register(op, generation):
         targets = pair(op)
-        return save(api, origin, targets[1], targets)[1]
+        return generation, targets, save(api, origin, targets[1], targets)[1]
 
     def check(reader, expected):
         for sql in (
@@ -66,21 +66,23 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
                 raise ValueError("mixed SQL publication")
 
     def dashboard(client, charts, expected, barrier=None):
-        if barrier:
-            barrier.wait(30)
-        times = []
-        for chart in charts:
-            rows, ms = fetch(client, chart)
-            if rows != expected:
-                raise ValueError((rows, expected))
-            times.append(round(ms))
-        return times
+        generation, targets, ids = charts
+        with protected_charts(history, generation, targets):
+            if barrier:
+                barrier.wait(30)
+            times = []
+            for chart in ids:
+                rows, ms = fetch(client, chart)
+                if rows != expected:
+                    raise ValueError((rows, expected))
+                times.append(round(ms))
+            return times
 
     def drop(table):
         c.execute(f"DROP TABLE IF EXISTS GD.S.{table}")
 
     prepare(first, old)
-    charts = register(first)
+    charts = register(first, 0)
     history.publish(-1, first, "initial", lambda _: None)
     with (
         Session(history, c) as pinned,
@@ -98,7 +100,7 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
         c.execute("UPDATE sales SET cents=cents+1 WHERE id=0")
         prepare(second, new)
         print("BI during update ms", [j.result() for j in jobs], flush=True)
-        current = register(second)
+        current = register(second, 1)
         for when, rc, g in (("before", 71, 0), ("after", 72, 1)):
             jobs = [
                 pool.submit(dashboard, client, charts, old) for client in (api, other)

@@ -85,3 +85,31 @@ class Tests(unittest.TestCase):
                     fresh.execute("USE GENERATION 0")
 
         self.assertEqual(self.h.collect(1, drop), 1)
+
+    def test_chart_lifetime(self):
+        from mart_generation import protected_charts
+
+        with self.assertRaises(OSError), protected_charts(self.h, 0, pair(self.op)):
+            self.h.publish(0, str(uuid4()), "next", lambda _: None)
+            self.assertEqual(self.h.collect(1, self.fail), 0)
+            raise OSError("interrupted chart")
+        self.assertEqual(self.h.collect(1, lambda _: None), 1)
+
+    def test_abandoned(self):
+        key = str(uuid4())
+        lost = []
+
+        def fail(base, sources, targets):
+            lost.extend(targets)
+            self.assertEqual(self.h.reap(self.fail), 0)
+            raise OSError("interrupted")
+
+        with self.assertRaises(OSError):
+            self.h.publish_retry(key, "test", fail)
+        dropped = []
+        self.assertEqual(self.h.reap(dropped.append), 1)
+        self.assertEqual(dropped, lost)
+        self.assertEqual(self.h.publish_retry(key, "test", lambda *_: None), 1)
+        self.assertEqual(self.h.publish_retry(key, "test", self.fail), 1)
+        with self.assertRaises(Conflict):
+            self.h.publish_retry(key, "other", self.fail)
