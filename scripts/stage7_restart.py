@@ -65,7 +65,19 @@ def race(history, origin, port, total):
             reader.execute("SELECT SUM(total) FROM SUMMARY").fetchone()[0] == total + 7
         )
         assert reader.execute("SELECT cents FROM FACT WHERE id=1").fetchall() == [(8,)]
-        reader.execute("UNSET GENERATION")
+        reader.execute("ALTER SESSION SET INTEGER_MODE='NUMBER38'")
+        if reader.execute(
+            "SELECT TRY_CAST('9223372036854775808' AS INT) FROM SUMMARY LIMIT 1"
+        ).fetchone() != (2**63,):
+            raise AssertionError("wide pin")
+        reader.execute("RESET PUBLICATION SESSION")
+        if reader.execute(
+            "SELECT TRY_CAST('9223372036854775808' AS INT)"
+        ).fetchone() != (None,):
+            raise AssertionError("profile not reset")
+        with history.write() as db:
+            if db.execute("SELECT COUNT(*) FROM native_pins WHERE g>=0").fetchone()[0]:
+                raise AssertionError("pin not reset")
         assert history.reap(lambda t: reader.execute(f"DROP TABLE IF EXISTS {t}")) == 1
     print("PASS rebuilt competing candidate and reclaimed loser", flush=True)
 
@@ -145,8 +157,22 @@ def run(port, phase, path):
             a.execute("UPDATE sales SET cents=cents+1 WHERE id=1")
             a.execute("UPDATE audit SET val=val+1 WHERE id=1")
             path.write_text(a.transaction_id)
-            Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
-            a.commit()
+
+            def prepare(base, sources, targets):
+                assert base == 0
+                with lh.connect(origin, token=admin_token(int(port))) as writer:
+                    writer.execute("USE WAREHOUSE WH")
+                    writer.execute("USE SCHEMA GD.S")
+                    for target, source in zip(targets, sources, strict=True):
+                        writer.execute(f"CREATE TABLE {target} CLONE {source}")
+                Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
+                a.commit()
+                raise AssertionError("missing interruption")
+
+            path.with_suffix(".request").write_text(str(uuid4()))
+            history.publish_retry(
+                path.with_suffix(".request").read_text(), "delta1", prepare
+            )
             raise AssertionError("missing interruption")
         observer = lh.connect(origin, token=admin_token(int(port)))
         observer.execute("USE WAREHOUSE WH")
@@ -166,7 +192,38 @@ def run(port, phase, path):
             a.execute("COMMIT", operation_id=path.read_text())
             state(1)
         observer.close()
-        publish(0)
+        check(0)
+        request = path.with_suffix(".request").read_text()
+        dropped = []
+
+        def drop(table):
+            c.execute(f"DROP TABLE IF EXISTS {table}")
+            dropped.append(table)
+
+        def recover(base, sources, targets):
+            assert base == 0
+            fact, summary = targets
+            c.execute(f"CREATE TABLE {fact} CLONE sales")
+            c.execute(
+                f"CREATE TABLE {summary} AS SELECT category,COUNT(*) AS n,SUM(cents) AS total FROM {fact} GROUP BY category"
+            )
+            assert c.execute(f"SELECT SUM(n),SUM(total) FROM {summary}").fetchone() == (
+                size,
+                total + 1,
+            )
+
+        assert history.publish_retry(request, "delta1", recover, drop=drop) == 1
+        assert len(dropped) == 2
+        assert (
+            history.publish_retry(
+                request, "delta1", lambda *_: sys.exit("duplicate publish")
+            )
+            == 1
+        )
+        print(
+            "PASS publisher recovery, reclaimed pair and deduplicated request",
+            flush=True,
+        )
         check(0)
         assert history.collect(1, lambda _: sys.exit("pinned retired")) == 0
         b.execute("USE GENERATION 1")
