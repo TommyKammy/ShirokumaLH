@@ -40,7 +40,7 @@ def observe(api, other, c, origin, tmp, save, fetch):
             if pair == names(1) and not rounds[1]:
                 # These requests use the generation selected before the cutover.
                 dashboard(api, charts, old)
-                python(before, old)
+                python(pin(c, qualified=True, generation=0), old)
                 charts = register(pair)
             if pair not in (before, names(1)) or (rounds[1] and pair == before):
                 raise RuntimeError("Invalid generation transition")

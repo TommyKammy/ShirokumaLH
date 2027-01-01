@@ -90,7 +90,7 @@ def exercise(port, tmp, env, changes, db, old, verify):
             "committed delete",
         )
         expected = db.execute(REFERENCE).fetchall()
-        observe(port, tmp, old, expected, recover)
+        observe(port, tmp, old, expected, lambda: concurrent_read(tmp, env, recover))
         for key in ("LH_MART_OP_FACT", "LH_MART_OP_BY_CATEGORY"):
             op = env[key]
             proofs = c.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
@@ -137,3 +137,73 @@ def observe(port, tmp, old, new, recover):
     except BaseException:
         stop_readers(child)
         raise
+
+
+READ_PAIR = """
+{% macro observe_pair(expected) %}
+  {% for attempt in range(2000) %}
+    {% set g = run_query('SELECT COUNT(*) FROM GD.S.mart_done').rows[0][0]|int %}
+    {% if g not in [0,1] or (attempt == 0 and g != 0) %}
+      {{ exceptions.raise_compiler_error('unexpected publication') }}
+    {% endif %}
+    {% for sql in ['SELECT category,COUNT(*),SUM(cents) FROM GD.S.PUB_FACT_' ~ g ~ ' GROUP BY category ORDER BY category',
+                   'SELECT category,n,total FROM GD.S.PUB_SUMMARY_' ~ g ~ ' ORDER BY category'] %}
+      {% set actual = run_query(sql).rows|map('list')|list %}
+      {% if actual != expected[g] %}
+        {{ exceptions.raise_compiler_error('mixed dbt publication ' ~ actual) }}
+      {% endif %}
+    {% endfor %}
+    {% if attempt == 0 %}{{ log('paired reader ready', info=True) }}{% endif %}
+    {% if g == 1 %}
+      {{ log('paired reader passed after ' ~ attempt, info=True) }}
+      {{ return(none) }}
+    {% endif %}
+  {% endfor %}
+  {{ exceptions.raise_compiler_error('no cutover') }}
+{% endmacro %}
+"""
+
+
+def concurrent_read(tmp, env, recover):
+    import shutil
+
+    project = tmp / "reader"
+    shutil.copytree(tmp / "project", project)
+    (project / "macros").mkdir(exist_ok=True)
+    (project / "macros/observe_pair.sql").write_text(READ_PAIR)
+    args = {"expected": json.loads((tmp / "expected.json").read_text())}
+    output = tmp / "observer.log"
+    with (
+        output.open("w") as log,
+        subprocess.Popen(
+            [
+                "dbt",
+                "run-operation",
+                "observe_pair",
+                "--args",
+                json.dumps(args),
+                "--profiles-dir",
+                str(project),
+            ],
+            cwd=project,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        ) as reader,
+    ):
+        try:
+            deadline = time.monotonic() + 120
+            while "paired reader ready" not in output.read_text():
+                if reader.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(output.read_text()[-1500:])
+                time.sleep(0.1)
+            recover()
+            if (
+                reader.wait(timeout=120)
+                or "paired reader passed" not in output.read_text()
+            ):
+                raise RuntimeError(output.read_text()[-1500:])
+            print("PASS dbt paired reads", flush=True)
+        finally:
+            if reader.poll() is None:
+                reader.kill()
