@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event
 
 import shirokumalh as lh
+from mart_reader import names, pin
 from stage3f_restart import admin_token
 from stage3l_quality import adjustments, settlement_lineage
 
@@ -40,6 +41,17 @@ def run(port, phase, path):
         lh.connect(origin, token=os.environ["LH_MERGE_SESSION"]) as a,
         lh.connect(origin, token=admin_token(port)) as b,
     ):
+
+        def candidate(version):
+            if not os.getenv("LH_PIN_TEST"):
+                return
+            for target, source, change in zip(
+                names(version, tables=TABLES), TABLES, (-10, 10, 1, 1), strict=True
+            ):
+                a.execute(f"CREATE TABLE {target} CLONE {source}")
+                if version:
+                    a.execute(f"UPDATE {target} SET val=val{change:+d} WHERE id=1")
+
         if phase == "start":
             for sql in (
                 "CREATE WAREHOUSE wh",
@@ -50,12 +62,42 @@ def run(port, phase, path):
             ):
                 a.execute(sql)
             for table, value in zip(TABLES, expected(0)):
-                marker = f",marker_{table} BIGINT" if os.getenv("LH_EXTERNAL_MARKER") else ""
+                marker = (
+                    f",marker_{table} BIGINT" if os.getenv("LH_EXTERNAL_MARKER") else ""
+                )
                 a.execute(f"CREATE TABLE {table}(id BIGINT,val BIGINT{marker})")
                 a.execute(f"INSERT INTO {table}(id,val) VALUES(1,{value})")
+            if os.getenv("LH_PIN_TEST"):
+                # Candidate rows are private until the progress update commits.
+                a.execute("CREATE TABLE versions(batch_id BIGINT)")
+                a.execute(
+                    "INSERT INTO versions VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9)"
+                )
+                a.execute(
+                    "CREATE VIEW mart_done AS SELECT batch_id FROM versions JOIN progress ON batch_id<=val WHERE id=1"
+                )
+                candidate(0)
+                candidate(1)
         b.execute("USE WAREHOUSE wh")
         b.execute("USE SCHEMA gd.s")
         b.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+
+        def publication(version):
+            if not os.getenv("LH_PIN_TEST"):
+                return
+            assert pin(b, tables=TABLES) == names(version, tables=TABLES)
+            for i in range(version + 1):
+                tables = pin(b, tables=TABLES, generation=i)
+                assert tuple(
+                    b.execute(f"SELECT val FROM {t} WHERE id=1").fetchone()[0]
+                    for t in tables
+                ) == expected(i)
+            if version == 0:
+                try:
+                    pin(b, tables=TABLES, generation=1)
+                except ValueError:
+                    return
+                raise AssertionError("candidate visible")
 
         def snapshot():
             rows = b.execute(READ).fetchall()
@@ -94,20 +136,25 @@ def run(port, phase, path):
                 work = Path(os.environ["LH_N3_OBSERVE"])
                 (work / "observe").touch()
                 for _ in range(600):
-                    if all((work / f"{label}.ready").exists() for label in ("python", "bi")):
+                    if all(
+                        (work / f"{label}.ready").exists() for label in ("python", "bi")
+                    ):
                         break
                     time.sleep(0.1)
                 else:
                     raise TimeoutError("readers not ready")
+            publication(0)
             path.write_text(a.transaction_id)
             Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
             a.commit()
             raise AssertionError("expected interruption")
         assert snapshot() == (0 if os.environ["LH_EDGE_PAIR"] == "before" else 1)
+        publication(snapshot())
         b.execute("INSERT INTO adjustments VALUES(2,100,10,1)")
         for _ in range(2):
             a.execute("COMMIT", operation_id=path.read_text())
             assert snapshot() == 1
+            publication(1)
             assert b.execute("SELECT id FROM events").fetchall() == [(2,)]
         paths = settlement_lineage(a.execute("SHOW LAST STREAM COMMIT").fetchall())
         assert paths["SALES.VAL"][0] == path.read_text()
@@ -145,12 +192,14 @@ def run(port, phase, path):
                 for version in range(2, 10):
                     if version > 2:
                         a.execute(f"INSERT INTO adjustments VALUES({version},100,10,1)")
+                    candidate(version)
                     stage(a)
                     a.commit()
             finally:
                 done.set()
             seen = result.result()
         assert b.execute("SELECT * FROM events").fetchall() == []
+        publication(9)
         assert snapshot() == 9 and len(set(seen)) > 1, seen
         a.execute("INSERT INTO adjustments VALUES(1,100,10,1)")
         try:

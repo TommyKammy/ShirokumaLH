@@ -343,12 +343,13 @@ impl Deriver<'_> {
         // `JOIN ... USING`・`NATURAL JOIN` の共通の列は1回だけ数え、半結合・反結合は片側だけを出力する。
         let mut star: Vec<OutCol> = Vec::new();
         for t in &s.from {
+            let start = from.len();
             let first = self.relation_columns(&t.relation, ctes)?;
             self.charge(first.1.len())?;
             let mut item: Vec<OutCol> = first.1.clone();
             from.push(first);
             for j in &t.joins {
-                let right = self.relation_columns(&j.relation, ctes)?;
+                let mut right = self.relation_columns(&j.relation, ctes)?;
                 let shared: Vec<String> = match crate::bind::join_constraint(&j.join_operator) {
                     Some(sqlparser::ast::JoinConstraint::Using(cols)) => cols
                         .iter()
@@ -364,6 +365,36 @@ impl Deriver<'_> {
                 };
                 self.charge(right.1.len())?;
                 use sqlparser::ast::JoinOperator as J;
+                // Null extension applies only within this FROM item. USING keys
+                // in the unqualified star come from the preserved side.
+                if matches!(
+                    j.join_operator,
+                    J::Right(_) | J::RightOuter(_) | J::FullOuter(_)
+                ) {
+                    for (_, cols) in &mut from[start..] {
+                        for col in cols {
+                            col.nullable = true;
+                        }
+                    }
+                    for col in &mut item {
+                        if !matches!(j.join_operator, J::FullOuter(_))
+                            && shared.contains(&col.name)
+                            && let Some(key) = right.1.iter().find(|c| c.name == col.name)
+                        {
+                            col.nullable = key.nullable;
+                        } else {
+                            col.nullable = true;
+                        }
+                    }
+                }
+                if matches!(
+                    j.join_operator,
+                    J::Left(_) | J::LeftOuter(_) | J::FullOuter(_) | J::OuterApply
+                ) {
+                    for col in &mut right.1 {
+                        col.nullable = true;
+                    }
+                }
                 match &j.join_operator {
                     J::Semi(_) | J::LeftSemi(_) | J::Anti(_) | J::LeftAnti(_) => {}
                     J::RightSemi(_) | J::RightAnti(_) => item = right.1.clone(),
@@ -382,7 +413,10 @@ impl Deriver<'_> {
         // 列の型を引く。修飾子（`t`・`s.t`・`d.s.t`）は、項目の修飾子の末尾と比べる（`t.*` と同じ）。
         // 一致する列が複数あって型が違えば、型は分からないとする。
         // 列を引く。`Err` は見つからない（定義が読めないので公開しない）、`Ok(None)` は複数あって型が違う。
-        let types = ExprTypes { from: &from };
+        let types = ExprTypes {
+            from: &from,
+            output: &star,
+        };
         let typed = |e: &Expr| -> Result<(String, bool)> { types.typed(e) };
         let mut out = Vec::new();
         for item in &s.projection {
@@ -550,6 +584,7 @@ fn function_exprs(f: &sqlparser::ast::Function) -> Option<Vec<&Expr>> {
 }
 
 struct ExprTypes<'a> {
+    output: &'a [OutCol],
     from: &'a [(Vec<String>, Vec<OutCol>)],
 }
 
@@ -558,8 +593,9 @@ impl<'a> ExprTypes<'a> {
         let mut hits = self
             .from
             .iter()
-            .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
+            .filter(|(q, _)| !qualifier.is_empty() && q.ends_with(qualifier))
             .flat_map(|(_, c)| c.iter())
+            .chain(self.output.iter().filter(|_| qualifier.is_empty()))
             .filter(|c| c.name == name);
         let Some(first) = hits.next() else {
             let shown = qualifier
@@ -703,6 +739,21 @@ impl<'a> ExprTypes<'a> {
                 };
                 let args = function_exprs(f).unwrap_or_default();
                 let fixed = match name.as_str() {
+                    "TO_NUMBER" | "TO_DECIMAL" | "TO_NUMERIC" | "TRY_TO_NUMBER"
+                    | "TRY_TO_DECIMAL" | "TRY_TO_NUMERIC"
+                        if (1..=3).contains(&args.len()) =>
+                    {
+                        let literal = |index: usize, default: u8| {
+                            args.get(index)
+                                .map_or(Some(default), |e| e.to_string().parse::<u8>().ok())
+                        };
+                        literal(1, 38).zip(literal(2, 0)).and_then(|(p, s)| {
+                            ((1..=38).contains(&p)
+                                && s <= p
+                                && (s < 38 || !name.starts_with("TRY_")))
+                            .then(|| format!("NUMBER({p},{s})"))
+                        })
+                    }
                     "OBJECT_CONSTRUCT" | "OBJECT_CONSTRUCT_KEEP_NULL" | "OBJECT_DELETE" => {
                         Some("OBJECT".to_string())
                     }
@@ -743,6 +794,7 @@ impl<'a> ExprTypes<'a> {
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
                     "TIME_FROM_PARTS" => Some("TIME".to_string()),
+                    "TO_TIMESTAMP_LTZ" | "TRY_TO_TIMESTAMP_LTZ" => Some("TIMESTAMP_LTZ".into()),
                     "TIMESTAMP_FROM_PARTS" | "TRY_TO_TIMESTAMP_NTZ" => {
                         Some("TIMESTAMP_NTZ".to_string())
                     }
@@ -756,9 +808,32 @@ impl<'a> ExprTypes<'a> {
                             Some(e) if null_round_scale(e) == Some(true) => Some(0),
                             Some(e) => round_places(e),
                         };
-                        fixed_shape(&self.typed(args[0])?.0)
-                            .zip(places)
-                            .map(|((_, s), n)| format!("NUMBER(38,{})", n.clamp(0, s.into())))
+                        let dynamic = if places.is_none() {
+                            let ty = self.typed(args[1])?.0;
+                            matches!(
+                                ty.as_str(),
+                                "BIGINT"
+                                    | "INT"
+                                    | "INTEGER"
+                                    | "SMALLINT"
+                                    | "TINYINT"
+                                    | "BYTEINT"
+                                    | "NULL"
+                            ) || matches!(fixed_shape(&ty), Some((_, 0)))
+                        } else {
+                            false
+                        };
+                        let input = self.typed(args[0])?.0;
+                        let shape = match input.as_str() {
+                            "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
+                                Some((38, 0))
+                            }
+                            _ => fixed_shape(&input),
+                        };
+                        shape.and_then(|(_, s)| {
+                            let n = places.or_else(|| dynamic.then_some(s.into()))?;
+                            Some(format!("NUMBER(38,{})", n.clamp(0, s.into())))
+                        })
                     }
                     "CONVERT_TIMEZONE" if args.len() == 3 => Some("TIMESTAMP_NTZ".into()),
                     "DATEADD" | "TIMEADD" | "TIMESTAMPADD" if args.len() == 3 => {
@@ -840,10 +915,7 @@ fn scale_decimal(ty: &str) -> Option<(u8, u8)> {
 
 fn fits_scale_cast(ty: &str, n: i64) -> bool {
     match ty {
-        "BYTEINT" | "TINYINT" => i8::try_from(n).is_ok(),
-        "SMALLINT" => i16::try_from(n).is_ok(),
-        "INT" | "INTEGER" => i32::try_from(n).is_ok(),
-        "BIGINT" => true,
+        "BYTEINT" | "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" => true,
         _ => matches!(scale_decimal(ty),Some((p,0)) if i128::from(n).abs()<10i128.pow(p.into())),
     }
 }

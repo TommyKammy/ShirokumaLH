@@ -97,6 +97,24 @@ pub struct SnowflakeTypePlanner;
 
 impl TypePlanner for SnowflakeTypePlanner {
     fn plan_type_field(&self, sql_type: &SqlDataType) -> Result<Option<FieldRef>> {
+        // Match the local Iceberg Long mapping for unqualified integer aliases.
+        if matches!(
+            sql_type,
+            SqlDataType::TinyInt(None)
+                | SqlDataType::SmallInt(None)
+                | SqlDataType::Int(None)
+                | SqlDataType::Integer(None)
+        ) {
+            return Ok(Some(DataType::Int64.into_nullable_field_ref()));
+        }
+        if let SqlDataType::Custom(name, modifiers) = sql_type
+            && modifiers.is_empty()
+            && let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
+            && ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("BYTEINT")
+        {
+            return Ok(Some(DataType::Int64.into_nullable_field_ref()));
+        }
         Ok(decimal_type_info(sql_type)?.map(|(precision, scale)| {
             DataType::Decimal128(precision, scale).into_nullable_field_ref()
         }))
@@ -212,6 +230,7 @@ impl ScalarUDFImpl for CheckedIntegerOp {
 enum FixedOp {
     Binary(Operator, i8, i8, u8),
     Round(i64, bool),
+    DynamicRound(bool),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -245,6 +264,28 @@ fn rounded_ratio(x: i256, y: i256) -> Option<i128> {
         0
     };
     q.to_i128()?.checked_add(correction)
+}
+
+// Dynamic scales share one output schema. Restore trailing zeroes exactly.
+fn round_fixed(x: i128, scale: i8, places: i64, even: bool, output: i8) -> Option<i128> {
+    let digits = i64::from(scale) - places;
+    if digits <= 0 {
+        return Some(x);
+    }
+    if digits > 38 {
+        return Some(0);
+    }
+    let divisor = 10i128.pow(digits as u32);
+    let remainder = (x % divisor).abs();
+    let rounded = x / divisor
+        + if remainder > divisor / 2
+            || (remainder == divisor / 2 && (!even || (x / divisor) % 2 != 0))
+        {
+            x.signum()
+        } else {
+            0
+        };
+    rounded.checked_mul(10i128.pow((i64::from(output) - places) as u32))
 }
 
 impl Fixed {
@@ -285,26 +326,21 @@ impl Fixed {
                     _ => unreachable!(),
                 }
             }
-            FixedOp::Round(places, even) => {
-                let digits = i64::from(self.scale) - places;
-                if digits <= 0 {
-                    return Ok(x);
+            FixedOp::DynamicRound(even) => {
+                if !(-38..=38).contains(&y) {
+                    return Err(DataFusionError::Execution(
+                        "ROUND scale overflow: outside -38..38".into(),
+                    ));
                 }
-                if digits > 38 {
-                    return Ok(0);
-                }
-                let divisor = 10i128.pow(digits as u32);
-                let remainder = (x % divisor).abs();
-                let rounded = x / divisor
-                    + if remainder > divisor / 2
-                        || (remainder == divisor / 2 && (!even || (x / divisor) % 2 != 0))
-                    {
-                        x.signum()
-                    } else {
-                        0
-                    };
-                rounded.checked_mul(10i128.pow((-places).max(0) as u32))
+                round_fixed(x, self.scale, y as i64, even, self.scale)
             }
+            FixedOp::Round(places, even) => round_fixed(
+                x,
+                self.scale,
+                places,
+                even,
+                places.clamp(0, self.scale.into()) as i8,
+            ),
         };
         value
             .filter(|n| n.unsigned_abs() < 10u128.pow(38))
@@ -319,6 +355,8 @@ impl ScalarUDFImpl for Fixed {
             FixedOp::Binary(Operator::Minus, ..) => "lh_number_sub",
             FixedOp::Binary(Operator::Multiply, ..) => "lh_number_mul",
             FixedOp::Binary(..) => "lh_number_div",
+            FixedOp::DynamicRound(true) => "lh_number_dynamic_even",
+            FixedOp::DynamicRound(false) => "lh_number_dynamic_away",
             FixedOp::Round(_, true) => "lh_number_round_even",
             FixedOp::Round(_, false) => "lh_number_round",
         }
@@ -328,6 +366,7 @@ impl ScalarUDFImpl for Fixed {
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(match self.op {
+            FixedOp::DynamicRound(_) => DataType::Decimal128(38, self.scale),
             FixedOp::Round(n, _) => {
                 DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8)
             }
@@ -349,9 +388,12 @@ impl ScalarUDFImpl for Fixed {
         };
         let x = decimal(0)?;
         let y = decimal(arrays.len() - 1)?;
-        if let FixedOp::Binary(_, a, b, _) = self.op
-            && (x.scale() != a || y.scale() != b)
-        {
+        let valid = match self.op {
+            FixedOp::Binary(_, a, b, _) => x.scale() == a && y.scale() == b,
+            FixedOp::Round(..) => x.scale() == self.scale,
+            FixedOp::DynamicRound(_) => x.scale() == self.scale && y.scale() == 0,
+        };
+        if !valid {
             return Err(DataFusionError::Internal(
                 "Decimal operand scales changed after analysis".into(),
             ));
@@ -1364,16 +1406,22 @@ fn rewrite_with_formats(
         if let Expr::ScalarFunction(f) = &e
             && matches!(f.func.name(), "round" | "__lh_round_even" | "__lh_round_away")
             && (1..=2).contains(&f.args.len())
-            && let DataType::Decimal128(_, scale @ 0..=38) = f.args[0].get_type(schema)?
+            && let input_type = f.args[0].get_type(schema)?
+            && (is_integer(&input_type) || matches!(input_type, DataType::Decimal128(_, 0..=38)))
         {
             use datafusion::scalar::ScalarValue;
+            // Never route 64-bit integer ties through Float64.
+            let (operand, scale) = match input_type {
+                DataType::Decimal128(_, s) => (f.args[0].clone(), s),
+                _ => (cast(f.args[0].clone(), DataType::Decimal128(38, 0)), 0),
+            };
             let even = f.func.name() == "__lh_round_even";
             let null_scale = f.args.get(1).map(null_round_scale).transpose()?.unwrap_or(false);
             if null_scale {
                 // Keep the operand in the plan: a failing cast or division must still fail.
                 let null = Expr::Literal(ScalarValue::Decimal128(None, 38, 0), None);
                 return Ok(Transformed::yes(Fixed::expr(
-                    FixedOp::Round(0, even), scale, vec![f.args[0].clone(), null],
+                    FixedOp::Round(0, even), scale, vec![operand, null],
                 )));
             }
             let places = match f.args.get(1) {
@@ -1394,7 +1442,14 @@ fn rewrite_with_formats(
                 return Ok(Transformed::yes(Fixed::expr(
                     FixedOp::Round(n, even),
                     scale,
-                    vec![f.args[0].clone()],
+                    vec![operand],
+                )));
+            }
+            let ty = f.args[1].get_type(schema)?;
+            if is_integer(&ty) || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null) {
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::DynamicRound(even), scale,
+                    vec![operand, cast(f.args[1].clone(), DataType::Decimal128(38, 0))],
                 )));
             }
         }
@@ -1406,7 +1461,7 @@ fn rewrite_with_formats(
                 return Err(datafusion::arrow::error::ArrowError::CastError("Expected integer ROUND scale".into()).into());
             }
             return Err(DataFusionError::NotImplemented(
-                "ROUND mode requires Decimal128 NUMBER and a constant scale".into(),
+                "ROUND mode requires Decimal128 NUMBER and an integer scale".into(),
             ));
         }
         if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e

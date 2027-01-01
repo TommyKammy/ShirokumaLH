@@ -21,6 +21,26 @@ class GenerationTests(unittest.TestCase):
         create table mart_stream as select * from sales where false
         """)
 
+    def test_multi_table_pin(self):
+        for tables in ((), ("a", "A"), ("a.b",), ("a b",), ("a;",), "sales"):
+            with self.assertRaises(ValueError):
+                pin(self.db, tables=tables)
+        self.assertEqual(
+            pin(self.db, tables=("sales", "stock", "returns")),
+            ("PUB_SALES_0", "PUB_STOCK_0", "PUB_RETURNS_0"),
+        )
+
+    def test_explicit_pin(self):
+        for value in (True, -1, 1, 0.0, "0"):
+            with self.assertRaises(ValueError):
+                pin(self.db, generation=value)
+        self.db.execute("insert into mart_done values (1),(2)")
+        for value in range(3):
+            self.assertEqual(pin(self.db, generation=value), names(value))
+        self.db.execute("insert into mart_done values (4)")
+        with self.assertRaises(RuntimeError):
+            pin(self.db, generation=1)
+
     def test_pin_survives_cutover(self):
         before = pin(self.db)
         verify_pair(self.db, names(1))

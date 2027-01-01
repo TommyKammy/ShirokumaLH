@@ -159,17 +159,23 @@ impl Engine {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        let inferred_variants: Vec<Option<String>> = if inferred.len() == physical_fields.len() {
+        let logical_hints: Vec<Option<String>> = if inferred.len() == physical_fields.len() {
             inferred
                 .iter()
-                .map(|c| crate::variant::variant_kind_of(&c.logical_type).map(str::to_string))
+                .map(|c| {
+                    if c.logical_type == "TIMESTAMP_LTZ" {
+                        Some(c.logical_type.clone())
+                    } else {
+                        crate::variant::variant_kind_of(&c.logical_type).map(str::to_string)
+                    }
+                })
                 .collect()
         } else {
             vec![None; physical_fields.len()]
         };
         let columns = physical_fields
             .iter()
-            .zip(inferred_variants)
+            .zip(logical_hints)
             .map(|(f, variant)| {
                 Ok(ColumnSpec {
                     name: f.name().clone(),
@@ -382,6 +388,8 @@ fn cast_ctas_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
             .iter()
             .flatten()
             .any(|v| v % 1000 != 0),
+        // Zoned-to-zoned Arrow casts preserve the instant, not the wall clock.
+        (Timestamp(Microsecond, Some(_)), Timestamp(Microsecond, Some(_))) => false,
         (Time32(_) | Time64(_), Time64(Microsecond))
         | (Timestamp(_, None), Timestamp(Microsecond, None)) => false,
         (_, Time64(_) | Timestamp(_, _)) => {
@@ -426,6 +434,12 @@ fn cast_ctas_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
 fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
     use DataType::*;
     if let Some(kind) = variant {
+        // A zone alone cannot distinguish LTZ from offset-preserving TZ.
+        if kind == "TIMESTAMP_LTZ"
+            && !matches!(f.data_type(), Timestamp(TimeUnit::Microsecond, Some(_)))
+        {
+            return Err(EngineError::unsupported("LTZ requires zoned microseconds"));
+        }
         return Ok(kind.to_string());
     }
     Ok(match f.data_type() {
@@ -562,6 +576,16 @@ mod tests {
             assert_eq!(ctas_logical_type(&field(ty), None).unwrap(), name);
         }
         let zoned = field(DataType::Timestamp(Microsecond, Some("UTC".into())));
+        assert_eq!(
+            ctas_logical_type(&zoned, Some("TIMESTAMP_LTZ")).unwrap(),
+            "TIMESTAMP_LTZ"
+        );
+        for ty in [
+            DataType::Timestamp(Microsecond, None),
+            DataType::Timestamp(Nanosecond, Some("UTC".into())),
+        ] {
+            assert!(ctas_logical_type(&field(ty), Some("TIMESTAMP_LTZ")).is_err());
+        }
         assert_eq!(
             ctas_logical_type(&zoned, None).unwrap_err().code,
             ErrorCode::FeatureNotSupported

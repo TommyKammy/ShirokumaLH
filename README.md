@@ -14,9 +14,9 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 ## ローカルQuickstart
 
-**[v0.1.0-preview.2](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.2)** は Apple Silicon Mac の単一 Native 向けソース実験版です。Assets の `ShirokumaLH-ac10e6cb068b.tar.gz` と `ShirokumaLH-ac10e6cb068b.sha256` を使い、[前提と手順](samples/quickstart/PREVIEW.md)に従って `make preview-check` を実行します。SQL・Python・dbt・Superset の合成売上デモを順に検証します。専用マートでは公開世代を固定できますが、作業表を直接読むと明細と集計に時点差があります。
+**[v0.1.0-preview.3](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.3)** は Apple Silicon Mac と Linux x86_64 の単一 Native 向けソース実験版です。Assets の `ShirokumaLH-4b16f9623df0.tar.gz` と `ShirokumaLH-4b16f9623df0.sha256` を使い、[前提と手順](samples/quickstart/PREVIEW.md)に従って `make preview-check` を実行します。SQL・Python・dbt・Superset の合成売上デモを順に検証します。専用マートでは公開世代を固定できますが、作業表を直接読むと明細と集計に時点差があります。
 
-[Native互換仕様の追補](docs/spec/snowflake-native.md) ｜ [段階5の完了範囲・段階6の計画](docs/plans/stage-6.md) ｜ [配布物の検証記録](docs/measurements/preview-2.md)。[Query IDでの実行診断](docs/measurements/stage-6-01.md) は開発版向けです。
+[Native互換仕様の追補](docs/spec/snowflake-native.md) ｜ [段階5の完了範囲・段階6の計画](docs/plans/stage-6.md) ｜ [配布物の検証記録](docs/measurements/preview-3.md)。[Query IDでの実行診断](docs/measurements/stage-6-01.md) は preview.3 に含まれます。
 
 初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
 

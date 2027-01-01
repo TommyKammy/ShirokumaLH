@@ -171,7 +171,13 @@ def decode_json_result(payload: Any, *, query_id: str | None = None) -> pa.Table
             except Exception as exc:
                 raise _error(f"Column {name!r} could not be converted to Arrow.", query_id) from exc
         arrays.append(array)
-        fields.append(pa.field(name, dtype, nullable=True))
+        # Legacy responses omit the flag. Never infer constraints from a page of data.
+        nullable = columns[index].get("nullable", True)
+        if not isinstance(nullable, bool):
+            raise _error(f"Column {name!r} has an invalid nullable flag.", query_id)
+        if not nullable and (array.null_count or pa.types.is_null(dtype)):
+            raise _error(f"Non-nullable column {name!r} has NULL data or type.", query_id)
+        fields.append(pa.field(name, dtype, nullable=nullable))
 
     schema = pa.schema(fields)
     try:

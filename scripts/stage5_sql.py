@@ -15,6 +15,16 @@ import pyarrow as pa
 import shirokumalh as lh
 from sqlalchemy import create_engine
 from stage3f_restart import admin_token
+from stage7_types import (
+    dst,
+    dynamic_round,
+    integer_aliases,
+    integer_profile,
+    integer_round,
+    integer_storage,
+    nullability,
+    wide_integers,
+)
 
 DEC = pa.decimal128
 TS = pa.timestamp("us")
@@ -345,13 +355,11 @@ def boundaries(c):
         raise AssertionError("epoch unit boundaries in non-UTC session")
     c.execute("ALTER SESSION SET TIMEZONE='UTC'")
     for suffix in ("", " WHERE FALSE", " LIMIT 0"):
-        try:
-            c.execute("SELECT ROUND(n,id,'HALF_TO_EVEN') AS e FROM samples" + suffix)
-        except lh.Error as exc:
-            if exc.code != "FEATURE_NOT_SUPPORTED":
-                raise
-        else:
-            raise AssertionError("dynamic mode scale accepted" + suffix)
+        c.execute("SELECT ROUND(n,id,'HALF_TO_EVEN') AS e FROM samples" + suffix)
+        rows = c.fetchall()
+        expected_rows = [] if suffix else [(D("2.00"),), (D("-3.50"),), (D("2.51"),), (None,)]
+        if sorted(rows, key=str) != sorted(expected_rows, key=str) or c.arrow_table.schema.types != [DEC(38, 2)]:
+            raise AssertionError((suffix, rows, c.arrow_table.schema))
     c.execute("""CREATE VIEW shapes AS SELECT n+n AS a,n-n AS b,n/n AS c,
     ROUND(n) AS d, ROUND(n,-1,'HALF_TO_EVEN') AS e,ROUND(n,NULL::INT) AS f,
     TIMESTAMPADD(minute,1,DATE '2024-01-01') AS t FROM samples""")
@@ -388,6 +396,14 @@ def run(port):
             c.execute(sql)
         misses = gap(c)
         boundaries(c)
+        nullability(c)
+        dynamic_round(c)
+        integer_round(c)
+        integer_aliases(c)
+        wide_integers(c)
+        integer_profile(c)
+        integer_storage(c)
+        dst(c)
         dbt(port)
         for kind in ("table", "view"):
             c.execute(f"DESC {kind} typed_{kind}")

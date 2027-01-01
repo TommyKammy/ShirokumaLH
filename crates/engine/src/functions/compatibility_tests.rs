@@ -974,10 +974,6 @@ async fn fixed_round_modes_and_null_conversions() {
             ErrorCode::FeatureNotSupported,
         ),
         (
-            "ROUND(2.51::NUMBER(4,2),id,'HALF_TO_EVEN') FROM (SELECT 1 AS id) t WHERE FALSE",
-            ErrorCode::FeatureNotSupported,
-        ),
-        (
             "ROUND(1.25::NUMBER(4,2),NULL::DATE)",
             ErrorCode::InvalidValueForType,
         ),
@@ -1030,5 +1026,75 @@ async fn haversine_in_kilometres_and_invalid_signatures() {
         "SELECT HAVERSINE('40.7','-74.0','34.0','-118.2')",
     ] {
         assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn integer_round_keeps_exact_ties_and_widens_carry() {
+    check(
+        "SELECT ROUND(n,k,'HALF_TO_EVEN') AS e,ROUND(n,k) AS a
+         FROM (VALUES (1,90071992547409925,-1),(2,9223372036854775807,-1),
+                      (3,-25,-1),(4,1,NULL),(5,NULL,2)) t(id,n,k) ORDER BY id",
+        &[
+            Some("90071992547409920"),
+            Some("90071992547409930"),
+            Some("9223372036854775810"),
+            Some("9223372036854775810"),
+            Some("-20"),
+            Some("-30"),
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn round_by_row_preserves_scale_and_detects_overflow() {
+    check(
+        "SELECT ROUND(n::NUMBER(38,2),k,'HALF_TO_EVEN') AS e,ROUND(n::NUMBER(38,2),k) AS a
+         FROM (VALUES (1,'2.50',0),(2,'-2.50',0),(3,'125.00',-1),(4,'1.23',4),
+                      (5,'1.00',NULL),(6,'9007199254740993.15',1)) t(id,n,k) ORDER BY id",
+        &[
+            Some("2.00"),
+            Some("3.00"),
+            Some("-2.00"),
+            Some("-3.00"),
+            Some("120.00"),
+            Some("130.00"),
+            Some("1.23"),
+            Some("1.23"),
+            None,
+            None,
+            Some("9007199254740993.20"),
+            Some("9007199254740993.20"),
+        ],
+    )
+    .await;
+    let bad = query("SELECT ROUND('999999999999999999999999999999999999.99'::NUMBER(38,2),k,'HALF_TO_EVEN') FROM (VALUES(0),(1)) t(k)").await.unwrap_err();
+    assert!(bad.to_string().contains("overflow"), "{bad}");
+}
+
+#[tokio::test]
+async fn dynamic_round_scale_limits_and_untyped_null() {
+    check(
+        "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (VALUES (-38),(38)) t(k) ORDER BY k",
+        &[Some("0.00"), Some("1.23")],
+    )
+    .await;
+    check(
+        "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (SELECT NULL AS k) t",
+        &[None],
+    )
+    .await;
+    for n in [-39, 39] {
+        let err = query(&format!(
+            "SELECT ROUND(1.23::NUMBER(4,2),k,'HALF_TO_EVEN') FROM (VALUES (0),({n})) t(k)"
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("ROUND scale overflow"), "{err}");
     }
 }

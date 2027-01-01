@@ -2,6 +2,40 @@
 
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
+## 段階7-06 開発版
+
+- [検証記録と段階7の判定](../measurements/stage-7-06.md)。NativeのNUMBER38モードで単純なCREATE TABLEの整数別名6種をNUMBER(38,0)に展開する。明示変換はSELECT・VIEW・CTASに加え、構文解析できるINSERT・UPDATE・DELETE・MERGEの式も対象。整数文字列と整数リテラル同士の四則演算・剰余に固定小数の変換を補う。任意の文字列列や混合スケール演算の完全互換は保証しない。既定のLONGと既存列は変えない。
+- 整数設定は最終利用から30分以上経過すると、再指定または解除まで新しい通常処理を拒否する。COMMIT・ROLLBACKによる解決は設定を復活させない。独自の `RESET PUBLICATION SESSION` は世代固定と整数設定だけを解除する。実行中のトランザクションは先に解決する。
+
+## 段階7-05 開発版
+
+- [利用条件と測定結果](../measurements/stage-7-05.md)。専用GD.Sの公開対象を台帳ごとに1～64モデルに拡張。Node Edgeは30分以上未使用の固定を定期解除し、期限切れ後の参照は再指定まで拒否する。公開時の孤立候補回収には冪等なdropコールバックを指定する。
+- 通常のNativeセッションで `ALTER SESSION SET INTEGER_MODE = 'NUMBER38'` を指定するとSELECT・VIEW・CTASの明示的な整数別名へのCAST、TRY_CAST、二重コロン変換をNUMBER(38,0)として扱う。既定はLONG。通常の整数列定義は64ビットのまま。世代指定とINTEGER_MODEは独自拡張。
+
+## 段階7-04 開発版
+
+- [実装範囲と検証手順](../measurements/stage-7-04.md)。単一NativeのNode Edgeで、専用台帳を設定した通常セッションから `USE GENERATION LATEST`、番号指定、`UNSET GENERATION` を使用できる。対象はGD.SのFACT・SUMMARY。セッション終了前の明示解除が必要。
+- TO_NUMBER、TO_NUMERIC、TO_DECIMALと各TRY版について、VIEWの列型に既定のNUMBER(38,0)とリテラル指定の精度・小数桁数を反映する。整数別名の64ビット制限は継続。38桁にはNUMBERを使う。
+- 公開競合時に勝者の世代から候補を再構築し、台帳登録した未公開候補を回収できる。Supersetは統合コード経由で参照中の世代を保護する。
+
+## 段階7-03 開発版
+
+- [ローカルの公開セッション](../measurements/stage-7-03.md)は `USE GENERATION LATEST` または番号でGD.SのFACTとSUMMARYを固定し、`UNSET GENERATION` で解除する。Pythonの実験用SQLインターフェースで、NativeサーバーやSnowflakeのSQL構文としては提供しない。7-02のMART_DONEとは別台帳。
+- [Snowflakeの整数別名](https://docs.snowflake.com/en/sql-reference/data-types-numeric)を参考に、幅を省略したBYTEINT、TINYINT、SMALLINT、INT、INTEGERのキャストをBIGINTと同じ符号付き64ビットに統一。7-02でのBYTEINTの8ビット制約を変更した。従来オーバーフローした値が成功し、Arrow返却型も変わる。38桁整数は明示的なNUMBER(38,0)を使う。
+
+## 段階7-02 開発版
+
+- 単一Nativeで公開済みの複数表を `mart_reader.pin(c, generation=番号, tables=表名タプル)` で一括指定できる。単一公開者、初期化済みの世代0、連続した台帳、公開後に変更しないCLONE群を前提とする。セッション全体の履歴参照には適用しない。
+- 整数のROUNDをNUMBER(38,0)で計算する。整数桁指定の対応範囲は−38〜38。丸めでBIGINT上限を越える場合も固定小数点で返す。従来の浮動小数点を前提にするクライアントは返却型の変更に注意。詳細は[検証記録](../measurements/stage-7-02.md)。
+
+## 段階7-01 開発版
+
+preview.3 公開後の変更。対象は単一 Native。詳細は[実装・検証記録](../measurements/stage-7-01.md)。
+
+- 直接列を使う外部結合では相手のない側をNULL許容にする。FULL OUTERでは両側が対象。結合前のNOT NULL制約は変更しない。
+- [ROUND](https://docs.snowflake.com/en/sql-reference/functions/round) の動的な整数桁指定では入力の小数桁数を保持する。NUMBER(p,s) に対する結果はNUMBER(38,s)。指定範囲はローカル実装の−38〜38。Snowflakeの全範囲は対象外。
+- セッションの現地時刻が重複する場合、オフセット指定がなければ先の瞬間を選ぶ。明示したオフセットは優先する。欠落時刻はTO_TIMESTAMP_LTZでエラー、TRY_TO_TIMESTAMP_LTZでNULL。Iceberg保存では時点を保持し、LTZの表示はセッションに従う。夏時間の規則はローカル仕様で、Snowflake実機との比較は未実施。
+
 ## 段階6の開発版
 
 [第25次と導入結果](../measurements/stage-6-06.md)。既存640式に21式を追加。Nativeでは数値4引数の [HAVERSINE](https://docs.snowflake.com/en/sql-reference/functions/haversine) を緯度、経度、緯度、経度の順で指定する。単位は度、戻り値はkm単位のDOUBLE。いずれかがNULLならNULL。VIEWとCTASでも利用できる。座標範囲外や非数値の暗黙変換は保証しない。
