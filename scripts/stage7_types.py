@@ -96,6 +96,10 @@ def dst(c):
             result = c.execute(f"SELECT TO_TIMESTAMP_LTZ({expr})").fetchone()[0]
             if result.isoformat() != "2024-11-03T01:30:00-04:00":
                 raise AssertionError(result)
+        if c.execute(
+            "SELECT TRY_TO_TIMESTAMP_LTZ(TIMESTAMP '2024-03-10 02:30:00')"
+        ).fetchone() != (None,):
+            raise AssertionError("NTZ gap was not converted to NULL")
         try:
             c.execute("SELECT TO_TIMESTAMP_LTZ('2024-03-10 02:30:00')")
         except lh.Error as exc:
