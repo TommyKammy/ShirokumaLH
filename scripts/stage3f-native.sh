@@ -487,6 +487,11 @@ if [[ "${1:-}" == --6-io ]]; then
   PYTHONPATH=clients/python python3 -B scripts/stage6_io.py "$edge" "$engine_pid" "$work" "$engine"
   exit 0
 fi
+if [[ "${1:-}" == --6-web ]]; then
+  [[ -n "$project" ]] || exit 2
+  node apps/web/test/diagnostics-browser.mjs "$edge"
+  exit 0
+fi
 if [[ "${1:-}" == --6-profile ]]; then
   [[ -n "$project" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage6_profile.py "$edge"
