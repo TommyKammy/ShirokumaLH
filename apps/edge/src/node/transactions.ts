@@ -55,6 +55,8 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
+  // Unpinned reads may overlap. Do not expire or replace a profile mid-read.
+  const activeRequests = new Map<string,number>();
   db.exec("CREATE TABLE IF NOT EXISTS integer_profiles(id TEXT PRIMARY KEY, touched INTEGER)");
   if (!db.prepare("PRAGMA table_info(integer_profiles)").all().some(col=>col.name==="touched"))
     db.exec("ALTER TABLE integer_profiles ADD COLUMN touched INTEGER");
@@ -73,6 +75,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const reset = /^RESET\s+PUBLICATION\s+SESSION$/.test(cmd);
     const mode = /^ALTER\s+SESSION\s+SET\s+INTEGER_MODE\s*=\s*'(NUMBER38|LONG)'$/.exec(cmd);
     if (mode || reset) {
+      if (activeRequests.has(key)) throw edgeError("COMMIT_CONFLICT","Session has active requests.");
       if (row || allowed || operation) throw edgeError("FEATURE_NOT_SUPPORTED","Use a regular session outside a transaction.");
       if (reset) resolve?.(key,"UNSET GENERATION",true);
       const value = mode?.[1] ?? "LONG";
@@ -83,9 +86,11 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     }
     const profile = db.prepare("SELECT touched,epoch FROM integer_profiles WHERE id=?").get(key);
     const unset = /^UNSET\s+GENERATION$/.test(cmd);
-    const stale = profile && clock()-Number(profile.touched)>=30*60_000;
+    const stale = profile && !activeRequests.has(key) && clock()-Number(profile.touched)>=30*60_000;
     if (stale && !unset && cmd!=="COMMIT" && cmd!=="ROLLBACK")
       throw edgeError("COMMIT_CONFLICT","Integer mode expired. Reapply INTEGER_MODE or RESET PUBLICATION SESSION.");
+    const track = !stale && !unset;
+    if (track) activeRequests.set(key,(activeRequests.get(key) ?? 0)+1);
     try {
     if (profile && !stale) {
       sql = core.call({op:"wide_integer_casts",sql}).sql;
@@ -462,7 +467,12 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       busy.delete(key);
     }
     } finally {
-      if (profile && !stale && !unset) {
+      if (track) {
+        const remaining = activeRequests.get(key)! - 1;
+        if (remaining) activeRequests.set(key,remaining);
+        else activeRequests.delete(key);
+      }
+      if (profile && track) {
         try {
           db.prepare("UPDATE integer_profiles SET touched=max(touched,?) WHERE id=? AND epoch=?").run(clock(),key,profile.epoch!);
         } catch (error) {

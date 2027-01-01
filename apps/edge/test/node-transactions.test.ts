@@ -350,11 +350,16 @@ it("migrates a wide profile, expires it across restart and resets for pool reuse
     });
     now+=1;
     await send("a");
+    now+=1800001;
+    expect(await (await send("a")).text()).toBe("SELECT 38");
+    await expect(send("a","RESET PUBLICATION SESSION")).rejects.toThrow(/active requests/);
     now+=1500000;
     release();
     await pending;
     now+=300000;
     expect(await (await send("a")).text()).toBe("SELECT 38");
+    now+=1800000;
+    await expect(send("a")).rejects.toThrow(/expired/);
     await send("a","RESET PUBLICATION SESSION");
     expect(await (await send("a")).text()).toBe("SELECT 1::INT");
     expect(db.prepare("SELECT * FROM integer_profiles").all()).toEqual([]);
