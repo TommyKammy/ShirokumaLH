@@ -15,7 +15,14 @@ import pyarrow as pa
 import shirokumalh as lh
 from sqlalchemy import create_engine
 from stage3f_restart import admin_token
-from stage7_types import dst, dynamic_round, integer_aliases, integer_round, nullability
+from stage7_types import (
+    dst,
+    dynamic_round,
+    integer_aliases,
+    integer_round,
+    nullability,
+    wide_integers,
+)
 
 DEC = pa.decimal128
 TS = pa.timestamp("us")
@@ -391,6 +398,7 @@ def run(port):
         dynamic_round(c)
         integer_round(c)
         integer_aliases(c)
+        wide_integers(c)
         dst(c)
         dbt(port)
         for kind in ("table", "view"):

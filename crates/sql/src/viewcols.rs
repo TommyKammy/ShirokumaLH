@@ -734,6 +734,21 @@ impl<'a> ExprTypes<'a> {
                 };
                 let args = function_exprs(f).unwrap_or_default();
                 let fixed = match name.as_str() {
+                    "TO_NUMBER" | "TO_DECIMAL" | "TO_NUMERIC" | "TRY_TO_NUMBER"
+                    | "TRY_TO_DECIMAL" | "TRY_TO_NUMERIC"
+                        if (1..=3).contains(&args.len()) =>
+                    {
+                        let literal = |index: usize, default: u8| {
+                            args.get(index)
+                                .map_or(Some(default), |e| e.to_string().parse::<u8>().ok())
+                        };
+                        literal(1, 38).zip(literal(2, 0)).and_then(|(p, s)| {
+                            ((1..=38).contains(&p)
+                                && s <= p
+                                && (s < 38 || !name.starts_with("TRY_")))
+                            .then(|| format!("NUMBER({p},{s})"))
+                        })
+                    }
                     "OBJECT_CONSTRUCT" | "OBJECT_CONSTRUCT_KEEP_NULL" | "OBJECT_DELETE" => {
                         Some("OBJECT".to_string())
                     }

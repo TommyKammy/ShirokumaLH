@@ -240,3 +240,47 @@ def integer_aliases(c):
         ):
             raise AssertionError(table)
     print("GAP 27", checked, "PASS + VIEW/CTAS", flush=True)
+
+
+def wide_integers(c):
+    """Gap 28. Conversion aliases preserve 38 digits through the catalog."""
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    maximum = "9" * 38
+    overflow = "1" + "0" * 38
+    cases = []
+    for name in ("NUMBER", "NUMERIC", "DECIMAL"):
+        for prefix in ("TO_", "TRY_TO_"):
+            fn = prefix + name
+            for raw in (maximum, "-" + maximum, "9223372036854775808"):
+                cases.append((f"{fn}('{raw}')", Decimal(raw), 0))
+            cases.append(
+                (
+                    f"{fn}('123456789012345678901234567890123456.78',38,2)",
+                    Decimal("123456789012345678901234567890123456.78"),
+                    2,
+                )
+            )
+            if prefix == "TRY_TO_":
+                cases.append((f"{fn}('{overflow}',38,0)", None, 0))
+                cases.append((f"{fn}('-{overflow}',38,0)", None, 0))
+    query = "SELECT " + ",".join(
+        f"{expr} AS n{i}" for i, (expr, _, _) in enumerate(cases)
+    )
+    c.execute("CREATE VIEW exact_v AS " + query)
+    c.execute("CREATE TABLE exact_t AS SELECT * FROM exact_v")
+    for source in ("VIEW exact_v", "TABLE exact_t"):
+        types = [
+            row[1].replace(" ", "") for row in c.execute("DESC " + source).fetchall()
+        ]
+        if types != [f"NUMBER(38,{s})" for _, _, s in cases]:
+            raise AssertionError((source, types))
+    for sql in (query, "SELECT * FROM exact_v", "SELECT * FROM exact_t"):
+        rows = c.execute(sql).fetchall()
+        if rows != [tuple(v for _, v, _ in cases)] or c.arrow_table.schema.types != [
+            pa.decimal128(38, s) for _, _, s in cases
+        ]:
+            raise AssertionError((sql, rows, c.arrow_table.schema))
+    print("GAP 28", len(cases), "PASS + VIEW/CTAS", flush=True)
