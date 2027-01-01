@@ -51,7 +51,8 @@ class History:
             or not payload
         ):
             raise ValueError("invalid publication")
-        with self.write() as db:
+
+        def check(db):
             if db.execute(
                 "SELECT 1 FROM candidates WHERE op=? UNION ALL SELECT 1 FROM abandoned WHERE op=?",
                 (op, op),
@@ -69,7 +70,18 @@ class History:
                 != base
             ):
                 raise Conflict("stale base")
-            verify(pair(op))
+            return None
+
+        # A verifier may call back into Node, which also needs the catalog.
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            prior = check(db)
+            if prior is not None:
+                return prior
+        verify(pair(op))
+        with self.write() as db:
+            prior = check(db)
+            if prior is not None:
+                return prior
             db.execute(
                 "INSERT INTO history(g,op,payload) VALUES(?,?,?)",
                 (base + 1, op, payload),
@@ -149,7 +161,11 @@ class History:
             with self.write() as db:
                 candidates = db.execute("SELECT op FROM candidates").fetchall()
             for (op,) in candidates:
-                with (self.root / op).open("a") as lock:
+                try:
+                    lock = (self.root / op).open("r+")
+                except FileNotFoundError:
+                    continue
+                with lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:

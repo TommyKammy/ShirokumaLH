@@ -113,3 +113,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.h.publish_retry(key, "test", self.fail), 1)
         with self.assertRaises(Conflict):
             self.h.publish_retry(key, "other", self.fail)
+
+    def test_verification_does_not_hold_publication_lock(self):
+        def verify(_):
+            with Session(self.h, None) as reader:
+                self.assertEqual(reader.execute("USE GENERATION LATEST"), 0)
+            self.h.publish(0, str(uuid4()), "winner", lambda _: None)
+
+        with self.assertRaises(Conflict):
+            self.h.publish(0, str(uuid4()), "loser", verify)
