@@ -168,6 +168,31 @@ def check_boundary(c):
     wait(c, "SELECT COUNT(*) FROM child_lh_changes", [(0,)])
     print("PASS single-parent catch-up", flush=True)
 
+    # Isolate reconciliation scope from net Stream rows: removing a
+    # sentinel on the target is deliberate only in this disposable probe.
+    c.execute("CREATE TABLE budget_keys(k BIGINT, v BIGINT)")
+    c.execute(
+        "INSERT INTO budget_keys VALUES " + ",".join(f"({k},1)" for k in range(41))
+    )
+    c.execute(
+        DDL.format("budget").replace("WH AS", "WH REFRESH_MODE=AUTO AS")
+        + "SELECT k, COUNT(*) AS n, SUM(v) AS total FROM GD.S.BUDGET_KEYS GROUP BY k"
+    )
+    action(c, "BUDGET", "SUSPEND")
+    c.execute("DELETE FROM budget WHERE k=40")
+    for delta in (32, 33):
+        c.execute(f"UPDATE budget_keys SET v={delta} WHERE k<{delta}")
+        action(c, "BUDGET", "RESUME")
+        wait(c, "SELECT COUNT(*) FROM budget_lh_changes", [(0,)])
+        action(c, "BUDGET", "SUSPEND")
+        assert c.execute(
+            f"SELECT COUNT(*) FROM budget WHERE total={delta}"
+        ).fetchone() == (delta,)
+        assert c.execute("SELECT COUNT(*) FROM budget WHERE k=40").fetchone() == (
+            int(delta > 32),
+        )
+    print("PASS AUTO budget 32/40 and 33/40", flush=True)
+
 
 def resume(c):
     c.execute("USE WAREHOUSE WH")
