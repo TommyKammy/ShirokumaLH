@@ -1,6 +1,6 @@
 # ローカルソースプレビュー
 
-個人開発の実験用です。最初は合成データだけを使ってください。SQL、Python、dbt、Superset を同一ホストで順番に検証します。各デモは個別の一時環境で完結します。Cloudflare の準備は不要です。
+個人開発の実験用です。最初は合成データだけを使ってください。SQL、Python、dbt、Superset、NUMBER38、公開世代を同一ホストで順番に検証します。各デモは個別の一時環境で完結します。Cloudflare の準備は不要です。
 
 ## 対象と実行方法
 
@@ -9,7 +9,7 @@
 ソースアーカイブの場合は同じ場所にチェックサムを置き、展開後にルートで実行します。以下の NAME を実際のファイル名に合わせてください。チェックサムは破損の検出に使用します。
 
 ```sh
-NAME=ShirokumaLH-4b16f9623df0
+NAME=ShirokumaLH-xxxxxxxxxxxx
 shasum -a 256 -c "$NAME.sha256"
 tar xzf "$NAME.tar.gz"
 cd "$NAME"
@@ -24,8 +24,10 @@ Git から直接試す場合は対象コミットで最後のコマンドだけ�
 |Python|target/demo-notebooks/sales.ipynb|
 |dbt|target/demo-dbt/sales.html|
 |Superset|target/demo-bi/sales.html|
+|NUMBER38|38桁の加算・乗算、NULL、39桁の拒否と設定解除|
+|公開世代|50万件の3モデルを参照し、更新と再送の前後を照合|
 
-成功時は4つの PASS preview が並びます。レポートは最後に成功した版が残るので、当該実行の終了コードも確認します。データとサーバーは各工程で破棄し、ソースとビルド成果物は残します。TLC 公開データはこの経路では取得しません。[任意の個別デモ](README.md)で利用できます。
+成功時は6つの PASS preview が並びます。レポートは最後に成功した版が残るので、当該実行の終了コードも確認します。データとサーバーは各工程で破棄し、ソースとビルド成果物は残します。TLC 公開データはこの経路では取得しません。[任意の個別デモ](README.md)で利用できます。
 
 ## 配布対象
 
@@ -34,6 +36,13 @@ Git から直接試す場合は対象コミットで最後のコマンドだけ�
 - Apache-2.0 の LICENSE、README、ソース、テスト、ビルド定義、デモ、設計資料を含みます。他構成の参照用ソースも含みますが、評価対象はローカル Native に限定します。
 - CI 設定、過去の計測用 PNG、実行環境、生成レポート、TLC 原本、コンテナイメージは含めません。過去の計測資料の画像は Git リポジトリで参照してください。既存の3D配布物とは別の開発用アーカイブです。
 - [固定ファイル](locks/)は Python 3.11.14 を使います。Linux の Notebook では追加の `notebook-linux.txt` も照合します。各 .in から `uv pip compile --python 3.11.14 --no-header --no-annotate -o sql.txt sql.in` と同様に用途ごとに生成します。外部ランタイム依存は版を固定し、ローカルのアダプターは同じツリーから構築します。Python のビルド用依存や各 wheel のハッシュは固定していません。コンテナは Compose の上書きで4イメージのダイジェストを指定します。
+
+## 追加2工程の見方
+
+ルートで `make demo-numeric` と `make demo-generation` を個別に実行できます。固定依存を使用するには各コマンドの前に `QUICKSTART_LOCKED=1` を付けます。外部のサービスやセッションを指定する必要はありません。
+
+- 数値では `ALTER SESSION SET INTEGER_MODE = 'NUMBER38'` を指定し、BIGINTの38桁の値に文字列の '2' を加算します。桁あふれはNUMERIC_VALUE_OUT_OF_RANGEです。解除後は64ビットに戻ります。
+- 公開者が売上を25セント訂正して同じ要求を再送します。読取り側で `USE GENERATION LATEST` に固定した世代0は248875759セントのままです。`USE GENERATION 1` で248875784セントになります。明細・カテゴリ集計・総額の件数と金額をそれぞれ確認し、`RESET PUBLICATION SESSION` で解除します。
 
 ## 既知の制限
 

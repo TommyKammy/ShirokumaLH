@@ -87,6 +87,11 @@ with socket.socket() as a, socket.socket() as b:
     print(a.getsockname()[1], b.getsockname()[1])
 PY
 )
+if [[ "${1:-}" == --quickstart && ( "${2:-}" == demo-numeric || "${2:-}" == demo-generation ) ]]; then
+  [[ -n "$project" ]] || exit 2
+  export SHIROKUMA_SESSION_TX=1 SHIROKUMA_GENERATIONS="$work/generations"
+  mkdir "$SHIROKUMA_GENERATIONS"
+fi
 if [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]]; then
   export SHIROKUMA_ATOMIC_DIR="$work/atomic-journal"
   mkdir "$SHIROKUMA_ATOMIC_DIR"
@@ -309,6 +314,10 @@ run_edge() {
 start edge "$edge" run_edge
 if [[ "${1:-}" == --quickstart ]]; then
   [[ -n "$project" ]] || exit 2
+  if [[ "$2" == demo-numeric || "$2" == demo-generation ]]; then
+    PYTHONPATH=clients/python python3 -B scripts/quickstart_publication.py "$edge" "$2"
+    exit 0
+  fi
   if [[ "$2" == demo-dbt-*m-tlc || "$2" == demo-bi-10m-tlc ]]; then
     source deploy/native/env.sh
     export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"

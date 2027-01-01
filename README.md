@@ -14,9 +14,11 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 ## ローカルQuickstart
 
-**[v0.1.0-preview.3](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.3)** は Apple Silicon Mac と Linux x86_64 の単一 Native 向けソース実験版です。Assets の `ShirokumaLH-4b16f9623df0.tar.gz` と `ShirokumaLH-4b16f9623df0.sha256` を使い、[前提と手順](samples/quickstart/PREVIEW.md)に従って `make preview-check` を実行します。SQL・Python・dbt・Superset の合成売上デモを順に検証します。専用マートでは公開世代を固定できますが、作業表を直接読むと明細と集計に時点差があります。
+**[v0.1.0-preview.4](https://github.com/TommyKammy/ShirokumaLH/releases/tag/v0.1.0-preview.4)** はApple Silicon Mac・Linux x86_64向けの単一Nativeソース実験版です。ReleaseのAssetsから同じ名前の `.tar.gz` と `.sha256` を取得し、[導入手順](samples/quickstart/PREVIEW.md)に従って `make preview-check` を実行します。
 
-[Native互換仕様の追補](docs/spec/snowflake-native.md) ｜ [段階5の完了範囲・段階6の計画](docs/plans/stage-6.md) ｜ [配布物の検証記録](docs/measurements/preview-3.md)。[Query IDでの実行診断](docs/measurements/stage-6-01.md) は preview.3 に含まれます。
+SQL・Python Notebook・dbt・Supersetに加え、`make demo-numeric` で38桁整数と桁あふれ、`make demo-generation` で50万件の明細・カテゴリ別集計・総額の世代固定と再送を確認できます。各工程は独立した一時環境で動きます。整数は既定で64ビットです。作業表を直接読む場合は世代固定が適用されません。
+
+[互換仕様](docs/spec/snowflake-native.md) ｜ [残存Gap](docs/measurements/stage-3f-gap-refresh.md) ｜ [段階7の判定](docs/measurements/stage-7-06.md) ｜ [段階8以降のロードマップ](docs/plans/stage-8.md)
 
 初回は [Nativeデモ](samples/quickstart/README.md) で合成売上を使います。Docker Compose、Rust、Node.js・pnpm、uv が必要です。クラウドアカウントは不要です。
 

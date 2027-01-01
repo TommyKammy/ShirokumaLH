@@ -6,7 +6,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/preview-*']
   pull_request:
 
 permissions:
@@ -594,7 +594,7 @@ jobs:
           cat *.sha256
           mkdir "$RUNNER_TEMP/source"
           tar -xzf *.tar.gz -C "$RUNNER_TEMP/source" --strip-components=1
-      - name: Build and run SQL, notebook, dbt and Superset
+      - name: Build and run SQL, notebook, dbt, Superset, NUMBER38 and generation demos
         run: |
           cd "$RUNNER_TEMP/source"
           test -x "$CHROME_PATH"
