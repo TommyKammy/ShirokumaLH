@@ -1018,10 +1018,16 @@ async fn haversine_in_kilometres_and_invalid_signatures() {
         &[Some("3936.385"), None, Some("222.39")],
     )
     .await;
+    check(
+        "SELECT ROUND(HAVERSINE(45,0,-45,180),3)",
+        &[Some("20015.087")],
+    )
+    .await;
     for sql in [
         "SELECT HAVERSINE(1,2,3)",
         "SELECT HAVERSINE(1,2,3,4,5)",
         "SELECT HAVERSINE(1,2,true,4)",
+        "SELECT HAVERSINE('40.7','-74.0','34.0','-118.2')",
     ] {
         assert!(query(sql).await.is_err(), "{sql}");
     }
