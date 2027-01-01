@@ -2,6 +2,12 @@
 
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
+## 段階7-04 開発版
+
+- [実装範囲と検証手順](../measurements/stage-7-04.md)。単一NativeのNode Edgeで、専用台帳を設定した通常セッションから `USE GENERATION LATEST`、番号指定、`UNSET GENERATION` を使用できる。対象はGD.SのFACT・SUMMARY。セッション終了前の明示解除が必要。
+- TO_NUMBER、TO_NUMERIC、TO_DECIMALと各TRY版について、VIEWの列型に既定のNUMBER(38,0)とリテラル指定の精度・小数桁数を反映する。整数別名の64ビット制限は継続。38桁にはNUMBERを使う。
+- 公開競合時に勝者の世代から候補を再構築し、台帳登録した未公開候補を回収できる。Supersetは統合コード経由で参照中の世代を保護する。
+
 ## 段階7-03 開発版
 
 - [ローカルの公開セッション](../measurements/stage-7-03.md)は `USE GENERATION LATEST` または番号でGD.SのFACTとSUMMARYを固定し、`UNSET GENERATION` で解除する。Pythonの実験用SQLインターフェースで、NativeサーバーやSnowflakeのSQL構文としては提供しない。7-02のMART_DONEとは別台帳。
