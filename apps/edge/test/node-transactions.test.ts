@@ -319,3 +319,26 @@ it.each(["pending","releaseInterval"])("cannot borrow another session's %s Strea
     await expect(dispatch(core,"b","COMMIT",session,"op1",async()=>new Response())).rejects.toThrow("Another session owns");
   } finally {db.close();}
 });
+
+it("migrates a wide profile, expires it across restart and resets for pool reuse", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE integer_profiles(id TEXT PRIMARY KEY); INSERT INTO integer_profiles VALUES('a')");
+    let now = 1;
+    let dispatch = transactions(db, () => now);
+    const core = {call: ({op,sql}: {op:string,sql:string}) =>
+      op==="wide_integer_casts" ? {sql:"SELECT 38"} : {sql}} as unknown as CoreWasm;
+    const send = (key:string,sql="SELECT 1::INT") =>
+      dispatch(core,key,sql,{} as SessionInfo,undefined,async text=>new Response(text));
+    expect(await (await send("a")).text()).toBe("SELECT 38");
+    expect(await (await send("b")).text()).toBe("SELECT 1::INT");
+    now += 1800000;
+    dispatch = transactions(db, () => now);
+    await expect(send("a")).rejects.toThrow(/expired/);
+    await send("a","ALTER SESSION SET INTEGER_MODE='NUMBER38'");
+    expect(await (await send("a")).text()).toBe("SELECT 38");
+    await send("a","RESET PUBLICATION SESSION");
+    expect(await (await send("a")).text()).toBe("SELECT 1::INT");
+    expect(db.prepare("SELECT * FROM integer_profiles").all()).toEqual([]);
+  } finally { db.close(); }
+});

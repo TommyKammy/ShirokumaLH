@@ -55,7 +55,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
-  db.exec("CREATE TABLE IF NOT EXISTS integer_profiles(id TEXT PRIMARY KEY)");
+  db.exec("CREATE TABLE IF NOT EXISTS integer_profiles(id TEXT PRIMARY KEY, touched INTEGER)");
+  if (!db.prepare("PRAGMA table_info(integer_profiles)").all().some(col=>col.name==="touched"))
+    db.exec("ALTER TABLE integer_profiles ADD COLUMN touched INTEGER");
+  db.prepare("UPDATE integer_profiles SET touched=? WHERE touched IS NULL").run(clock());
   const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS,clock,busy) : undefined;
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
@@ -65,14 +68,23 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
-    const mode = /^ALTER SESSION SET INTEGER_MODE\s*=\s*'(NUMBER38|LONG)'$/.exec(cmd);
-    if (mode) {
+    const reset = /^RESET\s+PUBLICATION\s+SESSION$/.test(cmd);
+    const mode = /^ALTER\s+SESSION\s+SET\s+INTEGER_MODE\s*=\s*'(NUMBER38|LONG)'$/.exec(cmd);
+    if (mode || reset) {
       if (row || allowed || operation) throw edgeError("FEATURE_NOT_SUPPORTED","Use a regular session outside a transaction.");
-      if (mode[1]==="NUMBER38") db.prepare("INSERT OR IGNORE INTO integer_profiles VALUES(?)").run(key);
+      if (reset) resolve?.(key,"UNSET GENERATION",true);
+      const value = mode?.[1] ?? "LONG";
+      if (value==="NUMBER38")
+        db.prepare("INSERT OR REPLACE INTO integer_profiles(id,touched) VALUES(?,?)").run(key,clock());
       else db.prepare("DELETE FROM integer_profiles WHERE id=?").run(key);
-      return Response.json({columns:[{name:"INTEGER_MODE",type:"text"}],rows:[[mode[1]]]});
+      return Response.json({columns:[{name:"INTEGER_MODE",type:"text"}],rows:[[value]]});
     }
-    if (db.prepare("SELECT 1 FROM integer_profiles WHERE id=?").get(key)) {
+    const profile = db.prepare("SELECT touched FROM integer_profiles WHERE id=?").get(key);
+    const unset = /^UNSET\s+GENERATION$/.test(cmd);
+    if (profile && !row && clock()-Number(profile.touched)>=30*60_000 && !unset)
+      throw edgeError("COMMIT_CONFLICT","Integer mode expired. Reapply INTEGER_MODE or RESET PUBLICATION SESSION.");
+    try {
+    if (profile) {
       sql = core.call({op:"wide_integer_casts",sql}).sql;
     }
     if (resolve) {
@@ -445,6 +457,16 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       }
     } finally {
       busy.delete(key);
+    }
+    } finally {
+      if (profile && !unset) {
+        try {
+          db.prepare("UPDATE integer_profiles SET touched=? WHERE id=? AND touched=?").run(clock(),key,profile.touched!);
+        } catch (error) {
+          // Never mask an already committed operation with an activity update.
+          console.error("Integer profile refresh failed",error);
+        }
+      }
     }
   };
 }
