@@ -9,21 +9,6 @@
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
 
-## 段階6の開発版
-
-[第25次と導入結果](../measurements/stage-6-06.md)。既存640式に21式を追加。Nativeでは数値4引数の [HAVERSINE](https://docs.snowflake.com/en/sql-reference/functions/haversine) を緯度、経度、緯度、経度の順で指定する。単位は度、戻り値はkm単位のDOUBLE。いずれかがNULLならNULL。VIEWとCTASでも利用できる。座標範囲外や非数値の暗黙変換は保証しない。
-
-[Dynamic Tables](../measurements/stage-6-04.md)は限定した複合キー、AVG、COUNT DISTINCT、LEFT JOINに対応。[更新方式](../measurements/stage-6-05.md)は出力行数と変更キー数を用いた判断で、最小コストの保証はない。Workbenchの診断とリネージュは単一Nativeの開発機能。
-
-## 段階5の互換範囲（ac10e6c）
-
-以下は単一 Native で確認した範囲。過去の記述と異なる場合はこちらを優先する。
-
-- [第24次](../measurements/stage-5-02.md)までの612式はローカル期待値で確認。ROUND のモードは固定小数・定数桁指定・リテラルに限定。NYの夏時間の欠落時刻はエラー、重複時刻は先の瞬間を採用。Snowflake実機との同値性は未確認。
-- [Dynamic Tables](../measurements/stage-5-03.md) は単一キー、COUNT(*) と SUM・MIN・MAX、引用列別名、定型の2親内部結合に対応。初回CTAS後に変更キーでMERGEする。SHOWの方針列と直近実績は区別し、実績はTASK_HISTORYを参照。dbt月次処理の1%閾値は別機能。
-- [公開世代](../measurements/stage-5-01.md) は専用読取りで明細と集計の組を固定する。任意の複数SELECTや任意のBI画面の一括確定は保証しない。
-- [Stream](../measurements/stage-5-05.md) は条件を満たす更新に位置情報を利用。4,096世代を超えると変更ファイルの両端を比較する。復元経路の違いで差分の意味は変えない。
-
 ## 段階4のローカル互換範囲
 
 PR #152 統合版 a43aba2 が初回プレビューの基準。DATEADD の DATE 入力で m・mins は TIMESTAMP_NTZ、mm は DATE とし、実行・ビュー列推論で単位の定義を共有する。FLATTEN は配列に MODE => 'OBJECT' を指定すると通常の非 OUTER では0行、不明なモードは構文エラーにする。
@@ -745,8 +730,6 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 1B の `INFORMATION_SCHEMA.POLICY_REFERENCES` は表関数。ポリシーまたは参照元を指定し、指定対象の所有権と相手の可視性を確認する。上表のアカウント全体のビューは段階2で扱う。
 
 受付後24時間を過ぎても監査に結果が届かない場合、履歴には `UNKNOWN`（`AUDIT_RESULT_PENDING`）と表示する。同じイベントの結果が後で記録されれば結果を優先する。監査の表示によって操作台帳の状態は変更しない。
-
-開発版の単一 Native は、通常の SELECT の `PROFILE` に独自の [edge 区間計測](../measurements/stage-6-01.md) を追加する。エンジン実行と結果キャッシュ命中を区別し、未計測時は省略する。静的計画には含めない。
 
 履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
 

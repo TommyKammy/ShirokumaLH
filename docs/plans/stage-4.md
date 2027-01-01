@@ -1,7 +1,5 @@
 # 段階4　OSS導入と実用性向上
 
-[段階5の完了範囲・未達項目の移管と段階6の現行計画](stage-6.md)。下記は策定時の目標として残す。
-
 2026-12-31 JST。基準は [PR #151](https://github.com/TommyKammy/ShirokumaLH/pull/151) の eb4eceb。単一Nativeでの[3N完了](../measurements/stage-3n-07.md)を引き継ぐ。00a正式採取は明示承認待ち。3E、Cloudflare実環境検証と課金は凍結。以下はローカル開発の順序であり公開リリースには別途判断が必要。
 
 |工程|成果と検査|
