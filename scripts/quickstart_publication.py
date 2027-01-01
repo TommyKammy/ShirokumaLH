@@ -21,6 +21,9 @@ def numeric(c):
     amount = 10**37 + 123
     c.execute("ALTER SESSION SET INTEGER_MODE = 'NUMBER38'")
     try:
+        c.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+        probe = "SELECT TRY_CAST('9223372036854775808' AS INT)"
+        expect(c.execute(probe).fetchone(), (Decimal(2**63),))
         c.execute("CREATE TABLE balances (amount BIGINT)")
         c.execute(f"INSERT INTO balances VALUES ('{amount}'), (NULL)")
         rows = c.execute(
@@ -33,6 +36,7 @@ def numeric(c):
                 (None, None, None),
             ],
         )
+        expect([type(v) for v in rows[0]], [Decimal] * 3)
         expect(c.arrow_table.schema.types, [pa.decimal128(38, 0)] * 3)
         print("NUMBER38 | amount, +2, x2", *rows[0], flush=True)
         try:
@@ -44,9 +48,8 @@ def numeric(c):
             raise AssertionError("39 digits accepted")
     finally:
         c.execute("RESET PUBLICATION SESSION")
-    expect(
-        c.execute("SELECT TRY_CAST('9223372036854775808' AS INT)").fetchone(), (None,)
-    )
+    c.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+    expect(c.execute(probe).fetchone(), (None,))
 
 
 def generation(c, reader):
@@ -76,7 +79,9 @@ def generation(c, reader):
             [(size, total + (25 if base == 0 else 0))],
         )
 
-    def check(label, delta):
+    def check(label, delta, pinned):
+        with history.write() as db:
+            expect(db.execute("SELECT g FROM native_pins").fetchall(), [(pinned,)])
         wanted = [(size, total + delta)]
         for sql in (
             "SELECT COUNT(*),SUM(cents) FROM ORDERS",
@@ -89,7 +94,7 @@ def generation(c, reader):
     expect(history.publish_retry(str(uuid4()), "initial", prepare), 0)
     reader.execute("USE GENERATION LATEST")
     try:
-        check("Generation 0", 0)
+        check("Generation 0", 0, 0)
         key = str(uuid4())
         expect(history.publish_retry(key, "adjustment", prepare), 1)
 
@@ -97,11 +102,19 @@ def generation(c, reader):
             raise AssertionError("publication replayed")
 
         expect(history.publish_retry(key, "adjustment", duplicate), 1)
-        check("Still pinned to 0 after publication and retry", 0)
+        check("Still pinned to 0 after publication and retry", 0, 0)
         reader.execute("USE GENERATION 1")
-        check("Generation 1", 25)
+        check("Generation 1", 25, 1)
     finally:
         reader.execute("RESET PUBLICATION SESSION")
+    reader.execute("ALTER SESSION SET USE_CACHED_RESULT=FALSE")
+    for model in ("ORDERS", "BY_CATEGORY", "CONTROL_TOTALS"):
+        try:
+            reader.execute(f"SELECT COUNT(*) FROM {model}").fetchall()
+        except lh.Error as exc:
+            expect(exc.code, "OBJECT_NOT_FOUND")
+        else:
+            raise AssertionError(f"{model} still bound after reset")
     with history.write() as db:
         expect(db.execute("SELECT COUNT(*) FROM native_pins").fetchone()[0], 0)
         expect(db.execute("SELECT COUNT(*) FROM history").fetchone()[0], 2)
