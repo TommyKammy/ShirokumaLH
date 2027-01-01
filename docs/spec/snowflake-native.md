@@ -2,6 +2,11 @@
 
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
+## 段階7-05 開発版
+
+- [利用条件と測定結果](../measurements/stage-7-05.md)。専用GD.Sの公開対象を台帳ごとに1～64モデルに拡張。Node Edgeは30分以上未使用の固定を定期解除し、期限切れ後の参照は再指定まで拒否する。公開時の孤立候補回収には冪等なdropコールバックを指定する。
+- 通常のNativeセッションで `ALTER SESSION SET INTEGER_MODE = 'NUMBER38'` を指定するとSELECT・VIEW・CTASの明示的な整数別名へのCAST、TRY_CAST、二重コロン変換をNUMBER(38,0)として扱う。既定はLONG。通常の整数列定義は64ビットのまま。世代指定とINTEGER_MODEは独自拡張。
+
 ## 段階7-04 開発版
 
 - [実装範囲と検証手順](../measurements/stage-7-04.md)。単一NativeのNode Edgeで、専用台帳を設定した通常セッションから `USE GENERATION LATEST`、番号指定、`UNSET GENERATION` を使用できる。対象はGD.SのFACT・SUMMARY。セッション終了前の明示解除が必要。
