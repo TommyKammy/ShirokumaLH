@@ -9,6 +9,12 @@
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
 
+## 段階6の開発版
+
+[第25次と導入結果](../measurements/stage-6-06.md)。既存640式に21式を追加。Nativeでは数値4引数の [HAVERSINE](https://docs.snowflake.com/en/sql-reference/functions/haversine) を緯度、経度、緯度、経度の順で指定する。単位は度、戻り値はkm単位のDOUBLE。いずれかがNULLならNULL。VIEWとCTASでも利用できる。座標範囲外や非数値の暗黙変換は保証しない。
+
+[Dynamic Tables](../measurements/stage-6-04.md)は限定した複合キー、AVG、COUNT DISTINCT、LEFT JOINに対応。[更新方式](../measurements/stage-6-05.md)は出力行数と変更キー数を用いた判断で、最小コストの保証はない。Workbenchの診断とリネージュは単一Nativeの開発機能。
+
 ## 段階5の互換範囲（ac10e6c）
 
 以下は単一 Native で確認した範囲。過去の記述と異なる場合はこちらを優先する。
