@@ -121,6 +121,9 @@ def integer_round(c):
 
     cases = [
         ("9007199254740993", 9007199254740993),
+        ("CAST('-9223372036854775808' AS BIGINT),-1", -9223372036854775810),
+        ("NULL::BIGINT,1,'HALF_TO_EVEN'", None),
+        ("25::BIGINT,NULL,'HALF_AWAY_FROM_ZERO'", None),
         ("9223372036854775807,0", 9223372036854775807),
         ("9223372036854775807,-1", 9223372036854775810),
         ("(-9223372036854775807),-1", -9223372036854775810),
@@ -172,3 +175,30 @@ def integer_round(c):
             or c.arrow_table.schema.types[1:] != [pa.decimal128(38, 0)] * 2
         ):
             raise AssertionError((sql, rows, c.arrow_table.schema))
+    for obj in ("VIEW int_v", "TABLE int_t"):
+        if [r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()][1:] != [
+            "NUMBER(38,0)"
+        ] * 2:
+            raise AssertionError(obj)
+    for scale in (-39, 39):
+        try:
+            c.execute(
+                f"SELECT ROUND(n,k,'HALF_TO_EVEN') FROM (VALUES(15,{scale})) t(n,k)"
+            ).fetchall()
+        except lh.Error as exc:
+            if exc.code != "NUMERIC_VALUE_OUT_OF_RANGE":
+                raise
+        else:
+            raise AssertionError(scale)
+    for alias in ("INT", "INTEGER", "SMALLINT", "TINYINT", "BYTEINT"):
+        view = "round_" + alias
+        c.execute(
+            f"CREATE VIEW {view} AS SELECT ROUND(CAST(n AS {alias}),k,'HALF_AWAY_FROM_ZERO') AS a FROM int_scale WHERE id=2"
+        )
+        if c.execute("DESC VIEW " + view).fetchone()[1].replace(
+            " ", ""
+        ) != "NUMBER(38,0)" or c.execute("SELECT * FROM " + view).fetchall() != [
+            (-30,)
+        ]:
+            raise AssertionError(alias)
+    print("PASS integer aliases, metadata and dynamic range")
