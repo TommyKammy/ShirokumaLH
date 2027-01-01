@@ -55,7 +55,18 @@ it("expires abandoned pins without releasing active readers or falling through",
     expect(() => resolve("a","SELECT * FROM STOCK",true)).toThrow(/unavailable/);
     expect(resolve("b","SELECT * FROM STOCK",true)).toContain("PUB_STOCK_1111");
     busy.clear();
+    now=1999;
+    db.exec("BEGIN IMMEDIATE");
+    expect(resolve("b","SELECT * FROM STOCK",true)).toContain("PUB_STOCK_1111");
+    resolve.finish("b");
+    db.exec("ROLLBACK");
     now=2002;
+    resolve.sweep();
+    expect(resolve("b","SELECT * FROM STOCK",true)).toContain("PUB_STOCK_1111");
+    db.exec("BEGIN EXCLUSIVE");
+    expect(() => resolve("b","SELECT * FROM STOCK",true)).toThrow(/busy/);
+    db.exec("ROLLBACK");
+    now=3000;
     resolve.sweep();
     expect(db.prepare("SELECT count(*) AS n FROM native_pins WHERE g=0").get()?.n).toBe(0);
     resolve("a","USE GENERATION 0",true);

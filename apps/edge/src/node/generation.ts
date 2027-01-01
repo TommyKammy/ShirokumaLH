@@ -17,7 +17,24 @@ export function generations(root: string, clock = Date.now, busy = new Set<strin
   const digest = (key:string) => createHash("sha256").update(key).digest("hex");
   const touch = db.prepare("INSERT OR REPLACE INTO last_pin VALUES(?,?)");
   db.prepare("INSERT OR IGNORE INTO last_pin SELECT session,? FROM native_pins WHERE g>=0").run(clock());
+  const deferred = new Map<string,number>();
+  const refresh = db.prepare("UPDATE last_pin SET touched=max(touched,?) WHERE session=?");
+  function finish(key:string) {
+    const id = digest(key);
+    const now = clock();
+    try {
+      refresh.run(now,id);
+      deferred.delete(id);
+    } catch (error) {
+      deferred.set(id,now);
+      if ((error as {errcode?:number}).errcode !== 5) console.error("Pin refresh deferred",error);
+    }
+  }
   function sweep() {
+    for (const [id, time] of deferred) {
+      refresh.run(time,id);
+      deferred.delete(id);
+    }
     const cutoff = clock() - idleMs;
     const active = new Set(Array.from(busy, digest));
     for (const {session} of db.prepare("SELECT session FROM last_pin WHERE touched<=?").all(cutoff)) {
@@ -59,6 +76,7 @@ export function generations(root: string, clock = Date.now, busy = new Set<strin
           db.prepare("DELETE FROM last_pin WHERE session=?").run(id);
         }
         db.exec("COMMIT");
+        deferred.delete(id);
         return Response.json({columns:[{name:"GENERATION", type:"text"}], rows:[[value]]});
       } catch (error) {
         try { db.exec("ROLLBACK"); } catch { /* BEGIN failed or already rolled back */ }
@@ -67,23 +85,28 @@ export function generations(root: string, clock = Date.now, busy = new Set<strin
         throw error;
       }
     }
-    const pin = db.prepare("SELECT CAST(g AS TEXT) AS g FROM native_pins WHERE session=?").get(id);
-    if (!pin) return;
-    if (!regular) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular session outside a transaction.");
-    if (!/^SELECT\b/i.test(cmd) || cmd.includes(";")) {
-      throw edgeError("FEATURE_NOT_SUPPORTED", "UNSET GENERATION before non-SELECT statements.");
+    try {
+      const pin = db.prepare("SELECT CAST(g AS TEXT) AS g FROM native_pins WHERE session=?").get(id);
+      if (!pin) return;
+      if (!regular) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular session outside a transaction.");
+      if (!/^SELECT\b/i.test(cmd) || cmd.includes(";")) {
+        throw edgeError("FEATURE_NOT_SUPPORTED", "UNSET GENERATION before non-SELECT statements.");
+      }
+      const row = db.prepare("SELECT op FROM history WHERE retired=0 AND g=?").get(pin.g!);
+      const suffix = String(row?.op).replaceAll("-", "").toUpperCase();
+      if (!/^[0-9A-F]{32}$/.test(suffix)) throw edgeError("COMMIT_CONFLICT", "Pinned generation unavailable.");
+      const config = db.prepare("SELECT names FROM model_set WHERE id=1").get();
+      const models:unknown = config ? JSON.parse(String(config.names)) : ["FACT","SUMMARY"];
+      if (!Array.isArray(models) || !models.length || models.length>64 ||
+          !models.every(x=>typeof x==="string" && /^[A-Z_][A-Z0-9_]{0,62}$/.test(x)) || new Set(models).size!==models.length)
+        throw edgeError("COMMIT_CONFLICT","Invalid publication models.");
+      const bindings = models.map(name => `${name} AS (SELECT * FROM GD.S.PUB_${name}_${suffix})`);
+      return `WITH ${bindings.join(", ")} ${cmd}`;
+    } catch (error) {
+      if ((error as {errcode?:number}).errcode === 5)
+        throw edgeError("COMMIT_CONFLICT","Publication busy. Retry the query.");
+      throw error;
     }
-    const row = db.prepare("SELECT op FROM history WHERE retired=0 AND g=?").get(pin.g!);
-    const suffix = String(row?.op).replaceAll("-", "").toUpperCase();
-    if (!/^[0-9A-F]{32}$/.test(suffix)) throw edgeError("COMMIT_CONFLICT", "Pinned generation unavailable.");
-    const config = db.prepare("SELECT names FROM model_set WHERE id=1").get();
-    const models:unknown = config ? JSON.parse(String(config.names)) : ["FACT","SUMMARY"];
-    if (!Array.isArray(models) || !models.length || models.length>64 ||
-        !models.every(x=>typeof x==="string" && /^[A-Z_][A-Z0-9_]{0,62}$/.test(x)) || new Set(models).size!==models.length)
-      throw edgeError("COMMIT_CONFLICT","Invalid publication models.");
-    touch.run(id,clock());
-    const bindings = models.map(name => `${name} AS (SELECT * FROM GD.S.PUB_${name}_${suffix})`);
-    return `WITH ${bindings.join(", ")} ${cmd}`;
   };
-  return Object.assign(resolve,{sweep,close(){clearInterval(timer);db.close();}});
+  return Object.assign(resolve,{sweep,finish,close(){clearInterval(timer);db.close();}});
 }

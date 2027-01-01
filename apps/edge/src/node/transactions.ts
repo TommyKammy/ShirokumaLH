@@ -82,7 +82,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       if (resolved !== undefined) {
         busy.add(key);
         try { return await run(resolved, operation); }
-        finally { busy.delete(key); }
+        finally { busy.delete(key); resolve.finish(key); }
       }
     }
     const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
