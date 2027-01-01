@@ -337,3 +337,78 @@ def integer_profile(c):
     if c.execute("SELECT TRY_CAST('9223372036854775808' AS INT)").fetchone() != (None,):
         raise AssertionError("integer mode leak")
     print("GAP 29", len(cases), "PASS + VIEW/CTAS", flush=True)
+
+
+def integer_storage(c):
+    """Gap 30: six aliases, exact storage, implicit assignment and arithmetic."""
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    aliases = ("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT")
+    high = 10**37 + 123
+    cols = ",".join(f"n{i} {a}" for i, a in enumerate(aliases))
+    c.execute("ALTER SESSION SET INTEGER_MODE = 'NUMBER38'")
+    try:
+        c.execute(f"CREATE TABLE wide_store ({cols})")
+        types = [
+            r[1].replace(" ", "") for r in c.execute("DESC TABLE wide_store").fetchall()
+        ]
+        if types != ["NUMBER(38,0)"] * 6:
+            raise AssertionError(types)
+        c.execute("INSERT INTO wide_store VALUES (" + ",".join([str(high)] * 6) + ")")
+        c.execute(
+            "INSERT INTO wide_store VALUES (" + ",".join([f"'{-high}'"] * 6) + ")"
+        )
+        c.execute("INSERT INTO wide_store VALUES (NULL,NULL,NULL,NULL,NULL,NULL)")
+        exprs = [
+            f"n{i}{op}" for i in range(6) for op in ("", "+1", "-1", "*2", " + '2'")
+        ]
+        rows = c.execute(
+            "SELECT " + ",".join(exprs) + " FROM wide_store ORDER BY n0 NULLS LAST"
+        ).fetchall()
+        for row, x in zip(rows, (-high, high, None), strict=True):
+            want = (
+                [None] * 5
+                if x is None
+                else [Decimal(z) for z in (x, x + 1, x - 1, x * 2, x + 2)]
+            )
+            if list(row) != want * 6:
+                raise AssertionError((row[:5], want))
+        if c.arrow_table.schema.types != [pa.decimal128(38, 0)] * 30:
+            raise AssertionError(c.arrow_table.schema)
+        import shirokumalh as lh
+
+        c.execute("UPDATE wide_store SET n0=n0+1 WHERE n0>0")
+        if c.execute("SELECT n0 FROM wide_store WHERE n0>0").fetchone() != (
+            Decimal(high + 1),
+        ):
+            raise AssertionError("wide UPDATE")
+        actual = c.execute("SELECT n1/1000000 FROM wide_store WHERE n1>0").fetchone()
+        if actual != (Decimal(str(high) + "e-6"),):
+            raise AssertionError(actual)
+        for sql in (
+            "SELECT n1*10 FROM wide_store",
+            "INSERT INTO wide_store(n0) VALUES ('" + "9" * 39 + "')",
+        ):
+            try:
+                c.execute(sql).fetchall()
+            except lh.Error as exc:
+                expected = (
+                    "NUMERIC_VALUE_OUT_OF_RANGE"
+                    if sql.startswith("SELECT")
+                    else "INVALID_VALUE_FOR_TYPE"
+                )
+                if exc.code != expected:
+                    raise
+            else:
+                raise AssertionError("overflow accepted " + sql)
+        if c.execute("SELECT COUNT(*) FROM wide_store").fetchone() != (3,):
+            raise AssertionError("failed insert changed row count")
+        if c.execute(
+            "SELECT 9223372036854775807 + 1, 4000000000 * 4000000000"
+        ).fetchone() != (Decimal(2**63), Decimal(16 * 10**18)):
+            raise AssertionError("literal arithmetic")
+        print("GAP 30 30 PASS", flush=True)
+    finally:
+        c.execute("RESET PUBLICATION SESSION")
