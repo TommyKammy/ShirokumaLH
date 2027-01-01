@@ -97,14 +97,23 @@ pub struct SnowflakeTypePlanner;
 
 impl TypePlanner for SnowflakeTypePlanner {
     fn plan_type_field(&self, sql_type: &SqlDataType) -> Result<Option<FieldRef>> {
+        // Match the local Iceberg Long mapping for unqualified integer aliases.
+        if matches!(
+            sql_type,
+            SqlDataType::TinyInt(None)
+                | SqlDataType::SmallInt(None)
+                | SqlDataType::Int(None)
+                | SqlDataType::Integer(None)
+        ) {
+            return Ok(Some(DataType::Int64.into_nullable_field_ref()));
+        }
         if let SqlDataType::Custom(name, modifiers) = sql_type
             && modifiers.is_empty()
             && let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
             && ident.quote_style.is_none()
             && ident.value.eq_ignore_ascii_case("BYTEINT")
         {
-            // Match the local TINYINT cast and the scale-cast bounds in viewcols.
-            return Ok(Some(DataType::Int8.into_nullable_field_ref()));
+            return Ok(Some(DataType::Int64.into_nullable_field_ref()));
         }
         Ok(decimal_type_info(sql_type)?.map(|(precision, scale)| {
             DataType::Decimal128(precision, scale).into_nullable_field_ref()

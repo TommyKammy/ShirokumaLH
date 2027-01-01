@@ -895,10 +895,7 @@ fn scale_decimal(ty: &str) -> Option<(u8, u8)> {
 
 fn fits_scale_cast(ty: &str, n: i64) -> bool {
     match ty {
-        "BYTEINT" | "TINYINT" => i8::try_from(n).is_ok(),
-        "SMALLINT" => i16::try_from(n).is_ok(),
-        "INT" | "INTEGER" => i32::try_from(n).is_ok(),
-        "BIGINT" => true,
+        "BYTEINT" | "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" => true,
         _ => matches!(scale_decimal(ty),Some((p,0)) if i128::from(n).abs()<10i128.pow(p.into())),
     }
 }

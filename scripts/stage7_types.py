@@ -202,3 +202,41 @@ def integer_round(c):
         ]:
             raise AssertionError(alias)
     print("PASS integer aliases, metadata and dynamic range")
+
+
+def integer_aliases(c):
+    """Gap 27. Signed aliases use the same local range as Iceberg Long."""
+    import pyarrow as pa
+
+    checked = 0
+    for name, limit in (
+        ("BYTEINT", 128),
+        ("TINYINT", 128),
+        ("SMALLINT", 32768),
+        ("INT", 2**31),
+        ("INTEGER", 2**31),
+        ("BIGINT", 2**63 - 1),
+    ):
+        for literal, expected in (
+            (str(limit), limit),
+            (str(-limit - 1), -limit - 1),
+            ("9223372036854775807", 2**63 - 1),
+            ("9223372036854775808", None),
+            ("-9223372036854775809", None),
+        ):
+            sql = f"SELECT TRY_CAST('{literal}' AS {name}) AS v"
+            rows = c.execute(sql).fetchall()
+            if rows != [(expected,)] or c.arrow_table.schema.types != [pa.int64()]:
+                raise AssertionError((sql, rows, c.arrow_table.schema))
+            checked += 1
+    c.execute(
+        "CREATE VIEW wide_alias AS SELECT CAST(2147483648 AS INT) AS x, CAST(-129 AS BYTEINT) AS y"
+    )
+    c.execute("CREATE TABLE wide_copy AS SELECT * FROM wide_alias")
+    for table in ("wide_alias", "wide_copy"):
+        if (
+            c.execute(f"SELECT * FROM {table}").fetchall() != [(2147483648, -129)]
+            or c.arrow_table.schema.types != [pa.int64()] * 2
+        ):
+            raise AssertionError(table)
+    print("GAP 27", checked, "PASS + VIEW/CTAS", flush=True)
