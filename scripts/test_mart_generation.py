@@ -66,3 +66,22 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     s.execute(sql)
             self.assertEqual(s.execute("USE GENERATION LATEST"), 0)
+
+    def test_switch_failure_preserves_lease_and_drop_allows_pins(self):
+        with Session(self.h, None) as s:
+            s.execute("USE GENERATION 0")
+            self.h.publish(0, str(uuid4()), "one", lambda _: None)
+            with self.assertRaises(ValueError):
+                s.execute("USE GENERATION 2")
+            self.assertEqual(s.tables, pair(self.op))
+            self.assertEqual(self.h.collect(1, self.fail), 0)
+            s.execute("USE GENERATION 0")
+            self.assertEqual(self.h.collect(1, self.fail), 0)
+
+        def drop(_):
+            with Session(self.h, None) as fresh:
+                self.assertEqual(fresh.execute("USE GENERATION LATEST"), 1)
+                with self.assertRaises(ValueError):
+                    fresh.execute("USE GENERATION 0")
+
+        self.assertEqual(self.h.collect(1, drop), 1)

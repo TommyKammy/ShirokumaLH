@@ -3,7 +3,7 @@
 import fcntl
 import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import UUID
 
@@ -91,17 +91,23 @@ class History:
                             continue
                 db.execute("UPDATE history SET retired=1 WHERE g=?", (g,))
         count = 0
-        while True:
-            with self.write() as db:
-                item = db.execute(
-                    "SELECT g,op FROM history WHERE retired=1 ORDER BY g LIMIT 1"
-                ).fetchone()
+        # Serialize collectors only. Never hold the publication lock over Native I/O.
+        with (self.root / "collector.lock").open("a") as collector:
+            fcntl.flock(collector, fcntl.LOCK_EX)
+            while True:
+                with closing(sqlite3.connect(self.path, timeout=30)) as db:
+                    item = db.execute(
+                        "SELECT g,op FROM history WHERE retired=1 ORDER BY g LIMIT 1"
+                    ).fetchone()
                 if not item:
                     break
                 g, op = item
                 for table in pair(op):
                     drop(table)  # Must be idempotent (DROP TABLE IF EXISTS).
-                db.execute("UPDATE history SET retired=2 WHERE g=?", (g,))
+                with self.write() as db:
+                    db.execute(
+                        "UPDATE history SET retired=2 WHERE g=? AND retired=1", (g,)
+                    )
                 (self.root / f"{g}.lock").unlink(missing_ok=True)
                 count += 1
         return count
@@ -134,25 +140,28 @@ class Session:
             return None
         match = re.fullmatch(r"USE GENERATION (LATEST|[0-9]{1,18})", sql, re.IGNORECASE)
         if match:
-            self.release()
-            with self.history.write() as db:
-                key = match[1].upper()
-                row = (
-                    db.execute(
-                        "SELECT g,op FROM history WHERE retired=0 ORDER BY g DESC LIMIT 1"
-                    )
-                    if key == "LATEST"
-                    else db.execute(
-                        "SELECT g,op FROM history WHERE g=? AND retired=0", (int(key),)
-                    )
-                ).fetchone()
-                if not row:
-                    raise ValueError("unavailable generation")
-                g, op = row
-                tables = pair(op)
-                lock = self.history.lease(g)
-                fcntl.flock(lock, fcntl.LOCK_SH)
+            with ExitStack() as pending:
+                with self.history.write() as db:
+                    key = match[1].upper()
+                    row = (
+                        db.execute(
+                            "SELECT g,op FROM history WHERE retired=0 ORDER BY g DESC LIMIT 1"
+                        )
+                        if key == "LATEST"
+                        else db.execute(
+                            "SELECT g,op FROM history WHERE g=? AND retired=0",
+                            (int(key),),
+                        )
+                    ).fetchone()
+                    if not row:
+                        raise ValueError("unavailable generation")
+                    g, op = row
+                    tables = pair(op)
+                    lock = pending.enter_context(self.history.lease(g))
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                self.release()
                 self.lock, self.tables = lock, tables
+                pending.pop_all()
                 return g
         if (
             not self.tables
