@@ -215,7 +215,10 @@ pub fn lower_joined_change(stmt: &mut sqlparser::ast::Statement) {
 pub fn wide_integer_casts(sql: &str) -> Result<String> {
     use sqlparser::ast::{DataType, ObjectNamePart, visit_expressions_mut};
     use std::ops::ControlFlow;
-    let mut statement = parse_statement(sql)?;
+    // Native commands outside this dialect are validated by the normal dispatcher.
+    let Ok(mut statement) = parse_statement(sql) else {
+        return Ok(sql.to_owned());
+    };
     use sqlparser::ast::SetExpr;
     let query = match &mut statement {
         Statement::Query(q) => Some(q.as_mut()),
@@ -273,6 +276,7 @@ fn wide_integer_cast_scope() {
         assert!(wide_integer_casts(sql).unwrap().contains("NUMBER("));
     }
     for sql in [
+        "CREATE WAREHOUSE FORECAST",
         "CREATE TABLE t (a INT DEFAULT CAST('1' AS INT))",
         "INSERT INTO t SELECT 1::INT",
         "WITH t AS (SELECT 1::INT) INSERT INTO x SELECT * FROM t",

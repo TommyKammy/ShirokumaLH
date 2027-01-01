@@ -312,6 +312,7 @@ def integer_profile(c):
             "/* dbt */ SELECT TRY_CAST('9223372036854775808' AS INT)"
         ).fetchone() != (Decimal(2**63),):
             raise AssertionError("tagged SELECT")
+        c.execute("CREATE WAREHOUSE FORECAST")
         c.execute("CREATE TABLE integer_direct AS " + query)
         c.execute("CREATE VIEW integer_v AS " + query)
         c.execute("CREATE TABLE integer_t AS SELECT * FROM integer_v")
