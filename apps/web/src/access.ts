@@ -8,6 +8,7 @@ export function menu(s: Session): Page[] {
     "trace",
     "worksheet",
     "history",
+    "quality",
     "operations",
     "table",
   ];

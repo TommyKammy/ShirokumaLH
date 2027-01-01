@@ -27,6 +27,7 @@ export type Page =
   | "trace"
   | "worksheet"
   | "history"
+  | "quality"
   | "audit"
   | "operations"
   | "table"
@@ -42,6 +43,7 @@ export interface Params {
   sql?: string;
   operationId?: string;
   queryId?: string;
+  historyId?: string;
 }
 export interface View {
   root: HTMLElement;

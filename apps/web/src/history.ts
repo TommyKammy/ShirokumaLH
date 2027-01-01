@@ -9,13 +9,16 @@ const sources = ["QUERY_HISTORY", "LOGIN_HISTORY", "GRANTS_TO_ROLES", "GRANTS_TO
 const states = ["すべて", "SUCCESS", "FAIL", "CANCELLED", "UNKNOWN"];
 type Row = Record<string, unknown>;
 
-export function historySql(audit: boolean, name: string, user: string, day: boolean) {
+export function historySql(audit: boolean, name: string, user: string, day: boolean, exact?: string) {
   const source = sources.find((s) => s === name);
   if (!source) throw new Error("照会先が不正です。");
   // 監視権限のある利用者でも、本人の絞り込みを表関数の RESULT_LIMIT より先に行う。
   const from = audit
     ? "SHIROKUMA.ACCOUNT_USAGE." + source
-    : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " + literal(user) + ", RESULT_LIMIT => 100))";
+    : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " +
+      literal(user) +
+      (exact ? ", QUERY_ID => " + literal(exact) : "") +
+      ", RESULT_LIMIT => 100))";
   return (
     "SELECT EVENT_ID, QUERY_ID, OPERATION_ID, USER_NAME, ROLE_NAME, WAREHOUSE_NAME, QUERY_TAG, START_TIME, END_TIME, " +
     "EVENT_TYPE, ROUTE, EXECUTION_STATUS, ERROR_CODE, ERROR_MESSAGE, OBJECT_NAME, GRANTEE_NAME, PRIVILEGE, QUERY_TEXT, BYTES_SCANNED, QUERY_PLAN" +
@@ -89,9 +92,15 @@ export async function historyView(v: View, audit: boolean) {
     field("ウェアハウス", warehouse),
     field("QUERY_TAG", tag),
   );
+  if (!audit && v.params.historyId)
+    filters.append(
+      el("span", "mono", v.params.historyId),
+      button("全履歴に戻る", () => v.go("history")),
+    );
   const outputs = el("div", "panel stack");
   let rows: Row[] = [];
-  const current = () => historySql(audit, source.value, session.user, period.selectedIndex === 1);
+  const current = () =>
+    historySql(audit, source.value, session.user, period.selectedIndex === 1, audit ? undefined : v.params.historyId);
   const whInfo = records(await client.sql("SHOW WAREHOUSES")).find((row) => row.name === wh);
   const stopped =
     whInfo?.state === "SUSPENDED" && ["false", "no", "n"].includes(String(whInfo.auto_resume).toLowerCase());
