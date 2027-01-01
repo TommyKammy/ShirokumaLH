@@ -182,6 +182,12 @@ if [[ "${1:-}" == --3l-publish ]]; then
   export LH_3L_PUBLISH=1
   set -- --atomic-edge "${2:?before or after}"
 fi
+if [[ "${1:-}" == --7-restart ]]; then
+  [[ -n "$project" && ( "${3:-}" == 1000000 || "${3:-}" == 100000000 ) ]] || exit 2
+  export LH_GENERATION_RESTART="$3" SHIROKUMA_GENERATIONS="$work/generations"
+  mkdir "$SHIROKUMA_GENERATIONS"
+  set -- --atomic-edge "${2:?before or after}"
+fi
 if [[ "${1:-}" == --atomic-edge ]]; then
   export LH_CLIENT_KILL=1 LH_EDGE_PAIR="${2:-after}"
   set -- --merge-crash "$LH_EDGE_PAIR"
@@ -670,6 +676,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   if [[ -n "${LH_COMPACT_CRASH:-}" ]]; then probe_script=scripts/stage3i_crash.py; fi
   if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
   if [[ "${LH_3L_PUBLISH:-}" == 1 ]]; then probe_script=scripts/stage3l_publish.py; fi
+  if [[ -n "${LH_GENERATION_RESTART:-}" ]]; then probe_script=scripts/stage7_restart.py; fi
   probe() {
     if [[ "$n3" == batch ]]; then
       exec python3 -B scripts/stage3n_batch.py "$edge" "$1" "$work/op"
@@ -693,7 +700,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   probe start &
   worker=$!
   attempts=600
-  if [[ -n "$n3" ]]; then attempts=6000; fi
+  if [[ -n "$n3" || -n "${LH_GENERATION_RESTART:-}" ]]; then attempts=12000; fi
   for ((i=0; i<attempts; i++)); do
     [[ -f "$work/arm.lost" ]] && break
     kill -0 "$worker" || break
@@ -748,6 +755,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
 fi
 if [[ "${1:-}" == --restart ]]; then
   [[ -n "$project" ]] || { echo "--restart requires --isolated" >&2; exit 2; }
+  if [[ -n "${LH_GENERATION_RESTART:-}" ]]; then probe_script=scripts/stage7_restart.py; fi
   probe() {
     PYTHONPATH=clients/python python3 -B scripts/stage3f_restart.py "$edge" "$1" "$work/op"
   }
