@@ -6,7 +6,10 @@ import { edgeError } from "../core/wasm";
 
 export function generations(root: string) {
   const db = new DatabaseSync(join(root, "history.sqlite"));
-  db.exec(`PRAGMA busy_timeout=5000;
+  db.exec(`PRAGMA busy_timeout=250;
+    CREATE TABLE IF NOT EXISTS history(g INTEGER PRIMARY KEY,op TEXT UNIQUE NOT NULL,
+      payload TEXT NOT NULL,retired INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS live ON history(retired,g);
     CREATE TABLE IF NOT EXISTS native_pins(session TEXT PRIMARY KEY,g INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS pins_g ON native_pins(g);`);
   return function resolve(key: string, sql: string, regular: boolean): Response | string | undefined {
@@ -16,8 +19,8 @@ export function generations(root: string) {
     const unset = /^UNSET\s+GENERATION$/i.test(cmd);
     if (use || unset) {
       if (!regular) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular session outside a transaction.");
-      db.exec("BEGIN IMMEDIATE");
       try {
+        db.exec("BEGIN IMMEDIATE");
         let value = "";
         if (use) {
           const row = use[1]!.toUpperCase() === "LATEST"
@@ -30,12 +33,15 @@ export function generations(root: string) {
         db.exec("COMMIT");
         return Response.json({columns:[{name:"GENERATION", type:"text"}], rows:[[value]]});
       } catch (error) {
-        db.exec("ROLLBACK");
+        try { db.exec("ROLLBACK"); } catch { /* BEGIN failed or already rolled back */ }
+        if ((error as {errcode?:number}).errcode === 5)
+          throw edgeError("COMMIT_CONFLICT", "Publication busy. Retry the generation command.");
         throw error;
       }
     }
-    const pin = db.prepare("SELECT g FROM native_pins WHERE session=?").get(id);
+    const pin = db.prepare("SELECT CAST(g AS TEXT) AS g FROM native_pins WHERE session=?").get(id);
     if (!pin) return;
+    if (!regular) throw edgeError("FEATURE_NOT_SUPPORTED", "Use a regular session outside a transaction.");
     if (!/^SELECT\b/i.test(cmd) || cmd.includes(";")) {
       throw edgeError("FEATURE_NOT_SUPPORTED", "UNSET GENERATION before non-SELECT statements.");
     }

@@ -755,7 +755,6 @@ if [[ "${1:-}" == --merge-crash ]]; then
 fi
 if [[ "${1:-}" == --restart ]]; then
   [[ -n "$project" ]] || { echo "--restart requires --isolated" >&2; exit 2; }
-  if [[ -n "${LH_GENERATION_RESTART:-}" ]]; then probe_script=scripts/stage7_restart.py; fi
   probe() {
     PYTHONPATH=clients/python python3 -B scripts/stage3f_restart.py "$edge" "$1" "$work/op"
   }
