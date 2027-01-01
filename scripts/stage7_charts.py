@@ -52,7 +52,10 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
             ).fetchall()
         ] != expected:
             raise ValueError("bad candidate")
-        return save(api, origin, summary, (fact, summary))[1]
+
+    def register(op):
+        targets = pair(op)
+        return save(api, origin, targets[1], targets)[1]
 
     def check(reader, expected):
         for sql in (
@@ -76,7 +79,8 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
     def drop(table):
         c.execute(f"DROP TABLE IF EXISTS GD.S.{table}")
 
-    charts = prepare(first, old)
+    prepare(first, old)
+    charts = register(first)
     history.publish(-1, first, "initial", lambda _: None)
     with (
         Session(history, c) as pinned,
@@ -92,8 +96,9 @@ def exercise(c, tmp, origin, api, other, save, fetch, size):
         ]
         barrier.wait(30)
         c.execute("UPDATE sales SET cents=cents+1 WHERE id=0")
-        current = prepare(second, new)
+        prepare(second, new)
         print("BI during update ms", [j.result() for j in jobs], flush=True)
+        current = register(second)
         for when, rc, g in (("before", 71, 0), ("after", 72, 1)):
             jobs = [
                 pool.submit(dashboard, client, charts, old) for client in (api, other)
