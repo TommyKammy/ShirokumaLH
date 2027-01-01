@@ -22,6 +22,9 @@ if [[ "${QUICKSTART_LOCKED:-}" == 1 && "${1:-}" != clean ]]; then
     *) profile=sql ;;
   esac
   runner=(uv run --no-project --isolated --python 3.11.14 --with-requirements "$locks/$profile.txt")
+  if [[ "$profile" == notebook && "$(uname -s)" == Linux ]]; then
+    runner+=(--with-requirements "$locks/notebook-linux.txt")
+  fi
 fi
 check_mount() {
   local src

@@ -8,15 +8,27 @@ require_version() {
     exit 1
   fi
 }
-require_version "$(uname -sm)" "Darwin arm64"
-require_version "$(rustc --version | cut -d' ' -f2)" 1.97.1
+case "$(uname -sm)" in
+  "Darwin arm64"|"Linux aarch64") ;;
+  *) echo "Unsupported preview host" >&2; exit 2 ;;
+esac
+if [[ $# == 0 ]]; then
+  require_version "$(rustc --version | cut -d' ' -f2)" 1.97.1
+elif [[ $# != 1 || "$1" != --runtime-only ]]; then
+  echo "usage: $0 [--runtime-only]" >&2; exit 2
+fi
 require_version "$(node -v)" v26.13.0
 require_version "$(pnpm -v)" 12.23.0
 require_version "$(uv -V | cut -d' ' -f2)" 0.9.28
 unset VIRTUAL_ENV PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1
 export QUICKSTART_LOCKED=1
-bash scripts/quickstart.sh build
+if [[ $# == 0 ]]; then
+  bash scripts/quickstart.sh build
+else
+  echo "Runtime only. Source build and artifact provenance are unchecked."
+  [[ -x target/release/shirokuma-server && -s apps/edge/wasm/core.wasm && -s apps/edge/dist/node-server.mjs ]]
+fi
 venv=$(mktemp -d "$PWD/target/preview-bi.XXXXXXXX")
 cleanup() {
   trap '' INT TERM
