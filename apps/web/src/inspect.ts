@@ -1,3 +1,4 @@
+import { elapsedNs } from "./diagnostics";
 import { ApiError, literal, type Result } from "./client";
 import { records, type View } from "./shared";
 import { button, el, grid } from "./ui";
@@ -42,15 +43,27 @@ export function worksheetLink(v: View, sql: string) {
 
 function profile(result: Result) {
   const metric = (value: unknown, unit = "") => (value == null ? "—" : String(value) + unit);
+  const nodes = records(result);
+  const max = nodes.reduce((n, row) => Math.max(n, elapsedNs(row.elapsed_ns) ?? 0), 1);
+  const time = (raw: unknown) => {
+    const ns = elapsedNs(raw);
+    if (ns === undefined) return "—";
+    const bar = el("span");
+    bar.style.width = (100 * ns) / max + "%";
+    const label =
+      ns > 0 && ns < 1000 ? ns + " ns" : (ns / 1e6).toLocaleString("ja-JP", { maximumFractionDigits: 3 }) + " ms";
+    return el("div", "operator-time", label, el("div", "rail", bar));
+  };
   return grid(
     "演算子ごとの統計",
-    ["演算子", "出力行", "時間", "スピル"],
-    records(result).map((r) => [
+    ["ID", "親 ID", "演算子", "出力行", "スキャン量", "時間", "スピル"],
+    nodes.map((r) => [
+      metric(r.operator_id),
+      metric(r.parent_id),
       String(r.operator_type),
       metric(r.output_rows),
-      r.elapsed_ns == null
-        ? "—"
-        : (Number(r.elapsed_ns) / 1e6).toLocaleString("ja-JP", { maximumFractionDigits: 3 }) + " ms",
+      metric(r.bytes_scanned, " B"),
+      time(r.elapsed_ns),
       metric(r.spill_bytes, " B"),
     ]),
   );
@@ -78,7 +91,7 @@ export function queryDialog(
     if (!dialog.open || v.signal.aborted) return;
     const result = await v.client.sql(sql, { signal: v.signal });
     if (!dialog.open || v.signal.aborted) return;
-    status.textContent = "クエリ ID  " + (result.queryId ?? "—");
+    status.textContent = (mode === "profile" ? "統計照会の ID  " : "クエリ ID  ") + (result.queryId ?? "—");
     if (mode === "ddl") {
       const ddl = result.rows[0]?.[0];
       if (typeof ddl !== "string") throw new Error("DDL を取得できませんでした。");
@@ -86,9 +99,15 @@ export function queryDialog(
       return;
     }
     if (mode === "profile") {
+      const target = records(result)[0]?.query_id;
+      if (target) output.append(el("p", "mono", "対象クエリ ID　" + String(target)));
       output.append(
         profile(result),
-        el("p", "hint", "保護された演算子の詳細は表示されません。測定値がない欄は — で示します。"),
+        el(
+          "p",
+          "hint",
+          "時間の棒は最長の演算子が基準です。並列処理のため時間の合計は経過時間と異なります。Iceberg のスキャン量は Arrow バッチのメモリ量です。保護された演算子の詳細は表示されません。測定値がない欄は — で示します。",
+        ),
       );
       return;
     }
@@ -144,7 +163,19 @@ export function queryDialog(
 
 export function historyActions(v: View, row: Record<string, unknown>) {
   const actions = el("div", "line");
-  if (typeof row.query_text === "string" && row.query_text) actions.append(worksheetLink(v, row.query_text));
+  const text = row.query_text;
+  if (typeof text === "string" && text) {
+    const queryId = row.query_id;
+    if (
+      row.execution_status === "SUCCESS" &&
+      row.user_name === v.session.user &&
+      typeof queryId === "string" &&
+      queryId &&
+      row.warehouse_name === v.session.warehouse
+    ) {
+      actions.append(button("ワークシートで開く", () => v.go("worksheet", { sql: text, queryId })));
+    } else actions.append(worksheetLink(v, text));
+  }
   if (row.execution_status !== "SUCCESS" || typeof row.query_id !== "string" || row.user_name !== v.session.user)
     return actions;
   const id = literal(row.query_id);
