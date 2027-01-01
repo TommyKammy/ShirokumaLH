@@ -408,3 +408,30 @@ def test_polars_fixed_offset_transport():
     assert batch.column(0).field(0).cast(pa.int64()).to_pylist() == [0, None]
     assert batch.column(0)[0].as_py()["__lh_offset_minutes"] == -210
     assert batch.column(0)[1].as_py() is None
+
+
+@pytest.mark.parametrize("rows", [[], [[1, None, 2]]])
+def test_json_nullability_is_metadata_not_sampled(server, rows):
+    columns = [
+        {"name": "id", "type": "bigint", "nullable": False},
+        {"name": "value", "type": "int", "nullable": True},
+        {"name": "legacy", "type": "int"},
+    ]
+    server.state.error_routes["SELECT flags"] = json_reply(200, {"columns": columns, "rows": rows})
+    with connect(server) as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT flags")
+        assert [f.nullable for f in cur.arrow_table.schema] == [False, True, True]
+        assert [col[6] for col in cur.description] == [False, True, True]
+
+
+@pytest.mark.parametrize("flag,value", [(False, None), ("false", 1), (0, 1)])
+def test_json_invalid_nullability(server, flag, value):
+    server.state.error_routes["SELECT bad_flag"] = json_reply(
+        200,
+        {"columns": [{"name": "id", "type": "int", "nullable": flag}], "rows": [[value]]},
+        headers={"x-shirokuma-query-id": "bad-flag-qid"},
+    )
+    with connect(server) as conn, pytest.raises(lh.OperationalError) as exc:
+        conn.cursor().execute("SELECT bad_flag")
+    assert exc.value.query_id == "bad-flag-qid"
