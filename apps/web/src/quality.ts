@@ -163,16 +163,17 @@ export function qualityView(v: View) {
         el("p", "", "下流 " + (downstream.size - 1) + " 列 ｜ 検査 " + rules.length + " 件"),
         ...[...downstream].slice(1).map((c) => el("div", "mono", c)),
         ...rules.map((r) => el("div", "", r.target + " ・ " + label(r))),
-        affected.size > 0 ?
-          el(
-            "p",
-            "muted",
-            "定義全体が無効になる可能性 ｜ " +
-              [...affected].join("、") +
-              " ｜ 追加で停止し得る検査 " +
-              indirect.length +
-              " 件",
-          ) : "",
+        affected.size > 0
+          ? el(
+              "p",
+              "muted",
+              "定義全体が無効になる可能性 ｜ " +
+                [...affected].join("、") +
+                " ｜ 追加で停止し得る検査 " +
+                indirect.length +
+                " 件",
+            )
+          : "",
         ...indirect.map((r) => el("div", "", r.target + " ・ " + label(r))),
       );
     }

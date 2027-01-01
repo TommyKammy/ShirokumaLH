@@ -3,8 +3,8 @@
 import re
 
 import sqlglot
-from sqlglot import exp
 from shirokumalh.quality import origins
+from sqlglot import exp
 from stage6_ids import checked_id
 
 
@@ -43,18 +43,18 @@ def projection(table, kind, sql, query_id):
     nodes = []
     for item in tree.expressions:
         if not isinstance(item, (exp.Alias, exp.Column)):
-            raise ValueError("name every output")
+            raise ValueError("name every output")  # noqa: TRY004 -- malformed SQL projection
         columns = list(item.find_all(exp.Column))
         if not columns or any(col.table or col.db or col.catalog for col in columns):
             raise ValueError("unresolved column")
         inputs = sorted({parent + "." + name(col.name.upper()) for col in columns})
         nodes.append(
-            dict(
-                column=table + "." + name(item.alias_or_name.upper()),
-                kind=kind,
-                inputs=inputs,
-                queryId=checked_id(query_id),
-            )
+            {
+                "column": table + "." + name(item.alias_or_name.upper()),
+                "kind": kind,
+                "inputs": inputs,
+                "queryId": checked_id(query_id),
+            }
         )
     return nodes
 
@@ -103,3 +103,31 @@ def inspect_rule(cursor, table, key, column, kind, **kwargs):
         "queryId": checked_id(cursor.query_id),
         **kwargs,
     }, rows
+
+
+def run_checks(cursor, sources, nodes, checks):
+    """Run on a dedicated Native cursor after publication. Pass projections in build order."""
+    known = set(sources)
+    if (
+        len(known) != len(sources)
+        or not checks
+        or max(map(len, (sources, nodes, checks))) > 256
+    ):
+        raise ValueError("invalid report size or duplicate source")
+    for source in sources:
+        name(source, 4)
+    for node in nodes:
+        if not set(node["inputs"]) <= known or len(node["inputs"]) > 32:
+            raise ValueError("expected bounded projections in build order")
+        known.add(node["column"])
+    graph(nodes, sources)
+    for spec in checks:
+        check_sql(**spec)
+        inputs = {spec["table"] + "." + spec[field] for field in ("column", "key")}
+        if spec["kind"] == "reference":
+            inputs.add(spec["reference"])
+        if not inputs <= known:
+            raise ValueError("unregistered check input")
+    cursor.execute("ALTER SESSION SET USE_CACHED_RESULT=TRUE")
+    rules = [inspect_rule(cursor, **spec)[0] for spec in checks]
+    return {"version": 1, "sources": sources, "nodes": nodes, "rules": rules}

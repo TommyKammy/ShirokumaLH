@@ -2,15 +2,15 @@
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from time import perf_counter
 
 import duckdb
 import shirokumalh as lh
-from quality_report import graph, inspect_rule, projection
+from quality_report import graph, projection, run_checks
 from quickstart import load as load_tlc
 from stage3f_restart import admin_token
 from stage3i import load
@@ -96,7 +96,7 @@ def run(port, work):
 
 
 def verify(c, db, nodes, work):
-    rules = []
+    checks, samples = [], []
     sources = [
         "GD.S.MART_SALES.ID",
         "GD.S.MART_SALES.UNITS",
@@ -118,11 +118,10 @@ def verify(c, db, nodes, work):
         ),
         ("ORDER_ID", "unique", {}, [(0, 1, 2), (1, 1, 2)]),
     ]:
-        start = perf_counter()
-        rule, rows = inspect_rule(c, "GD.S.QA_SALES", "ROW_ID", col, kind, **options)
-        assert rows == expected, (kind, rows)
-        rules.append(rule)
-        print("PASS", kind, rule["count"], round(perf_counter() - start, 3), flush=True)
+        checks.append(
+            dict(table="GD.S.QA_SALES", key="ROW_ID", column=col, kind=kind, **options)
+        )
+        samples.append(expected)
     load_tlc(c, db, True)
     assert (
         c.execute("SELECT id,category,cents FROM sales ORDER BY id").fetchall()
@@ -132,22 +131,30 @@ def verify(c, db, nodes, work):
         ("required", "cents IS NULL", {}),
         ("range", "cents<0 OR cents>100000", {"bounds": [0, 100000]}),
     ]:
-        rule, rows = inspect_rule(c, "GD.S.SALES", "ID", "CENTS", kind, **options)
+        checks.append(
+            dict(table="GD.S.SALES", key="ID", column="CENTS", kind=kind, **options)
+        )
         expected = db.execute(
             "SELECT id,cents,COUNT(*) OVER () FROM sales WHERE "
             + condition
             + " ORDER BY id,cents LIMIT 20"
         ).fetchall()
-        assert rows == expected
-        rules.append(rule)
-        print("PASS TLC", kind, rule["count"], flush=True)
+        samples.append(expected)
+    start = perf_counter()
+    report = run_checks(c, sources, nodes, checks)
+    print("quality seconds", round(perf_counter() - start, 3), flush=True)
+    rules = report["rules"]
+    for rule, expected in zip(rules, samples, strict=True):
+        rows = c.execute(
+            f"SELECT ROW_KEY, OBSERVED, VIOLATIONS FROM TABLE(RESULT_SCAN('{rule['queryId']}')) ORDER BY ROW_KEY LIMIT 20"
+        ).fetchall()
+        assert rows == expected and rule["count"] == (expected[0][2] if expected else 0)
+        print("PASS", rule["target"], rule["kind"], rule["count"], flush=True)
     for qid in {checked_id(item["queryId"]) for item in nodes + rules}:
         assert c.execute(
             f"SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => '{qid}'))"
         ).fetchall() == [(qid,)]
-    (work / "quality.json").write_text(
-        json.dumps(dict(version=1, nodes=nodes, sources=sources, rules=rules))
-    )
+    (work / "quality.json").write_text(json.dumps(report))
     print("PASS quality report", flush=True)
 
 
