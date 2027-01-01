@@ -13,19 +13,42 @@ const MAX_KEYS: usize = 32;
 const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
-fn key(join: &Join) -> Option<(TableReference, usize, Column)> {
+struct Key {
+    name: TableReference,
+    index: usize,
+    dst: Column,
+    null_safe: bool,
+}
+
+fn key(join: &Join, rollup: bool) -> Option<Key> {
     if join.join_type != JoinType::Left || !join.on.is_empty() {
         return None;
     }
-    let Expr::BinaryExpr(eq) = join.filter.as_ref()? else {
-        return None;
-    };
-    if eq.op != Operator::Eq {
-        return None;
+    let filter = join.filter.as_ref()?;
+    if !rollup
+        && let Expr::BinaryExpr(eq) = filter
+        && eq.op == Operator::Eq
+        && let (Expr::Column(a), Expr::Column(b)) = (&*eq.left, &*eq.right)
+    {
+        return typed_key(join, a, b, false);
     }
-    let (Expr::Column(a), Expr::Column(b)) = (&*eq.left, &*eq.right) else {
-        return None;
-    };
+    let mut stack = vec![filter];
+    while let Some(expr) = stack.pop() {
+        if let Expr::BinaryExpr(and) = expr
+            && and.op == Operator::And
+        {
+            stack.push(&and.right);
+            stack.push(&and.left);
+        } else if let Some((a, b)) = null_pair(expr)
+            && let Some(key) = typed_key(join, a, b, true)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn typed_key(join: &Join, a: &Column, b: &Column, null_safe: bool) -> Option<Key> {
     let left = join.left.schema();
     let right = join.right.schema();
     let (src, dst) = if left.has_column(a) { (a, b) } else { (b, a) };
@@ -40,7 +63,12 @@ fn key(join: &Join) -> Option<(TableReference, usize, Column)> {
     {
         return None;
     }
-    Some((name.clone(), index, dst.clone()))
+    Some(Key {
+        name: name.clone(),
+        index,
+        dst: dst.clone(),
+        null_safe,
+    })
 }
 
 // The rest of an oversized source must not be collected or re-executed.
@@ -130,32 +158,9 @@ pub async fn collect_merge(df: DataFrame) -> Result<Vec<RecordBatch>> {
     let (state, mut plan) = df.into_parts();
     if let LogicalPlan::Projection(projection) = &mut plan
         && let LogicalPlan::Join(join) = Arc::make_mut(&mut projection.input)
-        && let Some((name, index, dst)) = key(join)
+        && let Some(k) = key(join, false)
     {
-        let source = DataFrame::new(state.clone(), join.left.as_ref().clone());
-        let (stream, keys) = prepare_source(source.execute_stream().await?, index, false).await?;
-        let schema = stream.schema();
-        let part = Source {
-            schema: schema.clone(),
-            stream: Mutex::new(Some(stream)),
-        };
-        let table = StreamingTable::try_new(schema, vec![Arc::new(part)])?;
-        join.left = Arc::new(
-            LogicalPlanBuilder::scan(name, provider_as_source(Arc::new(table)), None)?.build()?,
-        );
-        if let Some(keys) = keys {
-            // SQL equality never matches NULL, including NULL = NULL.
-            let filter = if keys.is_empty() {
-                lit(false)
-            } else {
-                Expr::Column(dst).in_list(keys.into_iter().map(lit).collect(), false)
-            };
-            join.right = Arc::new(
-                LogicalPlanBuilder::from(join.right.as_ref().clone())
-                    .filter(filter)?
-                    .build()?,
-            );
-        }
+        restrict(&state, join, k).await?;
     }
     Ok(DataFrame::new(state, plan).collect().await?)
 }
@@ -185,51 +190,9 @@ fn null_pair(expr: &Expr) -> Option<(&Column, &Column)> {
     (x == &eq.left && y == &eq.right).then_some((a, b))
 }
 
-fn rollup_key(join: &Join) -> Option<(TableReference, usize, Column)> {
-    if join.join_type != JoinType::Left || !join.on.is_empty() {
-        return None;
-    }
-    let LogicalPlan::SubqueryAlias(k) = join.left.as_ref() else {
-        return None;
-    };
-    let LogicalPlan::SubqueryAlias(o) = join.right.as_ref() else {
-        return None;
-    };
-    let LogicalPlan::Projection(proj) = o.input.as_ref() else {
-        return None;
-    };
-    let LogicalPlan::Aggregate(_) = proj.input.as_ref() else {
-        return None;
-    };
-    let mut condition = join.filter.as_ref()?;
-    while let Expr::BinaryExpr(and) = condition
-        && and.op == Operator::And
-    {
-        condition = &and.left;
-    }
-    let (a, b) = null_pair(condition)?;
-    if a.relation.as_ref() != Some(&k.alias)
-        || b.relation.as_ref() != Some(&o.alias)
-        || k.alias == o.alias
-    {
-        return None;
-    }
-    let idx = k.schema.index_of_column(a).ok()?;
-    let ty = k.schema.field(idx).data_type();
-    if !matches!(ty, DataType::Int32 | DataType::Int64 | DataType::Date32)
-        || o.schema
-            .field(o.schema.index_of_column(b).ok()?)
-            .data_type()
-            != ty
-    {
-        return None;
-    }
-    Some((k.alias.clone(), idx, b.clone()))
-}
-
 // Resolve the two uncorrelated AUTO gates before Iceberg plans either
 // full-key branch. A false EXISTS as a semi-join can still open every file.
-// Only evaluate a fixed SELECT 1 FROM LH_FULL, once per occurrence.
+// Only evaluate a fixed SELECT 1 FROM LH_FULL, once for the identical pair.
 fn full_gate(node: &LogicalPlan) -> Option<Arc<LogicalPlan>> {
     let LogicalPlan::Filter(f) = node else {
         return None;
@@ -270,33 +233,30 @@ async fn resolve_gates(
     if gates.len() != 2 {
         return Ok(plan);
     }
-    let mut answers = Vec::new();
-    for gate in gates {
-        let mut volatile = false;
-        gate.apply_with_subqueries(|n| {
-            volatile |= n.expressions().iter().any(Expr::is_volatile);
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if volatile {
-            return Ok(plan);
-        }
-        answers.push(gate);
+    // Share only structurally identical, non-volatile subqueries.
+    if gates[0] != gates[1] {
+        return Ok(plan);
     }
-    let mut values = Vec::new();
-    for gate in answers {
-        let rows = DataFrame::new(state.clone(), gate.as_ref().clone())
-            .limit(0, Some(1))?
-            .collect()
-            .await?;
-        values.push(rows.iter().any(|batch| batch.num_rows() > 0));
+    let gate = &gates[0];
+    let mut volatile = false;
+    gate.apply_with_subqueries(|n| {
+        volatile |= n.expressions().iter().any(Expr::is_volatile);
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if volatile {
+        return Ok(plan);
     }
-    let mut values = values.into_iter();
+    let rows = DataFrame::new(state.clone(), gate.as_ref().clone())
+        .limit(0, Some(1))?
+        .collect()
+        .await?;
+    let enabled = rows.iter().any(|batch| batch.num_rows() > 0);
     Ok(plan
         .transform_down(|mut node| {
             if full_gate(&node).is_some()
                 && let LogicalPlan::Filter(f) = &mut node
             {
-                f.predicate = lit(values.next().expect("same traversal"));
+                f.predicate = lit(enabled);
                 return Ok(Transformed::yes(node));
             }
             Ok(Transformed::no(node))
@@ -304,50 +264,74 @@ async fn resolve_gates(
         .data)
 }
 
-pub async fn collect_stream_merge(df: DataFrame) -> Result<Vec<RecordBatch>> {
+pub async fn collect_stream_merge(df: DataFrame, multi_file: bool) -> Result<Vec<RecordBatch>> {
     let (state, mut plan) = df.into_parts();
     if let LogicalPlan::Projection(p) = &mut plan
         && let LogicalPlan::Join(outer) = Arc::make_mut(&mut p.input)
         && let LogicalPlan::SubqueryAlias(src) = Arc::make_mut(&mut outer.left)
         && let LogicalPlan::Projection(p) = Arc::make_mut(&mut src.input)
         && let LogicalPlan::Join(join) = Arc::make_mut(&mut p.input)
-        && let Some((alias, index, dst)) = rollup_key(join)
+        && join.join_type == JoinType::Left
     {
-        let left = DataFrame::new(
-            state.clone(),
-            resolve_gates(&state, join.left.as_ref().clone()).await?,
-        );
-        let (stream, keys) = prepare_source(left.execute_stream().await?, index, true).await?;
-        let schema = stream.schema();
-        let part = Source {
-            schema: schema.clone(),
-            stream: Mutex::new(Some(stream)),
-        };
-        let table = StreamingTable::try_new(schema, vec![Arc::new(part)])?;
-        join.left = Arc::new(
-            LogicalPlanBuilder::scan(alias, provider_as_source(Arc::new(table)), None)?.build()?,
-        );
-        if let Some(mut keys) = keys {
-            let null = keys.iter().any(ScalarValue::is_null);
-            keys.retain(|k| !k.is_null());
-            let col = Expr::Column(dst);
-            let mut pred = if keys.is_empty() {
-                lit(false)
-            } else {
-                col.clone()
-                    .in_list(keys.into_iter().map(lit).collect(), false)
-            };
-            if null {
-                pred = pred.or(col.is_null());
-            }
-            join.right = Arc::new(
-                LogicalPlanBuilder::from(join.right.as_ref().clone())
-                    .filter(pred)?
-                    .build()?,
-            );
+        join.left = Arc::new(resolve_gates(&state, join.left.as_ref().clone()).await?);
+        if let LogicalPlan::SubqueryAlias(o) = join.right.as_ref()
+            && let LogicalPlan::Projection(proj) = o.input.as_ref()
+            && matches!(proj.input.as_ref(), LogicalPlan::Aggregate(_))
+            && let Some(k) = key(join, true)
+        {
+            restrict(&state, join, k).await?;
         }
     }
-    collect_merge(DataFrame::new(state, plan)).await
+    let df = DataFrame::new(state, plan);
+    if multi_file {
+        collect_merge(df).await
+    } else {
+        Ok(df.collect().await?)
+    }
+}
+
+async fn restrict(
+    state: &datafusion::execution::context::SessionState,
+    join: &mut Join,
+    k: Key,
+) -> Result<()> {
+    let Key {
+        name: alias,
+        index,
+        dst,
+        null_safe,
+    } = k;
+    let left = DataFrame::new(state.clone(), join.left.as_ref().clone());
+    let (stream, keys) = prepare_source(left.execute_stream().await?, index, null_safe).await?;
+    let schema = stream.schema();
+    let part = Source {
+        schema: schema.clone(),
+        stream: Mutex::new(Some(stream)),
+    };
+    let table = StreamingTable::try_new(schema, vec![Arc::new(part)])?;
+    join.left = Arc::new(
+        LogicalPlanBuilder::scan(alias, provider_as_source(Arc::new(table)), None)?.build()?,
+    );
+    if let Some(mut keys) = keys {
+        let null = keys.iter().any(ScalarValue::is_null);
+        keys.retain(|k| !k.is_null());
+        let col = Expr::Column(dst);
+        let mut pred = if keys.is_empty() {
+            lit(false)
+        } else {
+            col.clone()
+                .in_list(keys.into_iter().map(lit).collect(), false)
+        };
+        if null {
+            pred = pred.or(col.is_null());
+        }
+        join.right = Arc::new(
+            LogicalPlanBuilder::from(join.right.as_ref().clone())
+                .filter(pred)?
+                .build()?,
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,7 +428,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_gates_have_independent_truth_values() {
+    async fn equal_auto_gates_resolve_for_both_branches() {
         let ctx = datafusion::prelude::SessionContext::new();
         let sql = "WITH lh_full AS (SELECT 1 AS x WHERE false)
             SELECT 1 AS k WHERE EXISTS(SELECT 1 FROM lh_full)
@@ -463,5 +447,38 @@ mod tests {
             let batches = DataFrame::new(state, resolved).collect().await.unwrap();
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), n);
         }
+    }
+
+    #[tokio::test]
+    async fn prefer_a_supported_key_inside_a_composite_null_safe_join() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let sql = "SELECT a.k FROM (SELECT 'books' AS s, 42 AS k) a LEFT JOIN
+            (SELECT 'books' AS s, 42 AS k) b ON
+            (a.s=b.s OR (a.s IS NULL AND b.s IS NULL)) AND
+            (b.k=a.k OR (b.k IS NULL AND a.k IS NULL))";
+        let (_, plan) = ctx.sql(sql).await.unwrap().into_parts();
+        let LogicalPlan::Projection(p) = plan else {
+            panic!()
+        };
+        let LogicalPlan::Join(j) = p.input.as_ref() else {
+            panic!()
+        };
+        for rollup in [false, true] {
+            let k = key(j, rollup).unwrap();
+            assert!(k.null_safe);
+            assert_eq!(k.index, 1);
+            assert_eq!(k.dst.name, "k");
+            assert_eq!(k.dst.relation.unwrap().table(), "b");
+        }
+    }
+
+    #[tokio::test]
+    async fn distinct_exists_subqueries_keep_their_own_results() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let sql = "SELECT 1 AS k WHERE EXISTS(SELECT 1 FROM (SELECT 1 WHERE false) lh_full)
+          UNION ALL SELECT 2 AS k WHERE EXISTS(SELECT 1 FROM (SELECT 1 WHERE true) lh_full)";
+        let (state, plan) = ctx.sql(sql).await.unwrap().into_parts();
+        let resolved = resolve_gates(&state, plan.clone()).await.unwrap();
+        assert_eq!(resolved, plan);
     }
 }

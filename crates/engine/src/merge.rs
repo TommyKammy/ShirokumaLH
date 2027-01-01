@@ -345,7 +345,7 @@ pub(super) fn prepare<'a>(
         let mut inserted = vec![];
         let mut counts = [0i64; 3];
         let batches = if !resolved.streams.is_empty() && target.policies.is_empty() {
-            dml::collect_stream_merge(df).await?
+            dml::collect_stream_merge(df, tasks.len() > 1).await?
         } else if tasks.len() > 1 && target.policies.is_empty() {
             dml::collect_merge(df).await?
         } else {
