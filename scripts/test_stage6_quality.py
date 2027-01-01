@@ -1,7 +1,7 @@
 import unittest
 
 import duckdb
-from quality_report import check_sql, graph, projection, run_checks
+from quality_report import check_sql, dynamic_nodes, graph, projection, run_checks
 
 
 class Checks(unittest.TestCase):
@@ -77,6 +77,17 @@ class Checks(unittest.TestCase):
                 projection("D.S.V", "VIEW", "SELECT a FROM D.S.X", "q"),
                 [{}],
             )
+
+    def test_registered_task(self):
+        row = (
+            ["LH_DT_M", "D", "S"] + [None] * 9 + ["id1", '{"N":["D.S.T.*","D.S.T.K"]}']
+        )
+        cols = ["D.S.T.K", "D.S.T.V"]
+        nodes = dynamic_nodes([row], {"D.S.M": ("id1", "q")}, cols)
+        self.assertEqual(nodes[0]["inputs"], cols)
+        for rows in [[], [row, row], [row]]:
+            with self.assertRaises(ValueError):
+                dynamic_nodes(rows, {"D.S.M": ("id2", "q")}, cols)
 
     def test_sample(self):
         with duckdb.connect() as db:

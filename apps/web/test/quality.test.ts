@@ -45,3 +45,15 @@ it("distinguishes key-only changes, sibling outputs and malformed graphs", () =>
   bad({ ...d, nodes: [{ ...d.nodes[0], inputs: ["D.S.V.B"] }, d.nodes[1]] });
   expect(historySql(true, "QUERY_HISTORY", "ME", false, "abc")).not.toContain("QUERY_ID =>");
 });
+it("walks both Dynamic Table parents and highlights dependent checks", () => {
+  const nodes = report.nodes.map((n) => ({ ...n, kind: "DYNAMIC" }));
+  const d = parseReport(
+    JSON.stringify({
+      ...report,
+      nodes: [...nodes, { kind: "DYNAMIC", queryId: "child", column: "D.S.M.C", inputs: ["D.S.V.A", "D.S.V.B"] }],
+      rules: [{ target: "D.S.M.C", key: "D.S.M.C", kind: "required", queryId: "check", count: 0 }],
+    }),
+  );
+  expect(impact(d, "D.S.M.C").upstream.size).toBe(5);
+  expect(impact(d, "D.S.T.A").rules).toHaveLength(1);
+});
