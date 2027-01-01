@@ -58,7 +58,9 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   db.exec("CREATE TABLE IF NOT EXISTS integer_profiles(id TEXT PRIMARY KEY, touched INTEGER)");
   if (!db.prepare("PRAGMA table_info(integer_profiles)").all().some(col=>col.name==="touched"))
     db.exec("ALTER TABLE integer_profiles ADD COLUMN touched INTEGER");
-  db.prepare("UPDATE integer_profiles SET touched=? WHERE touched IS NULL").run(clock());
+  if (!db.prepare("PRAGMA table_info(integer_profiles)").all().some(col=>col.name==="epoch"))
+    db.exec("ALTER TABLE integer_profiles ADD COLUMN epoch TEXT");
+  db.prepare("UPDATE integer_profiles SET touched=coalesce(touched,?),epoch=hex(randomblob(16)) WHERE epoch IS NULL").run(clock());
   const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS,clock,busy) : undefined;
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
@@ -75,16 +77,17 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       if (reset) resolve?.(key,"UNSET GENERATION",true);
       const value = mode?.[1] ?? "LONG";
       if (value==="NUMBER38")
-        db.prepare("INSERT OR REPLACE INTO integer_profiles(id,touched) VALUES(?,?)").run(key,clock());
+        db.prepare("INSERT OR REPLACE INTO integer_profiles(id,touched,epoch) VALUES(?,?,hex(randomblob(16)))").run(key,clock());
       else db.prepare("DELETE FROM integer_profiles WHERE id=?").run(key);
       return Response.json({columns:[{name:"INTEGER_MODE",type:"text"}],rows:[[value]]});
     }
-    const profile = db.prepare("SELECT touched FROM integer_profiles WHERE id=?").get(key);
+    const profile = db.prepare("SELECT touched,epoch FROM integer_profiles WHERE id=?").get(key);
     const unset = /^UNSET\s+GENERATION$/.test(cmd);
-    if (profile && !row && clock()-Number(profile.touched)>=30*60_000 && !unset)
+    const stale = profile && clock()-Number(profile.touched)>=30*60_000;
+    if (stale && !unset && cmd!=="COMMIT" && cmd!=="ROLLBACK")
       throw edgeError("COMMIT_CONFLICT","Integer mode expired. Reapply INTEGER_MODE or RESET PUBLICATION SESSION.");
     try {
-    if (profile) {
+    if (profile && !stale) {
       sql = core.call({op:"wide_integer_casts",sql}).sql;
     }
     if (resolve) {
@@ -126,7 +129,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       }
       if (!(c.simple_update || c.simple_delete || c.merge || c.overwrite || c.insert_select ||
             c.insert_values || c.truncate || c.copy_into || c.maintenance || c.wap_publish))
-        return run(sql, operation);
+        return await run(sql, operation);
       const parts = c.write_table;
       const target = parts?.length ? JSON.stringify([session.database,session.schema].slice(0,3-parts.length).concat(parts)) : "*";
       const id = (operation ?? uuid7()).toLowerCase();
@@ -459,9 +462,9 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       busy.delete(key);
     }
     } finally {
-      if (profile && !unset) {
+      if (profile && !stale && !unset) {
         try {
-          db.prepare("UPDATE integer_profiles SET touched=? WHERE id=? AND touched=?").run(clock(),key,profile.touched!);
+          db.prepare("UPDATE integer_profiles SET touched=max(touched,?) WHERE id=? AND epoch=?").run(clock(),key,profile.epoch!);
         } catch (error) {
           // Never mask an already committed operation with an activity update.
           console.error("Integer profile refresh failed",error);

@@ -327,7 +327,7 @@ it("migrates a wide profile, expires it across restart and resets for pool reuse
     let now = 1;
     let dispatch = transactions(db, () => now);
     const core = {call: ({op,sql}: {op:string,sql:string}) =>
-      op==="wide_integer_casts" ? {sql:"SELECT 38"} : {sql}} as unknown as CoreWasm;
+      op==="wide_integer_casts" && sql==="SELECT 1::INT" ? {sql:"SELECT 38"} : {sql}} as unknown as CoreWasm;
     const send = (key:string,sql="SELECT 1::INT") =>
       dispatch(core,key,sql,{} as SessionInfo,undefined,async text=>new Response(text));
     expect(await (await send("a")).text()).toBe("SELECT 38");
@@ -336,6 +336,24 @@ it("migrates a wide profile, expires it across restart and resets for pool reuse
     dispatch = transactions(db, () => now);
     await expect(send("a")).rejects.toThrow(/expired/);
     await send("a","ALTER SESSION SET INTEGER_MODE='NUMBER38'");
+    expect(await (await send("a")).text()).toBe("SELECT 38");
+    await send("a","BEGIN");
+    now+=1800000;
+    await expect(send("a")).rejects.toThrow(/expired/);
+    await send("a","ROLLBACK");
+    await expect(send("a")).rejects.toThrow(/expired/);
+    await send("a","ALTER SESSION SET INTEGER_MODE='NUMBER38'");
+    let release!: () => void;
+    const pending = dispatch(core,"a","SELECT 1",{} as SessionInfo,undefined,async()=>{
+      await new Promise<void>(done=>{release=done;});
+      return new Response("ok");
+    });
+    now+=1;
+    await send("a");
+    now+=1500000;
+    release();
+    await pending;
+    now+=300000;
     expect(await (await send("a")).text()).toBe("SELECT 38");
     await send("a","RESET PUBLICATION SESSION");
     expect(await (await send("a")).text()).toBe("SELECT 1::INT");
