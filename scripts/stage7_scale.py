@@ -69,8 +69,16 @@ def run(port, pid, size):
             for table, source in zip(names(version), ("sales", "totals"), strict=True):
                 c.execute(f"CREATE TABLE {table} CLONE {source}")
             print("clone", version, time.monotonic() - start, flush=True)
-            check(names(version), version)
             if version:
+                check(names(version), version)
+                if pin(c) != names(0):
+                    raise RuntimeError("premature publication")
+                try:
+                    pin(c, generation=1)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("unpublished generation resolved")
                 start = time.monotonic()
                 conn.begin()
                 conn.execute(f"UPDATE audit SET val={size} WHERE id=1")
