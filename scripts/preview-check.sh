@@ -8,14 +8,22 @@ require_version() {
     exit 1
   fi
 }
-case "$(uname -sm)" in
-  "Darwin arm64"|"Linux aarch64") ;;
-  *) echo "Unsupported preview host" >&2; exit 2 ;;
-esac
-if [[ $# == 0 ]]; then
+host=$(uname -sm)
+if [[ "$host" == "Darwin arm64" && $# == 0 ]]; then
   require_version "$(rustc --version | cut -d' ' -f2)" 1.97.1
-elif [[ $# != 1 || "$1" != --runtime-only ]]; then
-  echo "usage: $0 [--runtime-only]" >&2; exit 2
+elif [[ "$host" == "Linux aarch64" && $# == 1 && "${1:-}" == --runtime-only ]]; then
+  echo "Runtime only. Source build and artifact provenance are unchecked."
+  for file in target/release/shirokuma-server apps/edge/wasm/core.wasm apps/edge/dist/node-server.mjs; do
+    if [[ ! -f "$file" || ! -s "$file" || ! -r "$file" ]]; then
+      echo "Missing or unreadable runtime artifact: $file" >&2; exit 1
+    fi
+  done
+  if [[ ! -x target/release/shirokuma-server ]]; then
+    echo "Not executable: target/release/shirokuma-server" >&2; exit 1
+  fi
+else
+  echo "Expected Darwin arm64 without arguments or Linux aarch64 with --runtime-only (found $host)" >&2
+  exit 2
 fi
 require_version "$(node -v)" v26.13.0
 require_version "$(pnpm -v)" 12.23.0
@@ -25,9 +33,6 @@ export PYTHONNOUSERSITE=1
 export QUICKSTART_LOCKED=1
 if [[ $# == 0 ]]; then
   bash scripts/quickstart.sh build
-else
-  echo "Runtime only. Source build and artifact provenance are unchecked."
-  [[ -x target/release/shirokuma-server && -s apps/edge/wasm/core.wasm && -s apps/edge/dist/node-server.mjs ]]
 fi
 venv=$(mktemp -d "$PWD/target/preview-bi.XXXXXXXX")
 cleanup() {
