@@ -496,6 +496,11 @@ if [[ "${1:-}" == --6-mixed ]]; then
   PYTHONPATH=clients/python python3 -B scripts/stage6_mixed.py "$edge" "$engine_pid" "$work" "$engine"
   exit 0
 fi
+if [[ "${1:-}" == --7-live ]]; then
+  [[ -n "$project" && $# == 2 ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage7_live.py "$edge" "$work" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --7-scale ]]; then
   [[ -n "$project" && $# == 2 ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage7_scale.py "$edge" "$engine_pid" "$2"
