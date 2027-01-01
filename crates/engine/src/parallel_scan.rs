@@ -83,7 +83,25 @@ pub(crate) async fn split(
         })
     });
     // Retain scan accounting even if all files were pruned.
-    let n = partitions.min(8).min(tasks.len()).max(1);
+    // Keep the existing per-batch budget, but feed large narrow integer
+    // reductions from more independent files when the executor has headroom.
+    let cap = if tasks.len() >= 64
+        && (1..=3).contains(&plan.schema().fields().len())
+        && plan
+            .schema()
+            .fields()
+            .iter()
+            .all(|f| f.data_type().is_integer())
+        && tasks
+            .iter()
+            .try_fold(0_u64, |n, f| n.checked_add(f.record_count()?))
+            .is_some_and(|n| n >= 32_000_000)
+    {
+        16
+    } else {
+        8
+    };
+    let n = partitions.min(cap).min(tasks.len()).max(1);
     let mut groups = vec![Vec::new(); n];
     for (i, task) in tasks.into_iter().enumerate() {
         groups[i % n].push(task);
