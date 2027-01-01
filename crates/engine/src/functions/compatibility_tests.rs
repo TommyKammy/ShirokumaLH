@@ -1009,3 +1009,20 @@ async fn fixed_round_modes_and_null_conversions() {
         );
     }
 }
+
+#[tokio::test]
+async fn haversine_in_kilometres_and_invalid_signatures() {
+    check(
+        "SELECT ROUND(HAVERSINE(40.7127,-74.0059,34.05,-118.25),3),
+                HAVERSINE(0,NULL,1,2), ROUND(HAVERSINE(0,179,0,-179),3)",
+        &[Some("3936.385"), None, Some("222.39")],
+    )
+    .await;
+    for sql in [
+        "SELECT HAVERSINE(1,2,3)",
+        "SELECT HAVERSINE(1,2,3,4,5)",
+        "SELECT HAVERSINE(1,2,true,4)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
