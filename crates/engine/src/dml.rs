@@ -13,7 +13,7 @@
 //!    移せない）。満たさない行があれば、文全体を `POLICY_VIOLATION` にし、何もコミットしない。
 
 mod merge_keys;
-pub use merge_keys::collect_merge;
+pub use merge_keys::{collect_merge, collect_stream_merge};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
