@@ -101,8 +101,10 @@ def build(port, work):
     )
 
 
-def charts(port):
+def charts(port, *, trace_ids=False):
     import bi_e2e as bi
+
+    chart_ids = []
     from stage3f_mart import read_token, saved_chart
     from stage3i_publication import local_api
 
@@ -127,6 +129,9 @@ def charts(port):
                 q = ctx["queries"][0]
                 q.update(granularity="EVENT_AT", time_range="2024-02-29 : 2024-03-01")
                 result = api.post_chart_data(json.dumps(ctx), force=True)
+                if trace_ids:
+                    (qid,) = api.chart_ids
+                    chart_ids.append(qid)
                 print(name, result["query"], flush=True)
                 assert bi.chart_aggregate(result, profile) == {"雪": (2, total)}, (
                     result["data"]
@@ -140,6 +145,9 @@ def charts(port):
                 ]:
                     q["extras"]["time_grain_sqla"] = grain
                     result = api.post_chart_data(json.dumps(ctx), force=True)
+                    if trace_ids:
+                        (qid,) = api.chart_ids
+                        chart_ids.append(qid)
                     assert "DATE_TRUNC" in result["query"].upper()
                     values = sorted(
                         (r["__timestamp"], r["CATEGORY"], r["count"], r["SUM(NET)"])
@@ -158,6 +166,11 @@ def charts(port):
                             (1709164800000, "雪", 1, a),
                             (1709247600000, "雪", 1, b),
                         ]
+        if trace_ids:
+            from stage6_ids import verify_ids
+
+            assert len(chart_ids) == 5 * len(MARTS)
+            verify_ids(admin.cursor(), "Superset", chart_ids)
 
 
 if __name__ == "__main__":

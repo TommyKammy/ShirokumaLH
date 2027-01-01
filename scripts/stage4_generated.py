@@ -10,6 +10,7 @@ from pathlib import Path
 import shirokumalh as lh
 from stage3f_restart import admin_token
 from stage3m_marts import MARTS, charts
+from stage6_ids import verify_ids
 
 
 def build(port, work):
@@ -75,6 +76,7 @@ from {{ ref('stage_facts') }} where "Order Key"="Dim Key" """
             for r in results
         ):
             raise RuntimeError("Missing native dbt execution")
+        verify_ids(c, "dbt", [r["adapter_response"]["query_id"] for r in results])
         print("PASS dbt 4", flush=True)
     subprocess.run(
         [os.environ["LH_BI_PYTHON"], "-B", __file__, str(port), "bi"],
@@ -96,6 +98,7 @@ def analytics(port):
         with engine.connect() as conn:
             conn.exec_driver_sql("USE WAREHOUSE WH")
             conn.exec_driver_sql("USE SCHEMA GD.S")
+            ids = []
             for name, (_, total) in MARTS.items():
                 t = table(
                     "MART_" + name,
@@ -111,13 +114,20 @@ def analytics(port):
                     )
                     .group_by(t.c.CATEGORY)
                 )
-                rows = conn.execute(q).fetchall()
+                result = conn.execute(q)
+                ids.append(result.cursor.query_id)
+                rows = result.fetchall()
                 if rows != [("雪", 2, total)]:
                     raise ValueError(rows)
                 print("PASS SQLAlchemy", name, str(q.compile(engine)), flush=True)
+            assert len(ids) == len(MARTS)
+            with lh.connect(
+                f"http://localhost:{port}", token=admin_token(port)
+            ) as inspector:
+                verify_ids(inspector.cursor(), "SQLAlchemy", ids)
     finally:
         engine.dispose()
-    charts(port)
+    charts(port, trace_ids=True)
     print("PASS Superset 15", flush=True)
 
 

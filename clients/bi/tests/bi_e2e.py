@@ -256,6 +256,9 @@ class SupersetApi:
             timeout=120,
             **kwargs,
         )
+        if method == "POST" and path == "/api/v1/chart/data":
+            ids = response.headers.get("X-Fixture-Query-Ids", "")
+            self.chart_ids = [qid for qid in ids.split(",") if qid]
         return self._check(response, expected, f"{method} {path}")
 
     def create_database(self, database_name: str, sqlalchemy_uri: str) -> dict[str, Any]:
