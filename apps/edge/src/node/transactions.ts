@@ -55,7 +55,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
-  const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS) : undefined;
+  const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS,clock,busy) : undefined;
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
     operation = operation?.toLowerCase();

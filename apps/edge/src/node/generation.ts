@@ -4,16 +4,40 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { edgeError } from "../core/wasm";
 
-export function generations(root: string) {
+export function generations(root: string, clock = Date.now, busy = new Set<string>(), idleMs = 30 * 60_000) {
   const db = new DatabaseSync(join(root, "history.sqlite"));
   db.exec(`PRAGMA busy_timeout=250;
     CREATE TABLE IF NOT EXISTS history(g INTEGER PRIMARY KEY,op TEXT UNIQUE NOT NULL,
       payload TEXT NOT NULL,retired INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS live ON history(retired,g);
+    CREATE TABLE IF NOT EXISTS model_set(id INTEGER PRIMARY KEY CHECK(id=1), names TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS last_pin(session TEXT PRIMARY KEY, touched INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS native_pins(session TEXT PRIMARY KEY,g INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS pins_g ON native_pins(g);`);
-  return function resolve(key: string, sql: string, regular: boolean): Response | string | undefined {
-    const id = createHash("sha256").update(key).digest("hex");
+  const digest = (key:string) => createHash("sha256").update(key).digest("hex");
+  const touch = db.prepare("INSERT OR REPLACE INTO last_pin VALUES(?,?)");
+  db.prepare("INSERT OR IGNORE INTO last_pin SELECT session,? FROM native_pins WHERE g>=0").run(clock());
+  function sweep() {
+    const cutoff = clock() - idleMs;
+    const active = new Set(Array.from(busy, digest));
+    for (const {session} of db.prepare("SELECT session FROM last_pin WHERE touched<=?").all(cutoff)) {
+      const key = String(session);
+      if (active.has(key)) {
+        touch.run(key,clock());
+        continue;
+      }
+      // Negative pins fail closed until an explicit rebind or UNSET.
+      db.prepare("UPDATE native_pins SET g=-1 WHERE session=? AND EXISTS(SELECT 1 FROM last_pin WHERE session=? AND touched<=?)").run(key,key,cutoff);
+      db.prepare("DELETE FROM last_pin WHERE session=? AND touched<=?").run(key,cutoff);
+    }
+  }
+  const timer = setInterval(() => {
+    try { sweep(); } catch (error) {
+      if ((error as {errcode?:number}).errcode !== 5) console.error("Generation expiry failed",error);
+    }
+  }, Math.min(60000,idleMs)).unref();
+  function resolve(key: string, sql: string, regular: boolean): Response | string | undefined {
+    const id = digest(key);
     const cmd = sql.trim().replace(/;$/, "").trim();
     const use = /^USE\s+GENERATION\s+(LATEST|[0-9]{1,18})$/i.exec(cmd);
     const unset = /^UNSET\s+GENERATION$/i.test(cmd);
@@ -29,7 +53,11 @@ export function generations(root: string) {
           if (!row) throw edgeError("COMMIT_CONFLICT", "Generation unavailable.");
           value = String(row.g);
           db.prepare("INSERT OR REPLACE INTO native_pins VALUES(?,?)").run(id, value);
-        } else db.prepare("DELETE FROM native_pins WHERE session=?").run(id);
+          touch.run(id,clock());
+        } else {
+          db.prepare("DELETE FROM native_pins WHERE session=?").run(id);
+          db.prepare("DELETE FROM last_pin WHERE session=?").run(id);
+        }
         db.exec("COMMIT");
         return Response.json({columns:[{name:"GENERATION", type:"text"}], rows:[[value]]});
       } catch (error) {
@@ -48,6 +76,14 @@ export function generations(root: string) {
     const row = db.prepare("SELECT op FROM history WHERE retired=0 AND g=?").get(pin.g!);
     const suffix = String(row?.op).replaceAll("-", "").toUpperCase();
     if (!/^[0-9A-F]{32}$/.test(suffix)) throw edgeError("COMMIT_CONFLICT", "Pinned generation unavailable.");
-    return `WITH FACT AS (SELECT * FROM GD.S.PUB_FACT_${suffix}), SUMMARY AS (SELECT * FROM GD.S.PUB_SUMMARY_${suffix}) ${cmd}`;
+    const config = db.prepare("SELECT names FROM model_set WHERE id=1").get();
+    const models:unknown = config ? JSON.parse(String(config.names)) : ["FACT","SUMMARY"];
+    if (!Array.isArray(models) || !models.length || models.length>64 ||
+        !models.every(x=>typeof x==="string" && /^[A-Z_][A-Z0-9_]{0,62}$/.test(x)) || new Set(models).size!==models.length)
+      throw edgeError("COMMIT_CONFLICT","Invalid publication models.");
+    touch.run(id,clock());
+    const bindings = models.map(name => `${name} AS (SELECT * FROM GD.S.PUB_${name}_${suffix})`);
+    return `WITH ${bindings.join(", ")} ${cmd}`;
   };
+  return Object.assign(resolve,{sweep,close(){clearInterval(timer);db.close();}});
 }

@@ -18,6 +18,7 @@ it("keeps a Native publication across reopen and rejects an unavailable switch",
       INSERT INTO history VALUES(0,'11111111-1111-1111-1111-111111111111','first',0)`);
     initial("a", "USE GENERATION latest;", true);
     db.exec("INSERT INTO history VALUES(1,'22222222-2222-2222-2222-222222222222','second',0)");
+    initial.close();
     const restarted = generations(root);
     expect(() => restarted("a", "USE GENERATION 2", true)).toThrow();
     expect(restarted("a", "SELECT * FROM FACT", true)).toContain("PUB_FACT_1111");
@@ -30,8 +31,38 @@ it("keeps a Native publication across reopen and rejects an unavailable switch",
     restarted("b", "UNSET GENERATION", true);
     expect(restarted("b", "SELECT 1", true)).toBeUndefined();
     expect(db.prepare("SELECT g FROM native_pins").all()).toEqual([{g:0}]);
+    restarted.close();
   } finally {
     db.close();
     rmSync(root, { recursive:true });
+  }
+});
+
+it("expires abandoned pins without releasing active readers or falling through", () => {
+  const root = mkdtempSync(join(tmpdir(), "lh-lease-"));
+  const db = new DatabaseSync(join(root, "history.sqlite"));
+  const busy = new Set<string>();
+  let now = 0;
+  const resolve = generations(root, () => now, busy, 1000);
+  try {
+    db.exec(`INSERT INTO model_set VALUES(1,'["ORDERS","BY_REGION","STOCK"]');
+      INSERT INTO history VALUES(0,'11111111-1111-1111-1111-111111111111','first',0)`);
+    resolve("a","USE GENERATION 0",true);
+    resolve("b","USE GENERATION LATEST",true);
+    busy.add("b");
+    now=1001;
+    resolve.sweep();
+    expect(() => resolve("a","SELECT * FROM STOCK",true)).toThrow(/unavailable/);
+    expect(resolve("b","SELECT * FROM STOCK",true)).toContain("PUB_STOCK_1111");
+    busy.clear();
+    now=2002;
+    resolve.sweep();
+    expect(db.prepare("SELECT count(*) AS n FROM native_pins WHERE g=0").get()?.n).toBe(0);
+    resolve("a","USE GENERATION 0",true);
+    expect(resolve("a","SELECT * FROM ORDERS",true)).toContain("PUB_ORDERS_1111");
+  } finally {
+    resolve.close();
+    db.close();
+    rmSync(root,{recursive:true});
   }
 });
