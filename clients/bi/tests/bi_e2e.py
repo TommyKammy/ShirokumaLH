@@ -627,6 +627,7 @@ def run_browser_evidence(
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "HOME": str(evidence_dir / "chrome-home"),
         "LH_BI_BASE_URL": base_url,
+        "LH_BI_CHROME": os.environ.get("LH_BI_CHROME", ""),
         "LH_BI_USER": user,
         "LH_BI_PASSWORD": password,
         "LH_BI_CHART_ID": str(chart_id),
