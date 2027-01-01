@@ -308,14 +308,24 @@ def integer_profile(c):
     query = "SELECT " + ",".join(f"{expr} AS n{i}" for i, (expr, _) in enumerate(cases))
     c.execute("ALTER SESSION SET INTEGER_MODE = 'NUMBER38'")
     try:
+        if c.execute(
+            "/* dbt */ SELECT TRY_CAST('9223372036854775808' AS INT)"
+        ).fetchone() != (Decimal(2**63),):
+            raise AssertionError("tagged SELECT")
+        c.execute("CREATE TABLE integer_direct AS " + query)
         c.execute("CREATE VIEW integer_v AS " + query)
         c.execute("CREATE TABLE integer_t AS SELECT * FROM integer_v")
-        for sql in (query, "SELECT * FROM integer_v", "SELECT * FROM integer_t"):
+        for sql in (
+            query,
+            "SELECT * FROM integer_v",
+            "SELECT * FROM integer_t",
+            "SELECT * FROM integer_direct",
+        ):
             if c.execute(sql).fetchall() != [
                 tuple(v for _, v in cases)
             ] or c.arrow_table.schema.types != [pa.decimal128(38, 0)] * len(cases):
                 raise AssertionError((sql, c.arrow_table.schema))
-        for obj in ("VIEW integer_v", "TABLE integer_t"):
+        for obj in ("VIEW integer_v", "TABLE integer_t", "TABLE integer_direct"):
             actual = [
                 r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()
             ]

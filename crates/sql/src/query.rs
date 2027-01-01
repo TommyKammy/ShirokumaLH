@@ -216,8 +216,24 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
     use sqlparser::ast::{DataType, ObjectNamePart, visit_expressions_mut};
     use std::ops::ControlFlow;
     let mut statement = parse_statement(sql)?;
+    use sqlparser::ast::SetExpr;
+    let query = match &mut statement {
+        Statement::Query(q) => Some(q.as_mut()),
+        Statement::CreateView(v) => Some(v.query.as_mut()),
+        Statement::CreateTable(t) => t.query.as_deref_mut(),
+        _ => None,
+    };
+    let Some(query) = query else {
+        return Ok(sql.to_owned());
+    };
+    if !matches!(
+        query.body.as_ref(),
+        SetExpr::Select(_) | SetExpr::Query(_) | SetExpr::SetOperation { .. }
+    ) {
+        return Ok(sql.to_owned());
+    }
     let mut changed = false;
-    let _: ControlFlow<()> = visit_expressions_mut(&mut statement, |e| {
+    let _: ControlFlow<()> = visit_expressions_mut(query, |e| {
         if let Expr::Cast { data_type, .. } = e {
             let integer = match data_type {
                 DataType::TinyInt(None)
@@ -249,6 +265,20 @@ pub fn wide_integer_casts(sql: &str) -> Result<String> {
 
 #[test]
 fn wide_integer_cast_scope() {
+    for sql in [
+        "/* tag */ SELECT 1::INT",
+        "(SELECT 1::INT)",
+        "CREATE TEMPORARY TABLE t AS SELECT 1::INT AS a",
+    ] {
+        assert!(wide_integer_casts(sql).unwrap().contains("NUMBER("));
+    }
+    for sql in [
+        "CREATE TABLE t (a INT DEFAULT CAST('1' AS INT))",
+        "INSERT INTO t SELECT 1::INT",
+        "WITH t AS (SELECT 1::INT) INSERT INTO x SELECT * FROM t",
+    ] {
+        assert_eq!(wide_integer_casts(sql).unwrap(), sql);
+    }
     let sql = "SELECT 'AS INT', CAST(a AS VARCHAR) AS bigint_col";
     assert_eq!(wide_integer_casts(sql).unwrap(), sql);
     let out =
