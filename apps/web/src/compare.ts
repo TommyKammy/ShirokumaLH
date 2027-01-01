@@ -52,13 +52,15 @@ export function compare(a: Result, b: Result) {
 
 export function compareButton(v: View, id: string, latest: Result, current: () => boolean) {
   const open = button("元の結果と比較", async () => {
-    const output = el("div", "stack", "保存結果を照会中…");
-    output.setAttribute("role", "status");
+    const status = el("strong", "", "保存結果を照会中…");
+    status.setAttribute("role", "status");
+    const output = el("div", "stack");
     const dialog = modal(
       v,
       "結果の比較",
       el("p", "mono", "元の ID　" + id),
       el("p", "mono", "再実行 ID　" + latest.queryId),
+      status,
       output,
     );
     const closed = new AbortController();
@@ -71,11 +73,11 @@ export function compareButton(v: View, id: string, latest: Result, current: () =
       });
       if (!dialog.open || !current()) return;
       const { changes, count, end, partial } = compare(saved, latest);
+      status.textContent = (partial ? "部分比較" : "比較") + " · " + end + " 行 · 差分 " + count + " 件";
       output.replaceChildren(
         el(
           "div",
           "stack",
-          el("strong", "", (partial ? "部分比較" : "比較") + " · " + end + " 行 · 差分 " + count + " 件"),
           el(
             "p",
             "muted",
@@ -94,8 +96,10 @@ export function compareButton(v: View, id: string, latest: Result, current: () =
           : e instanceof Error
             ? e.message
             : "保存結果の照会に失敗しました。";
-      output.setAttribute("role", "alert");
-      output.replaceChildren(el("p", "note danger", message));
+      status.textContent = "保存結果を照会できませんでした。";
+      const alert = el("p", "note danger", message);
+      alert.setAttribute("role", "alert");
+      output.replaceChildren(alert);
     }
   });
   open.title = "比較元のクエリ ID　" + id;

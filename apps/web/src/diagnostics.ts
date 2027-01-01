@@ -96,5 +96,5 @@ export function diagnostic(row: Row, includeProfile = true) {
         t?.cached ? "保存結果を再利用したため、新しい実行計画はありません。" : "表示できる保存プランはありません。",
       ),
     );
-  return box;
+  return box.childElementCount ? box : false;
 }

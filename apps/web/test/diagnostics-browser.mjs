@@ -127,6 +127,8 @@ try {
     cells.slice(-2).map((x) => JSON.parse(x).toString()),
     ["42", "43"],
   );
+  assert.equal(await dialog.getByRole("status").innerText(), "比較 · 1 行 · 差分 1 件");
+  assert.equal(await dialog.getByRole("status").getByRole("table").count(), 0);
   await inspect("diff");
   await page.keyboard.press("Escape");
   await execute(42);
@@ -151,6 +153,23 @@ try {
   await btn("元の結果と比較").click();
   await dialog.getByText(/部分比較 · 200 行 · 差分 0 件/).waitFor();
   await page.keyboard.press("Escape");
+  // Simulate only the expired saved result. All successful comparisons use Native.
+  await page.route(url + "/v1/sql", async (route) => {
+    if (route.request().postDataJSON()?.sql?.includes("RESULT_SCAN(")) {
+      await route.fulfill({ status: 404, json: { code: "OBJECT_NOT_FOUND", message: "Expired result" } });
+    } else await route.continue();
+  });
+  await btn("元の結果と比較").click();
+  await dialog.getByRole("alert").filter({ hasText: "保存期限" }).waitFor();
+  assert.equal(await dialog.getByRole("status").innerText(), "保存結果を照会できませんでした。");
+  await page.keyboard.press("Escape");
+  await page.unroute(url + "/v1/sql");
+  await sql("USE WAREHOUSE " + wh);
+  await btn("監査ログ").click();
+  await btn("照会する").click();
+  await page.getByRole("table", { name: "監査イベント" }).waitFor();
+  await page.locator(".inspector pre").waitFor();
+  assert.equal(await page.locator(".diagnostics:empty").count(), 0);
   assert.deepEqual(errors, []);
   console.log("PASS", browser.version());
 } catch (e) {
