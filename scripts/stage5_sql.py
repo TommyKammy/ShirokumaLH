@@ -15,6 +15,7 @@ import pyarrow as pa
 import shirokumalh as lh
 from sqlalchemy import create_engine
 from stage3f_restart import admin_token
+from stage7_types import nullability
 
 DEC = pa.decimal128
 TS = pa.timestamp("us")
@@ -388,6 +389,7 @@ def run(port):
             c.execute(sql)
         misses = gap(c)
         boundaries(c)
+        nullability(c)
         dbt(port)
         for kind in ("table", "view"):
             c.execute(f"DESC {kind} typed_{kind}")

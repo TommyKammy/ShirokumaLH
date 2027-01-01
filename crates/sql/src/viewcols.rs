@@ -343,12 +343,13 @@ impl Deriver<'_> {
         // `JOIN ... USING`・`NATURAL JOIN` の共通の列は1回だけ数え、半結合・反結合は片側だけを出力する。
         let mut star: Vec<OutCol> = Vec::new();
         for t in &s.from {
+            let start = from.len();
             let first = self.relation_columns(&t.relation, ctes)?;
             self.charge(first.1.len())?;
             let mut item: Vec<OutCol> = first.1.clone();
             from.push(first);
             for j in &t.joins {
-                let right = self.relation_columns(&j.relation, ctes)?;
+                let mut right = self.relation_columns(&j.relation, ctes)?;
                 let shared: Vec<String> = match crate::bind::join_constraint(&j.join_operator) {
                     Some(sqlparser::ast::JoinConstraint::Using(cols)) => cols
                         .iter()
@@ -364,6 +365,36 @@ impl Deriver<'_> {
                 };
                 self.charge(right.1.len())?;
                 use sqlparser::ast::JoinOperator as J;
+                // Null extension applies only within this FROM item. USING keys
+                // in the unqualified star come from the preserved side.
+                if matches!(
+                    j.join_operator,
+                    J::Right(_) | J::RightOuter(_) | J::FullOuter(_)
+                ) {
+                    for (_, cols) in &mut from[start..] {
+                        for col in cols {
+                            col.nullable = true;
+                        }
+                    }
+                    for col in &mut item {
+                        if !matches!(j.join_operator, J::FullOuter(_))
+                            && shared.contains(&col.name)
+                            && let Some(key) = right.1.iter().find(|c| c.name == col.name)
+                        {
+                            col.nullable = key.nullable;
+                        } else {
+                            col.nullable = true;
+                        }
+                    }
+                }
+                if matches!(
+                    j.join_operator,
+                    J::Left(_) | J::LeftOuter(_) | J::FullOuter(_) | J::OuterApply
+                ) {
+                    for col in &mut right.1 {
+                        col.nullable = true;
+                    }
+                }
                 match &j.join_operator {
                     J::Semi(_) | J::LeftSemi(_) | J::Anti(_) | J::LeftAnti(_) => {}
                     J::RightSemi(_) | J::RightAnti(_) => item = right.1.clone(),
