@@ -1,6 +1,8 @@
 """Single-host GD.S publications. One private directory per Native catalog."""
 
 import fcntl
+import json
+import logging
 import re
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager
@@ -18,12 +20,13 @@ def pair(op):
 
 
 class History:
-    def __init__(self, root):
+    def __init__(self, root, models=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "history.sqlite"
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS model_set(id INTEGER PRIMARY KEY CHECK(id=1),names TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS requests(request TEXT PRIMARY KEY,g INTEGER NOT NULL,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS candidates(op TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS abandoned(op TEXT PRIMARY KEY);
@@ -34,6 +37,43 @@ class History:
               payload TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS live ON history(retired,g);
             """)
+
+        with self.write() as db:
+            row = db.execute("SELECT names FROM model_set WHERE id=1").fetchone()
+            legacy = ("FACT", "SUMMARY")
+            if isinstance(models, str):
+                raise TypeError("expected model names")
+            if row:
+                existing = tuple(json.loads(row[0]))
+            elif db.execute(
+                "SELECT 1 FROM history UNION ALL SELECT 1 FROM candidates LIMIT 1"
+            ).fetchone():
+                existing = legacy
+            else:
+                existing = None
+            names = (
+                tuple(models)
+                if models is not None
+                else (existing if existing is not None else legacy)
+            )
+            if not 1 <= len(names) <= 64 or not all(
+                isinstance(n, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", n)
+                for n in names
+            ):
+                raise ValueError("invalid model names")
+            self.models = tuple(n.upper() for n in names)
+            if len(set(self.models)) != len(names) or (
+                existing is not None and existing != self.models
+            ):
+                raise ValueError("duplicate or incompatible model set")
+            db.execute(
+                "INSERT OR IGNORE INTO model_set VALUES(1,?)",
+                (json.dumps(self.models),),
+            )
+
+    def targets(self, op):
+        suffix = UUID(op).hex.upper()
+        return tuple(f"PUB_{name}_{suffix}" for name in self.models)
 
     @contextmanager
     def write(self):
@@ -77,7 +117,7 @@ class History:
             prior = check(db)
             if prior is not None:
                 return prior
-        verify(pair(op))
+        verify(self.targets(op))
         with self.write() as db:
             prior = check(db)
             if prior is not None:
@@ -88,7 +128,23 @@ class History:
             )
             return base + 1
 
-    def publish_retry(self, request, payload, prepare, attempts=8):
+    def publish_retry(self, request, payload, prepare, attempts=8, *, drop=None):
+        """With a collector, sweep stale candidates on entry and after completion."""
+        def sweep():
+            if drop is not None:
+                try:
+                    self.reap(drop)
+                except Exception:
+                    # Cleanup must not change the outcome of a durable publication.
+                    logging.getLogger(__name__).exception("Candidate cleanup deferred")
+
+        sweep()
+        try:
+            return self._retry(request, payload, prepare, attempts)
+        finally:
+            sweep()
+
+    def _retry(self, request, payload, prepare, attempts):
         """Rebuild immutable candidates against the winning publication on conflict.
 
         prepare(base, sources, targets) must finish and validate all writes before
@@ -121,14 +177,16 @@ class History:
                     row = db.execute(
                         "SELECT g,op FROM history ORDER BY g DESC LIMIT 1"
                     ).fetchone()
-                    base, sources = (row[0], pair(row[1])) if row else (-1, None)
+                    base, sources = (
+                        (row[0], self.targets(row[1])) if row else (-1, None)
+                    )
                     if row:
                         lease = pending.enter_context(self.lease(base))
                         fcntl.flock(lease, fcntl.LOCK_SH)
                     lock = pending.enter_context((self.root / op).open("x"))
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     db.execute("INSERT INTO candidates VALUES(?)", (op,))
-                prepare(base, sources, pair(op))
+                prepare(base, sources, self.targets(op))
                 with self.write() as db:
                     done = receipt(db)
                     if done is not None:
@@ -175,7 +233,7 @@ class History:
                             "SELECT 1 FROM candidates WHERE op=?", (op,)
                         ).fetchone():
                             continue
-                    for table in pair(op):
+                    for table in self.targets(op):
                         drop(table)
                     with self.write() as db:
                         db.execute("DELETE FROM candidates WHERE op=?", (op,))
@@ -221,7 +279,7 @@ class History:
                 if not item:
                     break
                 g, op = item
-                for table in pair(op):
+                for table in self.targets(op):
                     drop(table)  # Must be idempotent (DROP TABLE IF EXISTS).
                 with self.write() as db:
                     db.execute(
@@ -275,7 +333,7 @@ class Session:
                     if not row:
                         raise ValueError("unavailable generation")
                     g, op = row
-                    tables = pair(op)
+                    tables = self.history.targets(op)
                     lock = pending.enter_context(self.history.lease(g))
                     fcntl.flock(lock, fcntl.LOCK_SH)
                 self.release()
@@ -288,10 +346,11 @@ class Session:
             or ";" in sql
         ):
             raise ValueError("expected USE GENERATION or one pinned SELECT")
-        fact, summary = self.tables
-        return self.cursor.execute(
-            f"WITH FACT AS (SELECT * FROM GD.S.{fact}), SUMMARY AS (SELECT * FROM GD.S.{summary}) {sql}"
-        ).fetchall()
+        aliases = ", ".join(
+            f"{name} AS (SELECT * FROM GD.S.{table})"
+            for name, table in zip(self.history.models, self.tables, strict=True)
+        )
+        return self.cursor.execute(f"WITH {aliases} {sql}").fetchall()
 
 
 @contextmanager

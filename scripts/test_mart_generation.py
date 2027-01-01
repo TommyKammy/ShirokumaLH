@@ -122,3 +122,43 @@ class Tests(unittest.TestCase):
 
         with self.assertRaises(Conflict):
             self.h.publish(0, str(uuid4()), "loser", verify)
+
+    def test_cleanup_failure_preserves_receipt(self):
+        from unittest.mock import patch
+
+        key = str(uuid4())
+        with patch.object(self.h, "reap", side_effect=OSError("offline")), self.assertLogs(
+            "mart_generation", level="ERROR"
+        ):
+            g = self.h.publish_retry(key, "input", lambda *_: None, drop=lambda _: None)
+        self.assertEqual(g, 1)
+        self.assertEqual(self.h.publish_retry(key, "input", self.fail), g)
+
+    def test_custom_models_and_automatic_sweep(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = History(root, ("orders", "daily", "stock"))
+            seen = []
+
+            def failed(_, __, tables):
+                seen.extend(tables)
+                raise OSError("stopped")
+
+            with self.assertRaises(OSError):
+                h.publish_retry(str(uuid4()), "input", failed)
+            removed = []
+            h = History(root)
+            h.publish_retry(str(uuid4()), "next", lambda *_: None, drop=removed.append)
+            self.assertEqual(removed, seen)
+            with Session(h, None) as s:
+                self.assertEqual(s.execute("USE GENERATION 0"), 0)
+                self.assertEqual(
+                    [name.split("_")[1] for name in s.tables],
+                    ["ORDERS", "DAILY", "STOCK"],
+                )
+            with self.assertRaises(ValueError):
+                History(root, ("other",))
+
+    def test_model_validation(self):
+        for models in ((), ("a", "A"), ("a.b",), ("a);",), ("1foo",)):
+            with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
+                History(root, models)
