@@ -14,16 +14,21 @@ from mart_generation import History, Session, pair, protected_charts
 
 def interrupt(root, op, when):
     class Interrupted(History):
+        armed = False
+
         @contextmanager
         def write(self):
             with super().write() as db:
                 yield db
-                if when == "before":
+                if self.armed and when == "before":
                     os._exit(71)
-            os._exit(72)
+            if self.armed:
+                os._exit(72)
 
     # Candidate was validated by parent before arming this fault.
-    Interrupted(root).publish(0, op, "increment", lambda _: None)
+    history = Interrupted(root)
+    history.armed = True
+    history.publish(0, op, "increment", lambda _: None)
 
 
 def exercise(c, tmp, origin, api, other, save, fetch, size):
