@@ -564,3 +564,38 @@ jobs:
         run: node scripts/ci-stage3-run.mjs go flightsql-go --min 16 --cwd native/flight -- go test -count=1 -v ./...
       - name: Flight SQL Python 試験（実 Go サイドカー・必須全件）
         run: node scripts/ci-stage3-run.mjs pytest flightsql-python --min 9 --cwd native/flight/tests -- "${{ steps.python.outputs.python-path }}" -m pytest -q test_flightsql.py
+
+  preview-linux:
+    name: Quickstart source archive (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.13.0"
+      - name: Prepare pinned tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --target wasm32-unknown-unknown
+          npm install --global pnpm@12.23.0
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --only-binary=:all: uv==0.9.28
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Verify and extract the committed source archive
+        run: |
+          bash scripts/preview-pack.sh
+          cd target/preview
+          sha256sum -c *.sha256
+          cat *.sha256
+          mkdir "$RUNNER_TEMP/source"
+          tar -xzf *.tar.gz -C "$RUNNER_TEMP/source" --strip-components=1
+      - name: Build and run SQL, notebook, dbt and Superset
+        run: |
+          cd "$RUNNER_TEMP/source"
+          test -x "$CHROME_PATH"
+          bash scripts/preview-check.sh

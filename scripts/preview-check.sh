@@ -9,7 +9,7 @@ require_version() {
   fi
 }
 host=$(uname -sm)
-if [[ "$host" == "Darwin arm64" && $# == 0 ]]; then
+if [[ ( "$host" == "Darwin arm64" || "$host" == "Linux x86_64" ) && $# == 0 ]]; then
   require_version "$(rustc --version | cut -d' ' -f2)" 1.97.1
 elif [[ "$host" == "Linux aarch64" && $# == 1 && "${1:-}" == --runtime-only ]]; then
   echo "Runtime only. Source build and artifact provenance are unchecked."
@@ -22,7 +22,7 @@ elif [[ "$host" == "Linux aarch64" && $# == 1 && "${1:-}" == --runtime-only ]]; 
     echo "Not executable: target/release/shirokuma-server" >&2; exit 1
   fi
 else
-  echo "Expected Darwin arm64 without arguments or Linux aarch64 with --runtime-only (found $host)" >&2
+  echo "Expected Darwin arm64 or Linux x86_64 without arguments or Linux aarch64 with --runtime-only (found $host)" >&2
   exit 2
 fi
 require_version "$(node -v)" v26.13.0
