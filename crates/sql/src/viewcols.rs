@@ -787,9 +787,12 @@ impl<'a> ExprTypes<'a> {
                             Some(e) if null_round_scale(e) == Some(true) => Some(0),
                             Some(e) => round_places(e),
                         };
-                        fixed_shape(&self.typed(args[0])?.0)
-                            .zip(places)
-                            .map(|((_, s), n)| format!("NUMBER(38,{})", n.clamp(0, s.into())))
+                        fixed_shape(&self.typed(args[0])?.0).map(|(_, s)| {
+                            format!(
+                                "NUMBER(38,{})",
+                                places.unwrap_or(s.into()).clamp(0, s.into())
+                            )
+                        })
                     }
                     "CONVERT_TIMEZONE" if args.len() == 3 => Some("TIMESTAMP_NTZ".into()),
                     "DATEADD" | "TIMEADD" | "TIMESTAMPADD" if args.len() == 3 => {

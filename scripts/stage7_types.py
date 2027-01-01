@@ -36,3 +36,35 @@ def nullability(c):
     print(
         "PASS nullability on direct columns and four joins across SELECT, VIEW and CTAS"
     )
+
+
+def dynamic_round(c):
+    from decimal import Decimal as D
+
+    import pyarrow as pa
+
+    c.execute("CREATE TABLE nums(id BIGINT, n NUMBER(38,2), k BIGINT)")
+    c.execute("""INSERT INTO nums VALUES (1,2.50,0),(2,-2.50,0),(3,125.00,-1),
+        (4,9007199254740993.15,1),(5,1.23,38),(6,1.00,NULL),(7,NULL,2)""")
+    query = """SELECT id,ROUND(n,k,'HALF_TO_EVEN') AS e,ROUND(n,k) AS a FROM nums"""
+    c.execute("CREATE VIEW nr AS " + query)
+    c.execute("CREATE TABLE nr_copy AS SELECT * FROM nr")
+    want = [
+        (1, D("2"), D("3")),
+        (2, D("-2"), D("-3")),
+        (3, D("120"), D("130")),
+        (4, D("9007199254740993.20"), D("9007199254740993.20")),
+        (5, D("1.23"), D("1.23")),
+        (6, None, None),
+        (7, None, None),
+    ]
+    for obj in ("VIEW nr", "TABLE nr_copy"):
+        if [r[1].replace(" ", "") for r in c.execute("DESC " + obj).fetchall()][1:] != [
+            "NUMBER(38,2)"
+        ] * 2:
+            raise AssertionError(obj)
+    for sql in (query, "SELECT * FROM nr", "SELECT * FROM nr_copy"):
+        rows = c.execute(sql + " ORDER BY id").fetchall()
+        if rows != want or c.arrow_table.schema.types[1:] != [pa.decimal128(38, 2)] * 2:
+            raise AssertionError((sql, rows, c.arrow_table.schema))
+    print("PASS dynamic decimal ROUND values and result scales")

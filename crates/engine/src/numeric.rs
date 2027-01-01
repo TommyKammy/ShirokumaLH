@@ -212,6 +212,7 @@ impl ScalarUDFImpl for CheckedIntegerOp {
 enum FixedOp {
     Binary(Operator, i8, i8, u8),
     Round(i64, bool),
+    DynamicRound(bool),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -245,6 +246,28 @@ fn rounded_ratio(x: i256, y: i256) -> Option<i128> {
         0
     };
     q.to_i128()?.checked_add(correction)
+}
+
+// Dynamic scales share one output schema. Restore trailing zeroes exactly.
+fn round_fixed(x: i128, scale: i8, places: i64, even: bool, output: i8) -> Option<i128> {
+    let digits = i64::from(scale) - places;
+    if digits <= 0 {
+        return Some(x);
+    }
+    if digits > 38 {
+        return Some(0);
+    }
+    let divisor = 10i128.pow(digits as u32);
+    let remainder = (x % divisor).abs();
+    let rounded = x / divisor
+        + if remainder > divisor / 2
+            || (remainder == divisor / 2 && (!even || (x / divisor) % 2 != 0))
+        {
+            x.signum()
+        } else {
+            0
+        };
+    rounded.checked_mul(10i128.pow((i64::from(output) - places) as u32))
 }
 
 impl Fixed {
@@ -285,26 +308,21 @@ impl Fixed {
                     _ => unreachable!(),
                 }
             }
-            FixedOp::Round(places, even) => {
-                let digits = i64::from(self.scale) - places;
-                if digits <= 0 {
-                    return Ok(x);
+            FixedOp::DynamicRound(even) => {
+                if !(-38..=38).contains(&y) {
+                    return Err(DataFusionError::Execution(
+                        "ROUND scale overflow: outside -38..38".into(),
+                    ));
                 }
-                if digits > 38 {
-                    return Ok(0);
-                }
-                let divisor = 10i128.pow(digits as u32);
-                let remainder = (x % divisor).abs();
-                let rounded = x / divisor
-                    + if remainder > divisor / 2
-                        || (remainder == divisor / 2 && (!even || (x / divisor) % 2 != 0))
-                    {
-                        x.signum()
-                    } else {
-                        0
-                    };
-                rounded.checked_mul(10i128.pow((-places).max(0) as u32))
+                round_fixed(x, self.scale, y as i64, even, self.scale)
             }
+            FixedOp::Round(places, even) => round_fixed(
+                x,
+                self.scale,
+                places,
+                even,
+                places.clamp(0, self.scale.into()) as i8,
+            ),
         };
         value
             .filter(|n| n.unsigned_abs() < 10u128.pow(38))
@@ -319,6 +337,8 @@ impl ScalarUDFImpl for Fixed {
             FixedOp::Binary(Operator::Minus, ..) => "lh_number_sub",
             FixedOp::Binary(Operator::Multiply, ..) => "lh_number_mul",
             FixedOp::Binary(..) => "lh_number_div",
+            FixedOp::DynamicRound(true) => "lh_number_dynamic_even",
+            FixedOp::DynamicRound(false) => "lh_number_dynamic_away",
             FixedOp::Round(_, true) => "lh_number_round_even",
             FixedOp::Round(_, false) => "lh_number_round",
         }
@@ -328,6 +348,7 @@ impl ScalarUDFImpl for Fixed {
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(match self.op {
+            FixedOp::DynamicRound(_) => DataType::Decimal128(38, self.scale),
             FixedOp::Round(n, _) => {
                 DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8)
             }
@@ -1395,6 +1416,13 @@ fn rewrite_with_formats(
                     FixedOp::Round(n, even),
                     scale,
                     vec![f.args[0].clone()],
+                )));
+            }
+            let ty = f.args[1].get_type(schema)?;
+            if is_integer(&ty) || matches!(ty, DataType::Decimal128(_, 0)) {
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::DynamicRound(even), scale,
+                    vec![f.args[0].clone(), cast(f.args[1].clone(), DataType::Decimal128(38, 0))],
                 )));
             }
         }
