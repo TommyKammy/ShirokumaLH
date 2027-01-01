@@ -2,6 +2,11 @@
 
 [基準仕様](snowflake-compat.md)に対する追加分。記述が異なる場合は新しい段階を優先する。
 
+## 段階7-03 開発版
+
+- [ローカルの公開セッション](../measurements/stage-7-03.md)は `USE GENERATION LATEST` または番号でGD.SのFACTとSUMMARYを固定し、`UNSET GENERATION` で解除する。Pythonの実験用SQLインターフェースで、NativeサーバーやSnowflakeのSQL構文としては提供しない。7-02のMART_DONEとは別台帳。
+- [Snowflakeの整数別名](https://docs.snowflake.com/en/sql-reference/data-types-numeric)を参考に、幅を省略したBYTEINT、TINYINT、SMALLINT、INT、INTEGERのキャストをBIGINTと同じ符号付き64ビットに統一。7-02でのBYTEINTの8ビット制約を変更した。従来オーバーフローした値が成功し、Arrow返却型も変わる。38桁整数は明示的なNUMBER(38,0)を使う。
+
 ## 段階7-02 開発版
 
 - 単一Nativeで公開済みの複数表を `mart_reader.pin(c, generation=番号, tables=表名タプル)` で一括指定できる。単一公開者、初期化済みの世代0、連続した台帳、公開後に変更しないCLONE群を前提とする。セッション全体の履歴参照には適用しない。
