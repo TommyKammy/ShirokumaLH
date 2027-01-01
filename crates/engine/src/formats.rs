@@ -185,9 +185,9 @@ pub(crate) fn parse_timestamp(text: &str, model: &str, timezone: &str, ntz: bool
         .parse::<Tz>()
         .map_err(|_| invalid("Invalid session TIMEZONE"))?
         .from_local_datetime(&naive)
-        .single()
+        .earliest()
         .map(|d| d.timestamp_micros())
-        .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))
+        .ok_or_else(|| invalid("Nonexistent local timestamp"))
 }
 
 // Arrow timestamps have one zone per field. At the outer result boundary
@@ -552,8 +552,8 @@ impl Conversion {
                         (None, Some(_)) => self
                             .zone()?
                             .from_local_datetime(&utc.naive_utc())
-                            .single()
-                            .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))?
+                            .earliest()
+                            .ok_or_else(|| invalid("Nonexistent local timestamp"))?
                             .timestamp_micros(),
                         _ => utc.timestamp_micros(),
                     }
@@ -593,7 +593,7 @@ impl ScalarUDFImpl for Conversion {
             "__lh_tz_store" | "to_timestamp_tz" | "__lh_tz_result" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
-            "to_timestamp_ltz" => {
+            "to_timestamp_ltz" | "try_to_timestamp_ltz" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(self.zone()?.name().into()))
             }
             _ => DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -835,9 +835,10 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
         "__lh_tz_result",
         "__lh_tz_store",
         "to_timestamp_ltz",
+        "try_to_timestamp_ltz",
     ] {
         ctx.register_udf(ScalarUDF::new_from_impl(Conversion {
-            try_mode: name == "try_to_timestamp_ntz",
+            try_mode: matches!(name, "try_to_timestamp_ntz" | "try_to_timestamp_ltz"),
             name,
             aliases: vec![name.to_uppercase()],
             params: params.clone(),
@@ -846,5 +847,23 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
                 Volatility::Stable,
             ),
         }));
+    }
+}
+
+#[cfg(test)]
+mod local_time_tests {
+    use super::*;
+
+    #[test]
+    fn fold_uses_first_instant_without_overriding_an_explicit_offset() {
+        let parse = |s| parse_timestamp(s, "AUTO", "America/New_York", false);
+        let first = parse("2024-11-03 01:30:00").unwrap();
+        assert_eq!(first, parse("2024-11-03T05:30:00Z").unwrap());
+        assert_eq!(
+            parse("2024-11-03T01:30:00-05:00").unwrap() - first,
+            3_600_000_000
+        );
+        assert!(parse("2024-03-10 02:30:00").is_err());
+        assert!(parse_timestamp("2024-03-10 02:30:00", "AUTO", "America/New_York", true).is_ok());
     }
 }

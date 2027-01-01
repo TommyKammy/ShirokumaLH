@@ -774,6 +774,7 @@ impl<'a> ExprTypes<'a> {
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
                     "TIME_FROM_PARTS" => Some("TIME".to_string()),
+                    "TO_TIMESTAMP_LTZ" | "TRY_TO_TIMESTAMP_LTZ" => Some("TIMESTAMP_LTZ".into()),
                     "TIMESTAMP_FROM_PARTS" | "TRY_TO_TIMESTAMP_NTZ" => {
                         Some("TIMESTAMP_NTZ".to_string())
                     }

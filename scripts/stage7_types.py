@@ -50,9 +50,9 @@ def dynamic_round(c):
     c.execute("CREATE VIEW nr AS " + query)
     c.execute("CREATE TABLE nr_copy AS SELECT * FROM nr")
     want = [
-        (1, D("2"), D("3")),
-        (2, D("-2"), D("-3")),
-        (3, D("120"), D("130")),
+        (1, D(2), D(3)),
+        (2, D(-2), D(-3)),
+        (3, D(120), D(130)),
         (4, D("9007199254740993.20"), D("9007199254740993.20")),
         (5, D("1.23"), D("1.23")),
         (6, None, None),
@@ -68,3 +68,41 @@ def dynamic_round(c):
         if rows != want or c.arrow_table.schema.types[1:] != [pa.decimal128(38, 2)] * 2:
             raise AssertionError((sql, rows, c.arrow_table.schema))
     print("PASS dynamic decimal ROUND values and result scales")
+
+
+def dst(c):
+    import shirokumalh as lh
+
+    c.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
+    try:
+        c.execute("CREATE TABLE walls(id BIGINT, txt VARCHAR)")
+        c.execute("""INSERT INTO walls VALUES (1,'2024-11-03 01:30:00'),(2,'2024-11-03T01:30:00-05:00'),
+            (3,'2024-03-10 02:30:00'),(4,'bad'),(5,NULL)""")
+        q = "SELECT id,TRY_TO_TIMESTAMP_LTZ(txt) AS z FROM walls"
+        c.execute("CREATE VIEW wall_v AS " + q)
+        c.execute("CREATE TABLE wall_t AS SELECT * FROM wall_v")
+        for sql in (q, "SELECT * FROM wall_v", "SELECT * FROM wall_t"):
+            rows = c.execute(sql + " ORDER BY id").fetchall()
+            actual = [v.isoformat() if v is not None else None for _, v in rows]
+            if actual != [
+                "2024-11-03T01:30:00-04:00",
+                "2024-11-03T01:30:00-05:00",
+                None,
+                None,
+                None,
+            ]:
+                raise AssertionError((sql, actual))
+        for expr in ("'2024-11-03 01:30:00'", "TIMESTAMP '2024-11-03 01:30:00'"):
+            result = c.execute(f"SELECT TO_TIMESTAMP_LTZ({expr})").fetchone()[0]
+            if result.isoformat() != "2024-11-03T01:30:00-04:00":
+                raise AssertionError(result)
+        try:
+            c.execute("SELECT TO_TIMESTAMP_LTZ('2024-03-10 02:30:00')")
+        except lh.Error as exc:
+            if "nonexistent" not in str(exc).lower():
+                raise
+        else:
+            raise AssertionError("nonexistent local time accepted")
+    finally:
+        c.execute("ALTER SESSION SET TIMEZONE='UTC'")
+    print("PASS DST gaps, folds and explicit offsets across SELECT, VIEW and CTAS")

@@ -991,6 +991,7 @@ impl<'a> ScopeCastPass<'a> {
                         "HOUR" | "MINUTE" | "SECOND" | "__LH_HOUR" | "__LH_MINUTE"
                         | "__LH_SECOND" => Some("BIGINT"),
                         "TIME_FROM_PARTS" | "__LH_TIME_FROM_PARTS" => Some("TIME"),
+                        "TO_TIMESTAMP_LTZ" | "TRY_TO_TIMESTAMP_LTZ" => Some("TIMESTAMP_LTZ"),
                         "TIMESTAMP_FROM_PARTS"
                         | "__LH_TIMESTAMP_FROM_PARTS"
                         | "TRY_TO_TIMESTAMP_NTZ"

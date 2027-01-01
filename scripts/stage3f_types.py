@@ -472,15 +472,16 @@ def run(port, work):
                 "SELECT t FROM converted WHERE id>=4 ORDER BY id"
             ).fetchall()
         ] == ["2024-03-10T01:59:59-05:00", "2024-03-10T03:00:00-04:00"]
-        for local in ("2024-03-10 02:30:00", "2024-11-03 01:30:00"):
-            try:
-                cur.execute(
-                    f"SELECT TO_TIMESTAMP_LTZ(CAST('{local}' AS TIMESTAMP_NTZ))"
-                )
-            except lh.Error as exc:
-                assert "Ambiguous or nonexistent" in str(exc), exc
-            else:
-                raise AssertionError(local)
+        try:
+            cur.execute("SELECT TO_TIMESTAMP_LTZ(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ))")
+        except lh.Error as exc:
+            assert "Nonexistent local timestamp" in str(exc), exc
+        else:
+            raise AssertionError("DST gap accepted")
+        first = cur.execute(
+            "SELECT TO_TIMESTAMP_LTZ(CAST('2024-11-03 01:30:00' AS TIMESTAMP_NTZ))"
+        ).fetchone()[0]
+        assert first.isoformat() == "2024-11-03T01:30:00-04:00", first
         cur.execute("CREATE TABLE copied_times AS SELECT id,event_at FROM saved_times")
         cur.execute(
             "CREATE TABLE projected_times AS SELECT id,TO_TIMESTAMP_TZ(raw_ts) AS event_at FROM raw_times"
