@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { generations } from "./generation";
 import { dynamicPlan, executeDynamic } from "./dynamic";
 import { captureSource } from "./transaction-source";
 import { createHash } from "node:crypto";
@@ -54,6 +55,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   // slot). A MERGE must drain the entire preceding cohort and fence the next.
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
+  const resolve = process.env.SHIROKUMA_GENERATIONS ? generations(process.env.SHIROKUMA_GENERATIONS) : undefined;
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
     operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
     operation = operation?.toLowerCase();
@@ -62,6 +64,15 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
+    if (resolve) {
+      const resolved = resolve(key, sql, !row && !allowed && !operation);
+      if (resolved instanceof Response) return resolved;
+      if (resolved !== undefined) {
+        busy.add(key);
+        try { return await run(resolved, operation); }
+        finally { busy.delete(key); }
+      }
+    }
     const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
     if (!row && !allowed && !operation && cmd === "SHOW LAST STREAM COMMIT") {
       const receipt=db.prepare("SELECT outputs FROM interval_receipts WHERE id=? AND context=? ORDER BY rowid DESC LIMIT 1").get(key,context);
