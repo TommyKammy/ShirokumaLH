@@ -73,7 +73,9 @@ pub enum Request {
         pattern: String,
         keys: Vec<String>,
     },
-    WideIntegerCasts { sql: String },
+    WideIntegerCasts {
+        sql: String,
+    },
     SessionBatch {
         statements: Vec<String>,
     },
