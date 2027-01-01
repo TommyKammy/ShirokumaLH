@@ -1,7 +1,9 @@
 package main
 
 import (
+	"io"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -22,5 +24,16 @@ func TestOutcomes(t *testing.T) {
 		if got := c.outcome(test.complete, test.canceled); got != test.suffix {
 			t.Errorf("%+v got %q", test, got)
 		}
+	}
+}
+
+func TestUploadBodyBytes(t *testing.T) {
+	u := &upload{ReadCloser: io.NopCloser(strings.NewReader("abcdef"))}
+	b := make([]byte, 2)
+	if n, err := u.Read(b); n != 2 || err != nil || u.bytes.Load() != 2 {
+		t.Fatal("partial read")
+	}
+	if _, err := io.Copy(io.Discard, u); err != nil || u.bytes.Load() != 6 {
+		t.Fatal("body size")
 	}
 }

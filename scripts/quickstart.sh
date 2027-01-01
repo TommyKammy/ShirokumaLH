@@ -22,6 +22,9 @@ if [[ "${QUICKSTART_LOCKED:-}" == 1 && "${1:-}" != clean ]]; then
     *) profile=sql ;;
   esac
   runner=(uv run --no-project --isolated --python 3.11.14 --with-requirements "$locks/$profile.txt")
+  if [[ "$profile" == notebook && "$(uname -s)" == Linux ]]; then
+    runner+=(--with-requirements "$locks/notebook-linux.txt")
+  fi
 fi
 check_mount() {
   local src
@@ -86,6 +89,10 @@ esac
 for key in ${!LH_@} ${!SHIROKUMA_@}; do unset "$key"; done
 if [[ "$1" == demo-bi* ]]; then
   export LH_BI_PYTHON="${SUPERSET_PYTHON:?Set SUPERSET_PYTHON to the local Superset Python}"
+  if [[ -n "${CHROME_PATH:-}" ]]; then
+    [[ "$CHROME_PATH" == /* && -f "$CHROME_PATH" && -x "$CHROME_PATH" ]] || { echo "Expected absolute executable CHROME_PATH" >&2; exit 2; }
+    export LH_BI_CHROME="$CHROME_PATH"
+  fi
 fi
 if [[ "$1" == ci-test ]]; then
   runner+=(--offline)

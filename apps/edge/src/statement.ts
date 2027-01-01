@@ -1,3 +1,4 @@
+import { auditProfile } from "./query/timing";
 // SQL文を1つ実行する（`POST /v1/sql` とMCPの `run_sql` で同じ経路を使う）。
 //
 // 振り分け（計画11、仕様書 §9）: エッジのcore.wasmでパースし、制御プレーンの文（SHOW・DESCRIBE・USE・管理系の
@@ -225,12 +226,12 @@ export async function runStatement(
 
 // 門からの内部ヘッダーには境界ごとの所有ロール ID と未開示の統計がある。
 // 公開応答（MCP、ページングの初回を含む）に転送しない。
-function stripProfile(res: Response, event?: AuditEvent): Response {
+export function stripProfile(res: Response, event?: AuditEvent): Response {
   const header = "x-shirokuma-internal-profile";
   const ref = "x-shirokuma-profile-ref";
   const value = res.headers.get(header);
+  if (event) event.profile = auditProfile(res, value ?? event.profile);
   if (value === null && !res.headers.has(ref)) return res;
-  if (event && value !== null) event.profile = value;
   const headers = new Headers(res.headers);
   headers.delete(header);
   headers.delete(ref);

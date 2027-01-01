@@ -19,6 +19,7 @@ const titles: Record<Page, string> = {
   connections: "接続と復旧",
   trace: "クエリ追跡",
   worksheet: "ワークシート",
+  quality: "品質とリネージュ",
   history: "クエリ履歴",
   operations: "操作の確認",
   table: "データ",
@@ -31,9 +32,11 @@ const titles: Record<Page, string> = {
 };
 const icons: Record<string, string> = {
   overview: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
-  connections: "M9.5 14.5 14.5 9.5M7.2 12.3 5.6 13.9a3.5 3.5 0 0 0 4.9 4.9l1.6-1.6M16.8 11.7l1.6-1.6a3.5 3.5 0 0 0-4.9-4.9l-1.6 1.6",
+  connections:
+    "M9.5 14.5 14.5 9.5M7.2 12.3 5.6 13.9a3.5 3.5 0 0 0 4.9 4.9l1.6-1.6M16.8 11.7l1.6-1.6a3.5 3.5 0 0 0-4.9-4.9l-1.6 1.6",
   trace: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM11 8.5v5M8.5 11h5",
   worksheet: "M4 5h16v14H4zM8 9l3 3-3 3m5 0h3",
+  quality: "M4 4h16v16H4zM7 12l3 3 7-7",
   history: "M12 8v4l3 2M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
   operations: "M5 3h14v18H5zM9 8h6m-6 6 2 2 5-5",
   table: "M5 6c0-4 14-4 14 0s-14 4-14 0v12c0 4 14 4 14 0V6M5 12c0 4 14 4 14 0",
@@ -235,7 +238,7 @@ class Workbench extends HTMLElement {
       if (page === name || (page === "upload" && name === "table")) item.setAttribute("aria-current", "page");
       (["overview", "connections", "trace"].includes(name)
         ? ops
-        : ["worksheet", "history", "operations", "table"].includes(name)
+        : ["worksheet", "history", "quality", "operations", "table"].includes(name)
           ? group
           : management
       ).append(item);
@@ -311,6 +314,8 @@ class Workbench extends HTMLElement {
           return await trace(v);
         case "worksheet":
           return await (await import("./worksheet")).worksheet(v);
+        case "quality":
+          return (await import("./quality")).qualityView(v);
         case "history":
         case "audit":
           return await historyView(v, page === "audit");

@@ -18,6 +18,8 @@ LOCAL = {
 def check(profile):
     lock = Path("samples/quickstart/locks") / f"{profile}.txt"
     expected = set(lock.read_text().splitlines())
+    if profile == "notebook" and sys.platform == "linux":
+        expected.update(lock.with_name("notebook-linux.txt").read_text().splitlines())
     expected.update(f"{name}==0.1.0" for name in LOCAL[profile])
     actual = set()
     for dist in distributions():

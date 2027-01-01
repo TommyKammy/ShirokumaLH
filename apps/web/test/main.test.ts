@@ -20,6 +20,7 @@ it("カスタムロールの管理権限がある項目だけを表示する", (
     "trace",
     "worksheet",
     "history",
+    "quality",
     "operations",
     "table",
   ]);

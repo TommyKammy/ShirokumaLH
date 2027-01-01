@@ -1,3 +1,4 @@
+import { diagnostic, matchesHistory } from "./diagnostics";
 import { formatTimestamp } from "./time";
 import { historyActions } from "./inspect";
 import { literal, quote } from "./client";
@@ -8,41 +9,26 @@ const sources = ["QUERY_HISTORY", "LOGIN_HISTORY", "GRANTS_TO_ROLES", "GRANTS_TO
 const states = ["すべて", "SUCCESS", "FAIL", "CANCELLED", "UNKNOWN"];
 type Row = Record<string, unknown>;
 
-export function historySql(audit: boolean, name: string, user: string, day: boolean) {
+export function historySql(audit: boolean, name: string, user: string, day: boolean, exact?: string) {
   const source = sources.find((s) => s === name);
   if (!source) throw new Error("照会先が不正です。");
   // 監視権限のある利用者でも、本人の絞り込みを表関数の RESULT_LIMIT より先に行う。
   const from = audit
     ? "SHIROKUMA.ACCOUNT_USAGE." + source
-    : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " + literal(user) + ", RESULT_LIMIT => 100))";
+    : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " +
+      literal(user) +
+      (exact ? ", QUERY_ID => " + literal(exact) : "") +
+      ", RESULT_LIMIT => 100))";
   return (
     "SELECT EVENT_ID, QUERY_ID, OPERATION_ID, USER_NAME, ROLE_NAME, WAREHOUSE_NAME, QUERY_TAG, START_TIME, END_TIME, " +
-    "EVENT_TYPE, ROUTE, EXECUTION_STATUS, ERROR_CODE, ERROR_MESSAGE, OBJECT_NAME, GRANTEE_NAME, PRIVILEGE, QUERY_TEXT, BYTES_SCANNED, QUERY_PLAN\nFROM " +
+    "EVENT_TYPE, ROUTE, EXECUTION_STATUS, ERROR_CODE, ERROR_MESSAGE, OBJECT_NAME, GRANTEE_NAME, PRIVILEGE, QUERY_TEXT, BYTES_SCANNED, QUERY_PLAN" +
+    (audit ? "" : ", PROFILE") +
+    "\nFROM " +
     from +
     "\nWHERE START_TIME >= CURRENT_TIMESTAMP - INTERVAL '" +
     (day ? "1 day" : "7 days") +
     "'\nORDER BY START_TIME DESC LIMIT 100"
   );
-}
-
-function plan(raw: unknown) {
-  if (typeof raw === "string") {
-    try {
-      const { nodes } = JSON.parse(raw);
-      if (Array.isArray(nodes) && nodes.length) {
-        const items = el("ol", "plan mono");
-        for (const { op, depth } of nodes) {
-          const li = el("li", "", String(op));
-          li.style.marginInlineStart = Math.min(24, Number(depth)) * 14 + "px";
-          items.append(li);
-        }
-        return items;
-      }
-    } catch {
-      /* 形式が異なる過去のプランの内部表現を転記しない。 */
-    }
-  }
-  return el("p", "muted", "表示できる保存プランはありません。");
 }
 
 // 履歴の時刻は端末のローカル時刻で表示する。数値・数字列は epoch として解釈する。
@@ -72,13 +58,16 @@ function details(v: View, row: Row, audit: boolean) {
   }
   return el(
     "div",
-    "stack",
-    el("h2", "", "詳細"),
-    list,
-    row.query_text != null && el("pre", "sql", String(row.query_text)),
-    !audit && historyActions(v, row),
-    el("h3", "", "保存したプラン"),
-    plan(row.query_plan),
+    "history-detail",
+    el(
+      "div",
+      "stack",
+      el("h2", "", "詳細"),
+      list,
+      row.query_text != null && el("pre", "sql", String(row.query_text)),
+      !audit && historyActions(v, row),
+    ),
+    (!audit || row.event_type === "QUERY") && diagnostic(row, !audit),
   );
 }
 
@@ -90,18 +79,28 @@ export async function historyView(v: View, audit: boolean) {
   const status = select(states),
     tag = input("タグで絞り込む");
   const warehouse = select(["すべて", ...session.warehouses.map((w) => w.name)]);
+  const find = input("SQL・ID・エラー", audit ? "" : (v.params.queryId ?? ""));
+  find.type = "search";
+  find.classList.add("history-search");
   const filters = el(
     "div",
     "line bar",
     audit && field("照会先", source),
+    !audit && field("履歴を検索", find),
     field("期間", period),
     field("状態", status),
     field("ウェアハウス", warehouse),
     field("QUERY_TAG", tag),
   );
+  if (!audit && v.params.historyId)
+    filters.append(
+      el("span", "mono", v.params.historyId),
+      button("全履歴に戻る", () => v.go("history")),
+    );
   const outputs = el("div", "panel stack");
   let rows: Row[] = [];
-  const current = () => historySql(audit, source.value, session.user, period.selectedIndex === 1);
+  const current = () =>
+    historySql(audit, source.value, session.user, period.selectedIndex === 1, audit ? undefined : v.params.historyId);
   const whInfo = records(await client.sql("SHOW WAREHOUSES")).find((row) => row.name === wh);
   const stopped =
     whInfo?.state === "SUSPENDED" && ["false", "no", "n"].includes(String(whInfo.auto_resume).toLowerCase());
@@ -135,6 +134,7 @@ export async function historyView(v: View, audit: boolean) {
   function render(focusResults = false) {
     const results = rows.filter(
       (r) =>
+        (audit || !find.value || matchesHistory(r, find.value)) &&
         (!status.selectedIndex || r.execution_status === status.value) &&
         (!warehouse.selectedIndex || r.warehouse_name === warehouse.value) &&
         (!tag.value ||
@@ -147,10 +147,11 @@ export async function historyView(v: View, audit: boolean) {
     const table = grid(
       audit ? "監査イベント" : "クエリの一覧",
       ["開始", "状態", "利用者", "種類", "タグ", audit ? "対象" : "SQL"],
-      results.map((row) => [
+      results.map((row, index) => [
         button(
           stamp(row.start_time),
           () => {
+            highlight(index);
             detail.replaceChildren(details(v, row, audit));
             detail.tabIndex = -1;
             detail.focus();
@@ -168,15 +169,17 @@ export async function historyView(v: View, audit: boolean) {
         String((audit ? row.object_name : row.query_text) ?? "—").slice(0, 75),
       ]),
     );
+    function highlight(index: number) {
+      table.querySelector("[aria-current]")?.removeAttribute("aria-current");
+      table.querySelectorAll("tbody button")[index]?.setAttribute("aria-current", "true");
+    }
+    highlight(0);
+    const total = el("strong", "", results.length + " 件");
+    total.setAttribute("role", "status");
     outputs.replaceChildren(
-      el(
-        "div",
-        "line",
-        el("strong", "", results.length + " 件"),
-        el("span", "muted", "照会結果の先頭100件から絞り込み"),
-        action,
-      ),
-      el("div", "split", table, results.length > 0 && detail),
+      el("div", "line", total, el("span", "muted", "照会結果の先頭100件から絞り込み"), action),
+      ...(!results.length ? [el("p", "muted", "該当する履歴はありません。検索条件を変更してください。")] : []),
+      el("div", results.length === 1 ? "split single-history" : "split", table, results.length > 0 && detail),
     );
     if (focusResults && !signal.aborted) table.focus();
   }
@@ -204,6 +207,7 @@ export async function historyView(v: View, audit: boolean) {
   source.onchange = period.onchange = initial;
   status.onchange =
     warehouse.onchange =
+    find.oninput =
     tag.oninput =
       () => {
         if (!info.isConnected && !action.disabled) render();

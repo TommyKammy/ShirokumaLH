@@ -11,11 +11,30 @@ use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 
+// Only fixed numeric intervals and a closed source enum may cross the
+// history boundary. No operator, table or role names are accepted here.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+enum EdgeTiming {
+    Engine {
+        preflight_ms: u64,
+        queue_ms: u64,
+        setup_ms: u64,
+        admission_ms: u64,
+        engine_wait_ms: u64,
+    },
+    ResultCache {
+        lookup_ms: u64,
+    },
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Profile {
     Plan {
         nodes: Vec<Node>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<EdgeTiming>,
         #[serde(skip_serializing)]
         truncated: bool,
         #[serde(default, skip_serializing)]
@@ -230,9 +249,10 @@ fn text(raw: &str, roles: Option<&Roles<'_>>, output: Output) -> Option<String> 
     }
     let (mut profile, _) = visible(raw, roles?)?;
     if matches!(output, Output::Plan) {
-        let Profile::Plan { nodes, .. } = &mut profile else {
+        let Profile::Plan { nodes, edge, .. } = &mut profile else {
             return None;
         };
+        *edge = None;
         for node in nodes {
             node.rows = None;
             node.bytes = None;
@@ -449,6 +469,26 @@ mod tests {
     }
 
     #[test]
+    fn edge_timing_is_typed_and_excluded_from_static_plan() {
+        let roles = role_ids(OUTER).unwrap();
+        let mut raw =
+            json!({"nodes":[],"truncated":false,"edge":{"source":"result_cache","lookup_ms":0}});
+        let value = |v: &serde_json::Value, output| text(&v.to_string(), Some(&roles), output);
+        assert!(value(&raw, Output::Profile).unwrap().contains("lookup_ms"));
+        assert_eq!(value(&raw, Output::Plan).unwrap(), r#"{"nodes":[]}"#);
+        raw["edge"]["lookup_ms"] = json!(-1);
+        assert!(value(&raw, Output::Profile).is_none());
+        raw["edge"] = json!({"source":"engine","preflight_ms":1,"queue_ms":2,"setup_ms":3,"admission_ms":4,"engine_wait_ms":5});
+        assert!(
+            value(&raw, Output::Profile)
+                .unwrap()
+                .contains("engine_wait_ms")
+        );
+        raw["edge"]["sql"] = json!("private");
+        assert!(value(&raw, Output::Profile).is_none());
+    }
+
+    #[test]
     fn access_history_profile_fields_are_hidden_and_extractable() {
         let roles = role_ids(OUTER).unwrap();
         let raw = json!({
@@ -498,6 +538,15 @@ mod tests {
         let nonowner = read(&plan, OTHER).unwrap();
         assert_eq!(nonowner, (public.clone(), None));
         assert_eq!(read(&plan, INNER).unwrap(), nonowner);
+        let mut timed = plan.clone();
+        timed["edge"] = json!({"source":"result_cache","lookup_ms":2});
+        let (redacted, bytes) = read(&timed, OTHER).unwrap();
+        assert_eq!(redacted["nodes"], public["nodes"]);
+        assert_eq!(redacted["edge"], timed["edge"]);
+        assert_eq!(bytes, None);
+        let owners = shirokuma_contracts::result::ResultSet::new(&[]);
+        let stats = |p: &Value| operator_stats(&p.to_string(), &owners, "id").unwrap().rows;
+        assert_eq!(stats(&timed), stats(&plan));
         let (outer, total) = read(&plan, OUTER).unwrap();
         assert_eq!(outer["nodes"].as_array().unwrap().len(), 3);
         assert_eq!(total, None);

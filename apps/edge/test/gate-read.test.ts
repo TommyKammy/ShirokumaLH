@@ -186,3 +186,36 @@ describe.each(modes)("読み取り実行制御（$name）", (mode) => {
     expect(await h.account.collect(async () => empty)).toEqual(empty);
   });
 });
+
+it("separates time in the warehouse queue from the engine round trip", async () => {
+  const h = new Harness({ gate: { maxConcurrent: 1 } });
+  const { admin } = await standardSetup(h);
+  await h.ok(admin, "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 1");
+  const session = await sessionKey(admin);
+  const engine = h.engine("WH");
+  const gate = h.gate("WH");
+  const hold = deferred();
+  engine.execHold = hold.promise;
+  const before = engine.received.length;
+  let clock = 100;
+  const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+  try {
+    const first = gate.submit(session, SELECT, false, ["read"]);
+    await until(() => engine.received.length === before + 1, "first request");
+    const next = gate.submit(session, SELECT, false, ["read"]);
+    const slots = (gate as unknown as { slots: { waiters: unknown[] } }).slots;
+    await until(() => slots.waiters.length === 1, "waiting for slot");
+    clock += 37;
+    hold.resolve();
+    const results = await Promise.all([first, next]);
+    for (const result of results) {
+      if (result.kind !== "engine") throw new Error("missing engine result");
+      await result.response.arrayBuffer();
+    }
+    expect(results[0]).toMatchObject({ timing: { source: "engine", queue_ms: 0, engine_wait_ms: 37 } });
+    expect(results[1]).toMatchObject({ timing: { source: "engine", queue_ms: 37, engine_wait_ms: 0 } });
+  } finally {
+    hold.resolve();
+    now.mockRestore();
+  }
+});

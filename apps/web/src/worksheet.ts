@@ -1,3 +1,4 @@
+import { compareButton } from "./compare";
 import { basicSetup } from "codemirror";
 import { sql } from "@codemirror/lang-sql";
 import { HighlightStyle, defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -10,6 +11,7 @@ import { records, type Session, type Target, type View } from "./shared";
 import { button, el, grid, input } from "./ui";
 
 interface Sheet {
+  baseline?: string;
   text: string;
   resume?: string;
   waiting?: string;
@@ -81,8 +83,8 @@ function objectBrowser(v: View, open: (text: string) => void) {
     tree.replaceChildren(el("span", "muted", "読み込み中…"));
     try {
       const [dbs, schemas, tables, views] = await Promise.all(
-        ["SHOW DATABASES", "SHOW SCHEMAS IN ACCOUNT", "SHOW TABLES IN ACCOUNT", "SHOW VIEWS IN ACCOUNT"].map(async (q) =>
-          records(await v.client.sql(q, { signal: v.signal })),
+        ["SHOW DATABASES", "SHOW SCHEMAS IN ACCOUNT", "SHOW TABLES IN ACCOUNT", "SHOW VIEWS IN ACCOUNT"].map(
+          async (q) => records(await v.client.sql(q, { signal: v.signal })),
         ),
       );
       if (v.signal.aborted || current !== revision) return;
@@ -154,7 +156,12 @@ export function worksheet(v: View): void {
     found.resume = resume!;
     delete found.waiting;
   } else if (!book.sheets.length || draft !== undefined || resume) {
-    book.index = book.sheets.push({ text: draft ?? "", ...(resume && { resume }) }) - 1;
+    book.index =
+      book.sheets.push({
+        text: draft ?? "",
+        ...(draft && v.params.queryId && { baseline: v.params.queryId }),
+        ...(resume && { resume }),
+      }) - 1;
   }
 
   const tablist = el("div", "ws-tabs");
@@ -181,9 +188,7 @@ export function worksheet(v: View): void {
   panel.id = "ws-panel";
   panel.setAttribute("role", "tabpanel");
   const objects = objectBrowser(v, add);
-  v.root.replaceChildren(
-    el("div", "ws", objects.root, el("div", "ws-body", tabbar, panel), ai.root),
-  );
+  v.root.replaceChildren(el("div", "ws", objects.root, el("div", "ws-body", tabbar, panel), ai.root));
   function updateContext(s: Session) {
     context.textContent = [[s.database, s.schema].filter(Boolean).join("."), s.role].filter(Boolean).join(" · ");
     void objects.refresh(s);
@@ -228,6 +233,8 @@ export function worksheet(v: View): void {
     else if (tab.resume)
       status.append("再開する操作 ID", el("span", "mono", tab.resume), "最初と同じ SQL を入力してください。");
     else if (tab.busy) status.append("実行中…");
+    else if (tab.baseline)
+      status.append("履歴から編集 · ? は値に置き換えてください。実行後に元の保存結果と比較できます。");
     tablist.replaceChildren(
       ...book.sheets.map((_, i) => {
         const control = button("ワークシート " + (i + 1), () => activate(i), "ws-tab");
@@ -333,7 +340,7 @@ export function worksheet(v: View): void {
       delete tab.resume;
       update = result.route !== "warehouse" || result.operationId !== undefined;
       const elapsed = ((performance.now() - start) / 1000).toFixed(2);
-      if (current()) showResult(result, elapsed, current);
+      if (current()) showResult(result, elapsed, current, plan ? undefined : tab.baseline);
     } catch (e) {
       if (e instanceof ApiError && e.operationId) tab.waiting = e.operationId;
       if (current()) {
@@ -371,8 +378,10 @@ export function worksheet(v: View): void {
       }
   }
 
-  function showResult(result: Result, elapsed: string, current: () => boolean) {
-    const history = button("クエリ履歴で開く", () => v.go("history"));
+  function showResult(result: Result, elapsed: string, current: () => boolean, baseline?: string) {
+    const history = button("クエリ履歴で開く", () =>
+      v.go("history", result.queryId ? { queryId: result.queryId } : {}),
+    );
     const save = button("CSVで保存", async () => {
       save.disabled = true;
       try {
@@ -396,6 +405,7 @@ export function worksheet(v: View): void {
       elapsed + " 秒",
       result.route === "warehouse" && v.session.warehouse ? el("span", "muted", v.session.warehouse) : "",
       el("span", "mono", result.queryId),
+      ...(baseline && result.queryId && result.columns.length ? [compareButton(v, baseline, result, current)] : []),
       history,
       save,
     );

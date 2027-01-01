@@ -256,6 +256,9 @@ class SupersetApi:
             timeout=120,
             **kwargs,
         )
+        if method == "POST" and path == "/api/v1/chart/data":
+            ids = response.headers.get("X-Fixture-Query-Ids", "")
+            self.chart_ids = [qid for qid in ids.split(",") if qid]
         return self._check(response, expected, f"{method} {path}")
 
     def create_database(self, database_name: str, sqlalchemy_uri: str) -> dict[str, Any]:
@@ -624,6 +627,7 @@ def run_browser_evidence(
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "HOME": str(evidence_dir / "chrome-home"),
         "LH_BI_BASE_URL": base_url,
+        "LH_BI_CHROME": os.environ.get("LH_BI_CHROME", ""),
         "LH_BI_USER": user,
         "LH_BI_PASSWORD": password,
         "LH_BI_CHART_ID": str(chart_id),

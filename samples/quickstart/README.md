@@ -78,7 +78,9 @@ FROM sales GROUP BY category ORDER BY category NULLS LAST;
 
 ## Superset ダッシュボード
 
-macOS の Google Chrome とリポジトリの Playwright を使用します。Superset 6.1.0 と dbt の依存関係を分けるため、初回は専用の Python 環境を用意します。既存環境を使う場合は SUPERSET_PYTHON に Python 実行ファイルの絶対パスを設定してください。
+リポジトリの Playwright を使用します。macOS では標準のインストール先にある Google Chrome または Chromium を検出します。Linux ARM64 では、ローカルに導入した信頼できる Chromium 系ブラウザの実行ファイルを `CHROME_PATH` に絶対パスで指定してください。Node とブラウザに必要な共有ライブラリは標準の検索先に導入してください。ブラウザの起動時には親シェルのライブラリパスを引き継ぎません。
+
+Superset 6.1.0 と dbt の依存関係を分けるため、初回は専用の Python 環境を用意します。既存環境を使う場合は SUPERSET_PYTHON に Python 実行ファイルの絶対パスを設定してください。
 
 ```sh
 uv venv --python 3.11 target/bi-venv

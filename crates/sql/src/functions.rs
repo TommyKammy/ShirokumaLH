@@ -116,6 +116,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("DIV0NULL", R),
     ("EXP", R),
     ("FLOOR", R),
+    ("HAVERSINE", R),
     ("LN", R),
     ("LOG", R),
     ("MOD", R),

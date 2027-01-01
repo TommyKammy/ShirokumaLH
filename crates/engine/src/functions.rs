@@ -1006,6 +1006,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         | "UNICODE"
         | "BIT_LENGTH"
         | "SQUARE"
+        | "HAVERSINE"
         | "SPLIT_PART"
         | "NULLIFZERO"
         | "ZEROIFNULL"

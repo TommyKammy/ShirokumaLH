@@ -1,3 +1,4 @@
+import { timedResponse } from "../query/timing";
 // ネイティブ版のエッジ（段階0の計画09）。Workers版と同じHonoのアプリ（app.ts）を、Nodeの1つのプロセスで動かす。
 //
 // | Workers版 | ネイティブ版（ここ） |
@@ -528,7 +529,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(realSession, sql, options.probe === "with") });
         }
-        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows, options?.deadlineMs), options?.pageRows);
+        const result = await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows, options?.deadlineMs);
+        const response = await firstPage(pages, name, sql, result, options?.pageRows);
+        return timedResponse(response, result.kind === "engine" ? result.timing : undefined);
       } catch (e) {
         return errorResponse(e);
       }

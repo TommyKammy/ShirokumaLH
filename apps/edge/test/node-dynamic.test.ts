@@ -12,7 +12,7 @@ it("limits Native refresh to a single grouped definition", () => {
     ddl + "; DROP TABLE D.S.SRC",
     ddl.replace("60", "59"),
     ddl.replace("BY K", "BY V"),
-    ddl.replace("SUM", "AVG"),
+    ddl.replace("SUM", "MEDIAN"),
   ])
     expect(() => dynamicPlan(sql)).toThrow();
   expect(dynamicPlan("SELECT 1")).toBeUndefined();
@@ -210,5 +210,150 @@ it("unregisters failed RESUME on HTTP errors and exceptions", async () => {
     } finally {
       db.close();
     }
+  }
+});
+
+it("uses ordered composite keys and preserves right-side NULLs in left joins", () => {
+  const sql = pair
+    .replace("a.k,", "a.k,a.j,")
+    .replace(
+      " SUM(a.net-b.net)",
+      " AVG(b.net) AS discount, COUNT(DISTINCT a.net)",
+    )
+    .replace(" JOIN ", " LEFT JOIN ")
+    .replace("b.k GROUP BY a.k", "b.k AND a.j=b.j GROUP BY a.k,a.j");
+  const plan = dynamicPlan(sql)!;
+  expect(plan[2]).toContain("LEFT JOIN D.S.Y B ON A.K=B.K AND A.J=B.J");
+  expect(plan[3]).toContain("t.J IS NULL AND s.J IS NULL");
+  expect(plan[3]).toContain("COUNT(DISTINCT A.NET)");
+  expect(JSON.parse(plan.model!.lineage).DISCOUNT[0]).toBe("D.S.Y.NET");
+  for (const bad of [
+    sql.replace("a.j=b.j", "a.j=b.k"),
+    sql.replace("a.j,", "a.k,"),
+    sql.replace("DISTINCT ", ""),
+    sql.replace("a.k,a.j,", "a.j,a.k,"),
+  ])
+    expect(() => dynamicPlan(bad)).toThrow();
+});
+it("makes full reconciliation opt-in and changes state only through registered tasks", () => {
+  const plan = dynamicPlan(ddl.replace("W AS", "W REFRESH_MODE=AUTO AS"))!;
+  expect(plan.model!.auto).toBe(true);
+  expect(plan[2]).toContain("COUNT(*)*2");
+  expect(plan[2]).toContain("FROM D.S.SRC WHERE EXISTS");
+  for (const action of ["SUSPEND", "RESUME"])
+    expect(dynamicPlan("ALTER DYNAMIC TABLE D.S.DT " + action)).toEqual([
+      "ALTER TASK D.S.LH_DT_DT " + action,
+    ]);
+});
+
+it("migrates prior policy records and binds suspend/resume to the task identity", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(
+    "CREATE TABLE dynamic_inputs(task_id TEXT PRIMARY KEY,source TEXT NOT NULL,lineage TEXT NOT NULL,minutes INTEGER NOT NULL); INSERT INTO dynamic_inputs VALUES('old','D.S.T','{}',1)",
+  );
+  let id = "created";
+  const calls: string[] = [];
+  const responder = async (sql: string) => {
+    calls.push(sql);
+    return Response.json({
+      columns: [{ name: "NAME", type: "VARCHAR" }],
+      rows: [["LH_DT_DT", "D", "S", ...Array(9).fill(null), id]],
+    });
+  };
+  const execute = (sql: string) =>
+    executeDynamic(db, dynamicPlan(sql)!, responder, responder);
+  const change = (action: string) =>
+    execute("ALTER DYNAMIC TABLE D.S.DT " + action);
+  try {
+    await expect(change("RESUME")).rejects.toThrow("not found");
+    expect(
+      db
+        .prepare("SELECT adaptive FROM dynamic_inputs WHERE task_id='old'")
+        .get()?.adaptive,
+    ).toBe(0);
+    await execute(ddl.replace("W AS", "W REFRESH_MODE=AUTO AS"));
+    const result = (await (await execute("SHOW DYNAMIC TABLES")).json()) as {
+      rows: string[][];
+    };
+    expect(result.rows[0]?.slice(-4, -2)).toEqual([
+      "AUTO",
+      "HALF_TARGET_WITH_32_KEY_BUDGET",
+    ]);
+    db.prepare("UPDATE dynamic_inputs SET adaptive=1 WHERE task_id=?").run(id);
+    const legacy = (await (await execute("SHOW DYNAMIC TABLES")).json()) as {
+      rows: string[][];
+    };
+    expect(legacy.rows[0]?.slice(-4, -2)).toEqual([
+      "AUTO",
+      "FULL_IF_NONEMPTY_KEYS_AT_LEAST_HALF_TARGET",
+    ]);
+    await change("SUSPEND");
+    await change("RESUME");
+    id = "other";
+    for (const op of ["SUSPEND", "RESUME"])
+      await expect(change(op)).rejects.toThrow("not found");
+    expect(calls.filter((s) => s.startsWith("ALTER TASK"))).toHaveLength(3);
+  } finally {
+    db.close();
+  }
+});
+it("supports four grouped keys but rejects a fifth", () => {
+  for (const keys of ["A,B,C,D", "A,B,C,D,E"]) {
+    const plan = () =>
+      dynamicPlan(
+        ddl.replace("SELECT K", "SELECT " + keys).replace("BY K", "BY " + keys),
+      );
+    if (keys.endsWith("E")) expect(plan).toThrow();
+    else expect(plan()?.[2]).toContain("t.D IS NULL AND s.D IS NULL");
+  }
+});
+
+it("checks a single parent before CTAS and schedules child catch-up independently", async () => {
+  const db = new DatabaseSync(":memory:");
+  let pending = true;
+  const calls: string[] = [];
+  const run = async (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("SELECT (SYSTEM$"))
+      return new Response(
+        Uint8Array.from(tableToIPC(tableFromArrays({ pending: [pending] }))),
+      );
+    return Response.json({
+      rows: ["DT", "CHILD"].map((n) => [
+        "LH_DT_" + n,
+        "D",
+        "S",
+        ...Array(9).fill(null),
+        n,
+      ]),
+    });
+  };
+  const child = ddl
+    .replace("D.S.DT", "D.S.CHILD")
+    .replace("D.S.SRC", "D.S.DT")
+    .replace("SUM(V)", "SUM(NET)");
+  const execute = (sql: string) =>
+    executeDynamic(db, dynamicPlan(sql)!, run, run);
+  try {
+    await execute(ddl);
+    await expect(execute(child)).rejects.toMatchObject({
+      code: "COMMIT_CONFLICT",
+    });
+    expect(calls.some((sql) => sql.startsWith("CREATE TABLE D.S.CHILD"))).toBe(
+      false,
+    );
+    pending = false;
+    await execute(child);
+    const task = calls.find((sql) =>
+      sql.startsWith("CREATE TASK D.S.LH_DT_CHILD"),
+    );
+    expect(task).toContain(
+      "SCHEDULE = '1 MINUTES' WHEN SYSTEM$STREAM_HAS_DATA('D.S.CHILD_LH_CHANGES')",
+    );
+    expect(task).toContain(
+      "(SYSTEM$STREAM_HAS_DATA('D.S.DT_LH_CHANGES')) AS LH_PARENT_PENDING",
+    );
+  } finally {
+    db.close();
   }
 });

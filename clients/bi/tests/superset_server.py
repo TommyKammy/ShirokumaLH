@@ -218,6 +218,39 @@ def main() -> None:
     app = create_app(superset_config_module=config)
     _prepare_database(app)
 
+    # Fixture only. Keep IDs on this synchronous chart request, never global.
+    import re
+    from functools import wraps
+
+    from flask import g, has_request_context, request
+    from shirokumalh_bi.dbapi import Cursor
+
+    original = Cursor.execute
+
+    @wraps(original)
+    def track(cursor, operation, *args, **kw):
+        result = original(cursor, operation, *args, **kw)
+        if (
+            has_request_context()
+            and request.method == "POST"
+            and request.path == "/api/v1/chart/data"
+            and cursor.query_id
+        ):
+            # The three fixture charts are grouped queries, never pool probes.
+            sql = re.sub(r"\A(?:\s+|--[^\n]*|/\*.*?\*/)*", "", operation, flags=re.DOTALL).upper().split()
+            if sql[:1] in (["SELECT"], ["WITH"]) and "GROUP BY" in " ".join(sql):
+                g.lh_ids = [*getattr(g, "lh_ids", []), cursor.query_id]
+        return result
+
+    Cursor.execute = track
+
+    @app.after_request
+    def report(response):
+        ids = getattr(g, "lh_ids", None)
+        if ids and response.status_code == 200:
+            response.headers["X-Fixture-Query-Ids"] = ",".join(ids)
+        return response
+
     port = int(os.environ.get("LH_BI_PORT", "0"))
     if port <= 0:
         raise SystemExit("LH_BI_PORT is required")
