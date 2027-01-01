@@ -803,7 +803,14 @@ impl<'a> ExprTypes<'a> {
                         } else {
                             false
                         };
-                        fixed_shape(&self.typed(args[0])?.0).and_then(|(_, s)| {
+                        let input = self.typed(args[0])?.0;
+                        let shape = match input.as_str() {
+                            "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
+                                Some((38, 0))
+                            }
+                            _ => fixed_shape(&input),
+                        };
+                        shape.and_then(|(_, s)| {
                             let n = places.or_else(|| dynamic.then_some(s.into()))?;
                             Some(format!("NUMBER(38,{})", n.clamp(0, s.into())))
                         })

@@ -110,3 +110,65 @@ def dst(c):
     finally:
         c.execute("ALTER SESSION SET TIMEZONE='UTC'")
     print("PASS DST gaps, folds and explicit offsets across SELECT, VIEW and CTAS")
+
+
+def integer_round(c):
+    """Gap 26: integer operands must not be coerced through binary floats."""
+    from decimal import Decimal
+
+    import pyarrow as pa
+    import shirokumalh as lh
+
+    cases = [
+        ("9007199254740993", 9007199254740993),
+        ("9223372036854775807,0", 9223372036854775807),
+        ("9223372036854775807,-1", 9223372036854775810),
+        ("(-9223372036854775807),-1", -9223372036854775810),
+        ("90071992547409925,-1", 90071992547409930),
+        ("90071992547409925,-1,'HALF_TO_EVEN'", 90071992547409920),
+        ("(-25),-1,'HALF_TO_EVEN'", -20),
+        ("(-25),-1,'HALF_AWAY_FROM_ZERO'", -30),
+        ("25::BIGINT,38", 25),
+        ("25::BIGINT,-38", 0),
+        ("NULL::BIGINT,2", None),
+        ("1::BIGINT,NULL", None),
+        ("1::BIGINT,39", "range"),
+        ("1::BIGINT,-39", "range"),
+    ]
+    misses = []
+    for args, expected in cases:
+        try:
+            value = c.execute(f"SELECT ROUND({args}) AS v").fetchone()[0]
+        except lh.Error as exc:
+            if expected != "range" or exc.code != "NUMERIC_VALUE_OUT_OF_RANGE":
+                misses.append((args, str(exc)))
+        else:
+            if (
+                value != expected
+                or (value is not None and not isinstance(value, Decimal))
+                or c.arrow_table.schema.types != [pa.decimal128(38, 0)]
+            ):
+                misses.append((args, value, str(c.arrow_table.schema)))
+    print("GAP 26", len(cases), len(misses), misses, flush=True)
+    if misses:
+        raise AssertionError(misses)
+    c.execute("CREATE TABLE int_scale(id BIGINT,n BIGINT,k BIGINT)")
+    c.execute(
+        "INSERT INTO int_scale VALUES(1,90071992547409925,-1),(2,-25,-1),(3,1,NULL),(4,NULL,1)"
+    )
+    query = "SELECT id,ROUND(n,k) AS a,ROUND(n,k,'HALF_TO_EVEN') AS e FROM int_scale"
+    c.execute("CREATE VIEW int_v AS " + query)
+    c.execute("CREATE TABLE int_t AS SELECT * FROM int_v")
+    for sql in (query, "SELECT * FROM int_v", "SELECT * FROM int_t"):
+        rows = c.execute(sql + " ORDER BY id").fetchall()
+        if (
+            rows
+            != [
+                (1, 90071992547409930, 90071992547409920),
+                (2, -30, -20),
+                (3, None, None),
+                (4, None, None),
+            ]
+            or c.arrow_table.schema.types[1:] != [pa.decimal128(38, 0)] * 2
+        ):
+            raise AssertionError((sql, rows, c.arrow_table.schema))

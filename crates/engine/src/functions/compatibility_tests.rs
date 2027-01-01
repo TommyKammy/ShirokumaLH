@@ -1030,6 +1030,28 @@ async fn haversine_in_kilometres_and_invalid_signatures() {
 }
 
 #[tokio::test]
+async fn integer_round_keeps_exact_ties_and_widens_carry() {
+    check(
+        "SELECT ROUND(n,k,'HALF_TO_EVEN') AS e,ROUND(n,k) AS a
+         FROM (VALUES (1,90071992547409925,-1),(2,9223372036854775807,-1),
+                      (3,-25,-1),(4,1,NULL),(5,NULL,2)) t(id,n,k) ORDER BY id",
+        &[
+            Some("90071992547409920"),
+            Some("90071992547409930"),
+            Some("9223372036854775810"),
+            Some("9223372036854775810"),
+            Some("-20"),
+            Some("-30"),
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn round_by_row_preserves_scale_and_detects_overflow() {
     check(
         "SELECT ROUND(n::NUMBER(38,2),k,'HALF_TO_EVEN') AS e,ROUND(n::NUMBER(38,2),k) AS a
