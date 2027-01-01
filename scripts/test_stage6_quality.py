@@ -88,7 +88,9 @@ class Checks(unittest.TestCase):
         for missing in [[], ["D.S.T.V"]]:
             with self.assertRaises(ValueError):
                 dynamic_nodes([row], {"D.S.M": ("id1", "q")}, missing)
-        for rows in [[], [row, row], [row]]:
+        with self.assertRaises(ValueError):
+            dynamic_nodes([row, row], {"D.S.M": ("id1", "q")}, cols)
+        for rows in [[], [row]]:
             with self.assertRaises(ValueError):
                 dynamic_nodes(rows, {"D.S.M": ("id2", "q")}, cols)
 

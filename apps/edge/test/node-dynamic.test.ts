@@ -299,3 +299,53 @@ it("supports four grouped keys but rejects a fifth", () => {
     else expect(plan()?.[2]).toContain("t.D IS NULL AND s.D IS NULL");
   }
 });
+
+it("checks a single parent before CTAS and schedules child catch-up independently", async () => {
+  const db = new DatabaseSync(":memory:");
+  let pending = true;
+  const calls: string[] = [];
+  const run = async (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("SELECT (SYSTEM$"))
+      return new Response(
+        Uint8Array.from(tableToIPC(tableFromArrays({ pending: [pending] }))),
+      );
+    return Response.json({
+      rows: ["DT", "CHILD"].map((n) => [
+        "LH_DT_" + n,
+        "D",
+        "S",
+        ...Array(9).fill(null),
+        n,
+      ]),
+    });
+  };
+  const child = ddl
+    .replace("D.S.DT", "D.S.CHILD")
+    .replace("D.S.SRC", "D.S.DT")
+    .replace("SUM(V)", "SUM(NET)");
+  const execute = (sql: string) =>
+    executeDynamic(db, dynamicPlan(sql)!, run, run);
+  try {
+    await execute(ddl);
+    await expect(execute(child)).rejects.toMatchObject({
+      code: "COMMIT_CONFLICT",
+    });
+    expect(calls.some((sql) => sql.startsWith("CREATE TABLE D.S.CHILD"))).toBe(
+      false,
+    );
+    pending = false;
+    await execute(child);
+    const task = calls.find((sql) =>
+      sql.startsWith("CREATE TASK D.S.LH_DT_CHILD"),
+    );
+    expect(task).toContain(
+      "SCHEDULE = '1 MINUTES' WHEN SYSTEM$STREAM_HAS_DATA('D.S.CHILD_LH_CHANGES')",
+    );
+    expect(task).toContain(
+      "(SYSTEM$STREAM_HAS_DATA('D.S.DT_LH_CHANGES')) AS LH_PARENT_PENDING",
+    );
+  } finally {
+    db.close();
+  }
+});
