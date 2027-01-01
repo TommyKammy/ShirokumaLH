@@ -1,0 +1,68 @@
+"""Local generation index, read leases, GC retry and writer serialization."""
+
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from uuid import uuid4
+
+from mart_generation import Conflict, History, Session, pair
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.h = History(tmp.name)
+        self.op = str(uuid4())
+        self.h.publish(-1, self.op, "zero", lambda _: None)
+
+    def test_racing_publishers(self):
+        gate = Barrier(8)
+
+        def worker(i):
+            op = str(uuid4())
+            gate.wait(10)
+            try:
+                self.h.publish(0, op, str(i), lambda _: None)
+                return op
+            except Conflict:
+                return None
+
+        with ThreadPoolExecutor(8) as pool:
+            (winner,) = [v for v in pool.map(worker, range(8)) if v]
+        with Session(self.h, None) as s:
+            self.assertEqual(s.execute("USE GENERATION LATEST"), 1)
+            self.assertEqual(s.tables, pair(winner))
+
+    def test_gc(self):
+        with Session(self.h, None) as s:
+            s.execute("USE GENERATION 0")
+            self.h.publish(0, str(uuid4()), "one", lambda _: None)
+            self.assertEqual(self.h.collect(1, self.fail), 0)
+            self.assertEqual(s.tables, pair(self.op))
+        with self.assertRaises(OSError):
+            self.h.collect(1, lambda _: (_ for _ in ()).throw(OSError()))
+        with self.assertRaises(ValueError):
+            s.execute("USE GENERATION 0")
+        dropped = []
+        self.assertEqual(History(self.h.root).collect(1, dropped.append), 1)
+        self.assertEqual(tuple(dropped), pair(self.op))
+        self.assertEqual(self.h.publish(-1, self.op, "zero", self.fail), 0)
+        with self.assertRaises(Conflict):
+            self.h.publish(-1, self.op, "changed", self.fail)
+        with self.assertRaises(ValueError):
+            s.execute("SELECT * FROM FACT")
+
+    def test_rollback(self):
+        with self.assertRaises(AssertionError):
+            self.h.publish(0, str(uuid4()), "bad", self.fail)
+        with Session(self.h, None) as s:
+            for sql in (
+                "USE GENERATION -1",
+                "USE GENERATION 1",
+                "USE GENERATION 1; DROP TABLE x",
+            ):
+                with self.assertRaises(ValueError):
+                    s.execute(sql)
+            self.assertEqual(s.execute("USE GENERATION LATEST"), 0)
