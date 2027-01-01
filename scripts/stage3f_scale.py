@@ -46,10 +46,10 @@ class ResidentMemory:
             name = self.processes[int(pid)]
             executable = os.path.basename(cmd).lower()
             expected = {"engine": "shirokuma-server", "node": "node"}.get(name)
-            # Linux comm can be limited to 15 bytes. Check the full target
-            # before accepting the truncated engine name.
-            if sys.platform == "linux" and name == "engine" and executable == expected[:15]:
-                executable = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            # Linux comm is truncated and Node 26 names its main thread.
+            # Match the actual executable for each tracked PID.
+            if sys.platform == "linux":
+                executable = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
             if expected is not None:
                 assert executable == expected, (name, executable)
             else:
